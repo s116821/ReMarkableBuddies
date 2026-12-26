@@ -6,6 +6,37 @@ use crate::conversation::{
 };
 use crate::storage::selection::{SelectionToken, SelectionTransaction};
 
+mod image;
+mod typed;
+#[cfg(all(
+    target_os = "linux",
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(crate) use image::fresh::FreshOperation;
+#[cfg(test)]
+pub(crate) use image::regional::{
+    advance_at_admission_recheck_for_test, advance_for_test, clock_for_test,
+};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use image::{run_fresh_capture, run_fresh_stock_target};
+pub(crate) use image::{run_image, run_target};
+pub use image::{WriterImageRequest, WriterTargetRequest};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use typed::{run_typed, TypedNote};
+
+pub(crate) fn normalization_preparations(operation: Uuid) -> [Uuid; 2] {
+    [
+        stage(operation, "source-normalization-admission"),
+        stage(operation, "target-normalization-admission"),
+    ]
+}
+
+pub(crate) fn normalization_prerequisites(operation: Uuid) -> [Uuid; 3] {
+    let [capture, regional] = normalization_preparations(operation);
+    [operation, capture, regional]
+}
+
 pub struct Selection {
     pub accepted: SelectionToken,
     pub root: IntentRecordRef,
@@ -36,6 +67,75 @@ pub fn run<E: LLMEngine>(
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
 ) -> SelectedReport {
+    run_inner(
+        writer,
+        selection,
+        engine,
+        request,
+        Preferences {
+            personalization,
+            shared: None,
+        },
+        memory,
+        canceled,
+    )
+}
+pub(crate) fn run_with_preferences<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    selection: &Selection,
+    engine: &mut E,
+    request: &Request,
+    preferences: crate::storage::sync::selected::RequestPreferences,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+) -> SelectedReport {
+    if !engine
+        .guarded_timeout()
+        .is_some_and(|timeout| !timeout.is_zero() && timeout <= crate::llm::openai::DEFAULT_TIMEOUT)
+    {
+        return result(Report::refused(request, Failure::Unsupported));
+    }
+    if preferences.require_writer(writer).is_err() {
+        return result(Report::refused(request, Failure::Unsupported));
+    }
+    if preferences.config().memory.enabled != memory.is_some() {
+        return result(Report::refused(request, Failure::Unsupported));
+    }
+    let Ok(personalization) = preferences.config().personalization_snapshot() else {
+        return result(Report::refused(request, Failure::Storage));
+    };
+    run_inner(
+        writer,
+        selection,
+        engine,
+        request,
+        Preferences {
+            personalization: &personalization,
+            shared: Some(&preferences),
+        },
+        memory,
+        canceled,
+    )
+}
+struct Preferences<'a> {
+    personalization: &'a PersonalizationSnapshot,
+    shared: Option<&'a crate::storage::sync::selected::RequestPreferences>,
+}
+fn run_inner<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    selection: &Selection,
+    engine: &mut E,
+    request: &Request,
+    preferences: Preferences<'_>,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+) -> SelectedReport {
+    if preferences
+        .shared
+        .is_some_and(|p| !p.config().admits_writer(false))
+    {
+        return result(Report::refused(request, Failure::Unsupported));
+    }
     if let Err(failure) = request.preflight() {
         return result(Report::refused(request, failure));
     }
@@ -106,6 +206,59 @@ pub fn run<E: LLMEngine>(
         return result(Report::new(request, Status::Canceled));
     }
     let prepared = writer.prepare_selected_writer(&selection.accepted, prepare, now());
+    finish_run(
+        writer,
+        engine,
+        request,
+        preferences,
+        memory,
+        canceled,
+        &text,
+        prepared,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_run<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    engine: &mut E,
+    request: &Request,
+    preferences: Preferences<'_>,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+    text: &str,
+    prepared: Result<SelectedWriterPreparation>,
+    image: Option<image::Continuation<'_>>,
+) -> SelectedReport {
+    finish_prepared(
+        writer,
+        engine,
+        request,
+        preferences,
+        memory,
+        canceled,
+        text,
+        prepared,
+        image,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_prepared<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    engine: &mut E,
+    request: &Request,
+    preferences: Preferences<'_>,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+    text: &str,
+    prepared: Result<SelectedWriterPreparation>,
+    mut image: Option<image::Continuation<'_>>,
+    typed: Option<typed::Input<'_>>,
+) -> SelectedReport {
+    let personalization = preferences.personalization;
     let (prepared, permit) = match prepared {
         Ok(SelectedWriterPreparation::Fresh { prepared, model }) => (*prepared, model),
         Ok(SelectedWriterPreparation::Historical {
@@ -141,43 +294,71 @@ pub fn run<E: LLMEngine>(
         }
         Err(_) => return result(Report::refused(request, Failure::Storage)),
     };
-    let mut memory_view = None;
+    let mut memory_view = image.as_mut().and_then(image::Continuation::memory_view);
+    let mut regional_about = None;
     let mut failure = None;
     let mut was_canceled = false;
     let response = (|| -> Result<String> {
-        let input = writer.writer_input(&prepared)?;
-        // Bound the exact unmodified history sent below, including Generated,
-        // Failed and Canceled Writer turns excluded by Reader context assembly.
-        let history_bytes = input.history.iter().try_fold(0usize, |total, turn| {
+        let input = if let Some(image) = &image {
+            image.draft_input(writer, &prepared)?
+        } else {
+            writer.writer_input(&prepared)?
+        };
+        // Typed requests keep the bounded prior context captured before their
+        // user turn was promoted to Writer.
+        let history = typed
+            .as_ref()
+            .map_or(input.history.as_slice(), |t| t.history);
+        let history_bytes = history.iter().try_fold(0usize, |total, turn| {
             total.checked_add(turn.text.as_ref().map_or(0, String::len))
         });
-        if input.history.len() > 64 || history_bytes.is_none_or(|bytes| bytes > MAX_HISTORY) {
+        regional_about = input.regional.as_ref().map(|r| r.about.clone());
+        if history.len() > 64 || history_bytes.is_none_or(|bytes| bytes > MAX_HISTORY) {
             failure = Some(Failure::TooLarge);
             anyhow::bail!("selected Writer history bound");
         }
-        let view = writer.context_range(
-            &prepared.accepted,
-            request.conversation(),
-            None,
-            &crate::conversation::ContextBudget {
-                max_text_bytes: MAX_HISTORY,
-                max_turns: 64,
-                provider_token_limit: Some(MAX_HISTORY),
-            },
-            |turns| {
-                Ok(turns
-                    .iter()
-                    .map(|t| t.text.as_ref().map_or(0, String::len))
-                    .sum())
-            },
-        )?;
-        ensure!(
-            view.missing_media.is_empty(),
-            "selected Writer history media missing"
-        );
-        let payload = serde_json::to_string(
-            &serde_json::json!({"history":input.history,"request":text,"explicit_guidance":input.source.guidance,"source_provenance":{"document":input.source.document.document,"source_sha256":input.source.document.source_sha256,"extractor_revision":input.source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&input.source.document.units)?),"selection":input.source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":input.source.selected(),"selected_draft":input.prior.as_ref().and_then(|t|t.text.as_deref())}),
-        )?;
+        let context_budget = crate::conversation::ContextBudget {
+            max_text_bytes: MAX_HISTORY,
+            max_turns: 64,
+            provider_token_limit: Some(MAX_HISTORY),
+        };
+        let count = |turns: &[crate::conversation::Turn]| {
+            Ok(turns
+                .iter()
+                .map(|t| t.text.as_ref().map_or(0, String::len))
+                .sum())
+        };
+        if typed.is_none() {
+            let view = if let Some(image) = &image {
+                image.draft_context(writer, &prepared, &context_budget, count)?
+            } else {
+                writer.context_range(
+                    &prepared.accepted,
+                    request.conversation(),
+                    None,
+                    &context_budget,
+                    count,
+                )?
+            };
+            ensure!(
+                view.missing_media.is_empty(),
+                "selected Writer history media missing"
+            );
+        }
+        let prior = input.prior.as_ref().and_then(|turn| turn.text.as_deref());
+        let history_json = if let Some(typed) = &typed {
+            serde_json::to_value(crate::conversation::receiving::model_history_with_input(
+                history,
+                typed.handwritten,
+            ))?
+        } else {
+            serde_json::to_value(history)?
+        };
+        let mut payload = serde_json::json!({"history":history_json,"request":text,"explicit_guidance":input.source.guidance,"source_provenance":{"document":input.source.document.document,"source_sha256":input.source.document.source_sha256,"extractor_revision":input.source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&input.source.document.units)?),"selection":input.source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":input.source.selected(),"selected_draft":prior});
+        if let Some(typed) = &typed {
+            typed.complete_payload(&mut payload, &input, prior)?;
+        }
+        let payload = serde_json::to_string(&payload)?;
         if payload.len() > 96 * 1024 {
             failure = Some(Failure::TooLarge);
             anyhow::bail!("selected Writer payload bound");
@@ -187,10 +368,13 @@ pub fn run<E: LLMEngine>(
                 failure = Some(Failure::TooLarge);
                 anyhow::bail!("selected Writer memory query bound");
             }
-            let mut query = crate::memory::Query::new(text.clone(), now());
+            let mut query = crate::memory::Query::new(text.to_owned(), now());
             query.document = Some(input.source.document.document);
             query.validate()?;
-            let view = provider.query(&query)?;
+            let view = match memory_view.take() {
+                Some(view) => view,
+                None => provider.query(&query)?,
+            };
             ensure!(
                 view.selected(),
                 "selected Writer requires sealed selected memory"
@@ -201,11 +385,22 @@ pub fn run<E: LLMEngine>(
         } else {
             None
         };
-        permit.consume(writer, &prepared)?;
+        if image.is_some() {
+            permit.require_prepared(writer, &prepared)?;
+        } else {
+            permit.consume(writer, &prepared)?;
+        }
         let mut progress = || {
             if canceled() {
                 was_canceled = true;
                 anyhow::bail!("selected Writer canceled");
+            }
+            if let Some(image) = &image {
+                return image.progress(writer, &prepared.accepted);
+            } else if let Some(typed) = &typed {
+                return (typed.check_progress)(&prepared.accepted);
+            } else if let Some(preferences) = preferences.shared {
+                preferences.check_progress()?;
             }
             writer.writer_input(&prepared).map(|_| ())
         };
@@ -219,14 +414,62 @@ pub fn run<E: LLMEngine>(
         if let Some(part) = context {
             content.0.add_text_content(&part)
         }
+        if typed
+            .as_ref()
+            .is_some_and(|typed| !typed.handwritten.is_empty())
+        {
+            content
+                .0
+                .add_text_content(super::HANDWRITTEN_HISTORY_INSTRUCTION);
+        }
+        if typed.is_some() && input.regional.is_some() {
+            content.0.add_text_content("Use only the supplied regional transcription as the source. When revising, keep that same selection. Leave the About label to Buddy.");
+        } else if let Some(typed) = &typed {
+            content
+                .0
+                .add_text_content(typed.instructions(input.prior.is_some()));
+        }
         content.0.add_text_content(&payload);
-        if let (Some(provider), Some(view)) = (memory, memory_view.as_ref()) {
+        if let Some(typed) = typed.as_ref().filter(|_| input.regional.is_none()) {
+            for attachment in &typed.images.attachments {
+                content.0.add_image_content(attachment);
+            }
+        }
+        if let (None, Some(provider), Some(view)) = (&image, memory, memory_view.as_ref()) {
             provider.check_selected_writer(view, writer)?;
         }
-        let output = content.0.execute_with_progress(&mut progress);
+        let output = if let Some(image) = &image {
+            image.execute_draft(
+                &mut *content.0,
+                writer,
+                &prepared,
+                memory.zip(memory_view.as_ref()),
+                &mut progress,
+            )
+        } else if let Some(preferences) = preferences.shared {
+            let mut handoff = |submit: &mut dyn FnMut() -> Result<()>| {
+                preferences.handoff(writer, &prepared, memory, memory_view.as_ref(), submit)
+            };
+            if let Some(typed) = &typed {
+                typed.execute(&mut *content.0, &mut progress, &mut handoff)
+            } else {
+                content.0.execute_with_handoff(&mut progress, &mut handoff)
+            }
+        } else {
+            content.0.execute_with_progress(&mut progress)
+        };
         progress()?;
         output
     })();
+    let response = response.and_then(|body| {
+        if let Some(about) = &regional_about {
+            present_regional_draft(&body, about).inspect_err(|_| {
+                failure = Some(Failure::InvalidOutput);
+            })
+        } else {
+            Ok(body)
+        }
+    });
     let (outcome, body, status) = if was_canceled {
         (Outcome::Canceled, None, Status::Canceled)
     } else {
@@ -256,15 +499,22 @@ pub fn run<E: LLMEngine>(
         text: body,
         updated_ms: now(),
     };
-    let publication = if outcome == Outcome::Generated {
-        if let (Some(provider), Some(view)) = (memory, memory_view.as_ref()) {
+    let publication = (|| {
+        if let Some(typed) = &typed {
+            (typed.require_result_time)()?;
+        }
+        if let Some(image) = &image {
+            image.finish_draft(writer, finish, memory.zip(memory_view.as_ref()))
+        } else if let Some(preferences) = preferences.shared {
+            preferences.finish(writer, finish, memory, memory_view.as_ref())
+        } else if let (Outcome::Generated, Some(provider), Some(view)) =
+            (&outcome, memory, memory_view.as_ref())
+        {
             provider.publish_selected_writer(view, writer, finish)
         } else {
             writer.finish_selected_writer(finish)
         }
-    } else {
-        writer.finish_selected_writer(finish)
-    };
+    })();
     match publication {
         Ok(publication) => {
             let historical = matches!(publication, SelectedWriterPublication::Historical { .. });
@@ -293,7 +543,10 @@ pub fn run<E: LLMEngine>(
         }
     }
 }
-fn encode_memory(view: &crate::memory::QueryResult, document: Uuid) -> Result<Option<String>> {
+pub(super) fn encode_memory(
+    view: &crate::memory::QueryResult,
+    document: Uuid,
+) -> Result<Option<String>> {
     use crate::memory::Status as S;
     ensure!(
         !matches!(view.status, S::Unavailable | S::Disabled),

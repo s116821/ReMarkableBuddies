@@ -24,11 +24,35 @@ pub enum Interaction {
     Invalidated,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CornerHoldRejection {
+    Short,
+    LeftCorner,
+    ExtraContact,
+    ReplacedContact,
+    Interrupted,
+}
+
+impl CornerHoldRejection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Short => "short",
+            Self::LeftCorner => "left-corner",
+            Self::ExtraContact => "extra-contact",
+            Self::ReplacedContact => "replaced-contact",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
 struct Session {
     reference: Vec<Contact>,
     current: Vec<Contact>,
     since: Duration,
+    reader_down: Option<Duration>,
     reader_held_in_corner: bool,
+    // An uninterrupted candidate can only be rejected for a short hold.
+    corner_hold: Option<CornerHoldRejection>,
     invalidated: bool,
     blocked: bool,
     qualified: Option<Interaction>,
@@ -39,6 +63,7 @@ pub struct ContactReducer {
     corner: TriggerCorner,
     session: Option<Session>,
     blank_start: bool,
+    log_corner_holds: bool,
 }
 impl ContactReducer {
     pub fn new(corner: TriggerCorner) -> Self {
@@ -46,6 +71,7 @@ impl ContactReducer {
             corner,
             session: None,
             blank_start: false,
+            log_corner_holds: false,
         }
     }
 
@@ -54,8 +80,23 @@ impl ContactReducer {
         self.blank_start = true;
     }
 
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn enable_corner_hold_logging(&mut self) {
+        self.log_corner_holds = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn discard_seeded_corner_hold(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.corner_hold = None;
+        }
+    }
+
     pub fn cancel(&mut self) -> Interaction {
         if let Some(session) = &mut self.session {
+            if session.corner_hold == Some(CornerHoldRejection::Short) {
+                session.corner_hold = Some(CornerHoldRejection::Interrupted);
+            }
             session.blocked = true;
             session.invalidated = true;
         }
@@ -65,18 +106,33 @@ impl ContactReducer {
     /// Must also be called on a timer with the last frame so stationary contacts
     /// qualify without requiring the hardware to send redundant position events.
     pub fn frame(&mut self, contacts: &[Contact], now: Duration) -> Vec<Interaction> {
+        self.frame_at(contacts, now, None)
+    }
+
+    // Only Reader measures the interval between hardware reports. Stationary
+    // multi-finger gestures still use the timer that qualifies them.
+    pub(super) fn frame_at(
+        &mut self,
+        contacts: &[Contact],
+        now: Duration,
+        reported: Option<Duration>,
+    ) -> Vec<Interaction> {
         let mut contacts = contacts.to_vec();
         contacts.sort_by_key(|c| c.slot);
         let mut events = Vec::new();
         if contacts.is_empty() {
             if let Some(session) = self.session.take() {
+                let held = match (session.reader_down, reported) {
+                    (Some(down), Some(up)) => up.saturating_sub(down),
+                    _ => now.saturating_sub(session.since),
+                };
                 // Native corner menus act on release. Dispatching earlier lets
                 // the release reopen a menu after Reader has dismissed it.
-                if !session.blocked
-                    && session.reader_held_in_corner
-                    && now.saturating_sub(session.since) >= HOLD
-                {
+                if !session.blocked && session.reader_held_in_corner && held >= HOLD {
                     return vec![Interaction::Reader];
+                }
+                if let Some(reason) = session.corner_hold {
+                    log::info!("Reader corner hold rejected reason={}", reason.label());
                 }
                 if !session.blocked
                     && !session.invalidated
@@ -103,7 +159,10 @@ impl ContactReducer {
             reference: contacts.clone(),
             current: contacts.clone(),
             since: now,
+            reader_down: reported,
             reader_held_in_corner: reader_in_corner,
+            corner_hold: (self.log_corner_holds && reader_in_corner)
+                .then_some(CornerHoldRejection::Short),
             invalidated: false,
             blocked: false,
             qualified: None,
@@ -133,6 +192,17 @@ impl ContactReducer {
                 .iter()
                 .zip(&session.current)
                 .all(|(a, b)| same_id(a, b));
+        if session.corner_hold == Some(CornerHoldRejection::Short) {
+            session.corner_hold = if contacts.len() > 1 {
+                Some(CornerHoldRejection::ExtraContact)
+            } else if !same {
+                Some(CornerHoldRejection::ReplacedContact)
+            } else if !reader_in_corner {
+                Some(CornerHoldRejection::LeftCorner)
+            } else {
+                session.corner_hold
+            };
+        }
         if duplicates {
             session.blocked = true;
         }
@@ -181,7 +251,11 @@ impl ContactReducer {
                     && elapsed >= FORMATION))
         {
             session.invalidated = true;
-            events.push(Interaction::Invalidated);
+            // A single finger can lose Undo/Redo eligibility while retaining
+            // the corner hold. Do not invalidate that same queued Reader lift.
+            if reported.is_none() || session.blocked || !session.reader_held_in_corner {
+                events.push(Interaction::Invalidated);
+            }
         }
         events
     }
@@ -328,40 +402,64 @@ mod tests {
     #[test]
     fn reader_hold_stays_in_the_corner_for_every_complete_frame() {
         let mut reducer = ContactReducer::new(TriggerCorner::LowerRight);
+        reducer.enable_corner_hold_logging();
         let inside = Contact {
             slot: 0,
             tracking: 1,
-            x: 704,
-            y: 970,
+            x: 684,
+            y: 940,
         };
         // Both coordinate changes are smaller than the stationary jitter allowance.
-        let outside = Contact { x: 700, ..inside };
-        let inside_jitter = Contact { x: 702, ..inside };
+        let outside = Contact { x: 680, ..inside };
+        let inside_jitter = Contact {
+            x: 681,
+            y: 937,
+            ..inside
+        };
 
         assert!(reducer.frame(&[inside], ms(0)).is_empty());
+        assert_eq!(
+            reducer.session.as_ref().unwrap().corner_hold,
+            Some(CornerHoldRejection::Short)
+        );
         assert_eq!(
             reducer.frame(&[outside], ms(500)),
             vec![Interaction::Invalidated]
         );
         assert!(reducer.frame(&[inside], ms(1000)).is_empty());
+        assert_eq!(
+            reducer.session.as_ref().unwrap().corner_hold,
+            Some(CornerHoldRejection::LeftCorner)
+        );
         assert!(reducer.frame(&[], ms(2200)).is_empty());
+        assert!(reducer.session.is_none());
 
         assert!(reducer.frame(&[outside], ms(3000)).is_empty());
         assert_eq!(
             reducer.frame(&[inside], ms(4800)),
             vec![Interaction::Invalidated]
         );
+        assert_eq!(reducer.session.as_ref().unwrap().corner_hold, None);
         assert!(reducer.frame(&[], ms(5100)).is_empty());
 
         assert!(reducer.frame(&[inside], ms(6000)).is_empty());
         assert!(reducer.frame(&[inside_jitter], ms(6100)).is_empty());
         assert_eq!(reducer.frame(&[], ms(8000)), vec![Interaction::Reader]);
         assert!(reducer.frame(&[], ms(8100)).is_empty());
+
+        assert!(reducer.frame(&[inside], ms(9000)).is_empty());
+        assert_eq!(
+            reducer.session.as_ref().unwrap().corner_hold,
+            Some(CornerHoldRejection::Short)
+        );
+        assert_eq!(reducer.frame(&[], ms(9150)), vec![Interaction::Invalidated]);
+        assert!(reducer.session.is_none());
     }
 
     #[test]
     fn single_finger_can_settle_inside_the_corner_without_arming_other_gestures() {
         let mut reducer = ContactReducer::new(TriggerCorner::LowerRight);
+        reducer.enable_corner_hold_logging();
         let start = Contact {
             slot: 0,
             tracking: 1,
@@ -393,6 +491,10 @@ mod tests {
             vec![Interaction::Invalidated]
         );
         assert!(reducer.frame(&[settled, second], ms(5400)).is_empty());
+        assert_eq!(
+            reducer.session.as_ref().unwrap().corner_hold,
+            Some(CornerHoldRejection::ExtraContact)
+        );
         assert!(reducer.frame(&[], ms(5500)).is_empty());
 
         // Keeping the same slot does not let a replacement finger finish the hold.
@@ -403,6 +505,10 @@ mod tests {
             ..settled
         };
         reducer.frame(&[replacement], ms(6500));
+        assert_eq!(
+            reducer.session.as_ref().unwrap().corner_hold,
+            Some(CornerHoldRejection::ReplacedContact)
+        );
         assert!(reducer.frame(&[], ms(8500)).is_empty());
     }
 

@@ -1,0 +1,64 @@
+//! Installed proof for writes on the selected typed Reader conversation page.
+use super::SelectedFirstOutputTarget;
+use crate::{
+    conversation::{SelectedBindingCandidate, SourceObservation, INSTALLED_REUSED_PREWRITE},
+    device::stock_reader::Selection,
+    storage::{digest, valid_digest},
+};
+use anyhow::{ensure, Result};
+
+impl SelectedFirstOutputTarget {
+    #[cfg(test)]
+    pub(crate) fn for_reused_native_fixture(
+        binding: &SelectedBindingCandidate,
+        opened: &Selection,
+        revision: &str,
+        native: &SourceObservation,
+    ) -> Result<Self> {
+        Self::for_reused_native(binding, opened, revision, native)
+    }
+
+    pub(in crate::workflow) fn for_reused_native(
+        binding: &SelectedBindingCandidate,
+        opened: &Selection,
+        revision: &str,
+        native: &SourceObservation,
+    ) -> Result<Self> {
+        let receipt = binding.receipt();
+        let order = opened.order();
+        // The installed witness includes the boot UUID. The native selection
+        // witness supplies the same editor's PID and start ticks.
+        let same_editor = native
+            .session
+            .split_once(':')
+            .is_some_and(|(_, editor)| editor == opened.session);
+        ensure!(
+            receipt.acquisition.is_inserted()
+                && receipt.evidence_origin == "installed-native-guarded-v1"
+                && receipt.observed_document == opened.document()
+                && receipt.observed_page == opened.page()
+                && order
+                    .windows(2)
+                    .any(|pair| pair == [receipt.source.page, opened.page()])
+                && native.evidence_procedure == "installed-saved-draft-v1"
+                && native.document == opened.document()
+                && native.page == opened.page()
+                && same_editor
+                && native.session == receipt.source.session
+                && !native.visit.is_empty()
+                && native.visit == opened.visit
+                && valid_digest(&native.capability_revision)
+                && native.capability_revision == receipt.source.capability_revision
+                && valid_digest(revision)
+                && native.content_revision.as_deref() == Some(revision),
+            "selected installed output differs from the verified reused page"
+        );
+        let mut source = native.clone();
+        source.order_revision = Some(digest(&serde_json::to_vec(&order)?));
+        source.evidence_procedure = INSTALLED_REUSED_PREWRITE.into();
+        Ok(Self {
+            conversation: receipt.conversation,
+            source,
+        })
+    }
+}

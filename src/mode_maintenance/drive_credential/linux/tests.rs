@@ -601,7 +601,7 @@ mod connected {
     }
 
     #[test]
-    fn connected_status_preserves_existing_owner_and_reports_saved_state_after_release() {
+    fn connected_status_reads_from_the_running_owner_without_provider_or_writes() {
         let mut fixture = Fixture::new();
         let grant = fixture.credential("never-emit-running-access");
         let create = fixture.apply("create", &fixture.inspect(), &grant);
@@ -633,7 +633,8 @@ mod connected {
         files::atomic_json(&health_path, &health).unwrap();
         assert_eq!(fixture.run(&request)["outcome"], "busy");
 
-        drop(owner);
+        let config = Config::load(Some(fixture.config.clone())).unwrap();
+        let live = crate::config::personalization::start_live(&config, owner.clone()).unwrap();
         let stale_health = run(&fixture, &request, &provider);
         assert_eq!(stale_health["outcome"], "observed", "{stale_health}");
         assert_eq!(
@@ -684,10 +685,9 @@ mod connected {
         let mut stale_request = request.clone();
         stale_request["expected_mode"] = previous_token;
         assert_eq!(fixture.run(&stale_request)["outcome"], "conflict");
-        let owner = Store::open_existing_for_mode(fixture.paths.clone()).unwrap();
         assert_eq!(begin(&fixture, Uuid::new_v4())["outcome"], "busy");
+        drop(live);
         assert_eq!(fixture.run(&request)["outcome"], "busy");
-        drop(owner);
     }
 }
 

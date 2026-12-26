@@ -18,24 +18,92 @@ impl Fixture {
             let mut file = create_private(&path.join(name)).unwrap();
             file.write_all(name.as_bytes()).unwrap();
         }
+        // Keep the fixture body outside argv so growth cannot exceed the
+        // production launch limit. The actual arguments still test boundaries.
+        let mut child = create_private(&path.join("resident-child.py")).unwrap();
+        child
+            .write_all(include_bytes!(
+                "../../../tests/fixtures/resident_runtime_child.py"
+            ))
+            .unwrap();
         Self(path)
     }
-    #[cfg(feature = "installed-resident-output")]
-    pub(crate) fn reader_opening(
-        &self,
-        document: StoreUuid,
-        source: StoreUuid,
-        target: Option<StoreUuid>,
-    ) -> (PathBuf, PathBuf) {
+    fn child_arguments(&self, mode: &str) -> Vec<String> {
+        [
+            "-S",
+            self.0.join("resident-child.py").to_str().unwrap(),
+            mode,
+            "--system",
+            "two words",
+            "",
+            "$(not-a-command); *",
+            "λ",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+    pub(crate) fn declare_source(&self, document: StoreUuid, page: StoreUuid) {
         fs::write(
-            self.0.join("reader-opening.json"),
-            serde_json::to_vec(&(document, source, target)).unwrap(),
+            self.0.join("declared-source.json"),
+            serde_json::to_vec(&(document, page)).unwrap(),
         )
         .unwrap();
-        (
-            self.0.join("reader-opening-position"),
-            self.0.join("reader-opening-observed"),
+    }
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_displayed_writer_png(&self, png: &[u8]) {
+        fs::write(self.0.join("displayed-writer.png"), png).unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_edited_selection(&self) {
+        fs::write(self.0.join("edited-selection"), []).unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_source_order(&self, pages: &[StoreUuid]) {
+        fs::write(
+            self.0.join("declared-source-order.json"),
+            serde_json::to_vec(pages).unwrap(),
         )
+        .unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn temporary_source(
+        &self,
+        document: StoreUuid,
+        pages: &[StoreUuid],
+        reject_observation: bool,
+    ) -> PathBuf {
+        let path = self.0.join("temporary-source.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&(document, pages, reject_observation)).unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn ordinary_pdf_order_change(&self) -> PathBuf {
+        self.0.join("ordinary-pdf-order-change")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn opened_page_probe(&self) -> (PathBuf, PathBuf) {
+        (
+            self.0.join("observed-open-page"),
+            self.0.join("source-switch"),
+        )
+    }
+
+    pub(crate) fn successor_position(&self) -> PathBuf {
+        self.0.join("successor-position")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_research_successor(&self, page: StoreUuid) {
+        fs::write(self.0.join("research-successor"), page.to_string()).unwrap();
     }
 
     fn store(&self) -> Arc<Store> {
@@ -98,19 +166,7 @@ impl Fixture {
         mut admit: impl FnMut(Instant) -> Result<()>,
     ) -> std::result::Result<ResidentRuntime, StartupFailure> {
         let mut input = self.launch();
-        input.arguments = [
-            "-S",
-            "-c",
-            include_str!("../../../tests/fixtures/resident_runtime_child.py"),
-            mode,
-            "--system",
-            "two words",
-            "",
-            "$(not-a-command); *",
-            "λ",
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        input.arguments = self.child_arguments(mode);
         ResidentRuntime::launch_checked(
             store,
             input,
@@ -225,14 +281,28 @@ fn real_child_consumes_exact_admission_connects_once_and_is_reaped() {
     let identity = runtime.identity().clone();
     assert_ne!(identity.pid, std::process::id());
     assert_eq!(process_start(identity.pid).unwrap(), identity.start_ticks);
+    // Exercise the read-only polling policy on this real socket exchange.
+    // The number of frame callbacks depends on how the socket is scheduled.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut steps = Vec::new();
     let reply = runtime
-        .connection()
-        .unwrap()
-        .observe(
-            OperationId(nonce()),
-            Instant::now() + Duration::from_secs(2),
+        .with_connection_checks(
+            deadline,
+            &mut |step| {
+                steps.push(step);
+                Ok(())
+            },
+            ConnectionCheck::Poll,
+            |client, progress| {
+                client.observe_with_progress(OperationId(nonce()), deadline, progress)
+            },
         )
         .unwrap();
+    assert!(matches!(
+        steps.as_slice(),
+        [ConnectionCheck::Session, polls @ .., ConnectionCheck::Session]
+            if !polls.is_empty() && polls.iter().all(|step| matches!(step, ConnectionCheck::Poll))
+    ));
     assert_eq!(reply, Reply::Rejected(Rejection::Unsupported));
     let root = runtime.evidence_directory().to_owned();
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);

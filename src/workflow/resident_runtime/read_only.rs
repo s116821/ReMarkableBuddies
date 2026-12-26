@@ -12,6 +12,12 @@ pub enum ReadOnlyRequest {
     #[cfg(feature = "development-native-close")]
     ObserveClosed,
     CaptureSource(ReaderFacts),
+    #[cfg(feature = "installed-resident-output")]
+    InspectPreviousInk {
+        selected: remarkable_open_sdk::PageKey,
+        previous: remarkable_open_sdk::Uuid,
+        region: remarkable_open_sdk::native_adapter::InkRect,
+    },
     #[cfg(feature = "development-resident-bootstrap")]
     CaptureVisual,
 }
@@ -70,7 +76,14 @@ impl ResidentRuntime {
     ) -> Result<()> {
         before(deadline)?;
         self.full_read_only_boundary(deadline, admission)?;
-        self.observe_companion(deadline, &mut || admission.pulse(deadline))?;
+        self.confirm_peer_and_services(deadline, admission)
+    }
+    fn confirm_peer_and_services(
+        &mut self,
+        deadline: Instant,
+        admission: &mut dyn ReadOnlyAdmission,
+    ) -> Result<()> {
+        self.observe_companion(deadline, &mut |_| admission.pulse(deadline))?;
         self.pulse()?;
         self.full_read_only_boundary(deadline, admission)?;
         before(deadline)
@@ -105,7 +118,22 @@ impl ResidentRuntime {
         admission: &mut dyn ReadOnlyAdmission,
         fresh_capture_budget: bool,
     ) -> Result<Reply> {
-        self.read_only_boundary(deadline, admission)?;
+        if !fresh_capture_budget
+            && matches!(
+                &request,
+                ReadOnlyRequest::Observe | ReadOnlyRequest::CaptureSource(_)
+            )
+        {
+            // The broker lookup only reads ownership. Poll cancellation and live
+            // pins first, then sample both sides of the group check once, just
+            // before dispatch. Never carry service state from a prior request.
+            before(deadline)?;
+            admission.pulse(deadline)?;
+            self.pulse()?;
+            self.confirm_peer_and_services(deadline, admission)?;
+        } else {
+            self.read_only_boundary(deadline, admission)?;
+        }
         self.pulse()?;
         admission.pulse(deadline)?;
         ensure!(
@@ -147,14 +175,26 @@ impl ResidentRuntime {
                             operation, offset, count, deadline, &mut pulse,
                         ),
                     ReadOnlyRequest::Observe => {
+                        let _timing = crate::measurement::Span::new("resident.observe_transport");
                         connection.observe_with_progress(operation, deadline, &mut pulse)
                     }
                     #[cfg(feature = "development-native-close")]
                     ReadOnlyRequest::ObserveClosed => {
                         connection.observe_closed_with_progress(operation, deadline, &mut pulse)
                     }
-                    ReadOnlyRequest::CaptureSource(expected) => connection
-                        .capture_source_with_progress(operation, expected, deadline, &mut pulse),
+                    ReadOnlyRequest::CaptureSource(expected) => {
+                        let _timing = crate::measurement::Span::new("resident.capture_transport");
+                        connection
+                            .capture_source_with_progress(operation, expected, deadline, &mut pulse)
+                    }
+                    #[cfg(feature = "installed-resident-output")]
+                    ReadOnlyRequest::InspectPreviousInk {
+                        selected,
+                        previous,
+                        region,
+                    } => connection.inspect_previous_ink_with_progress(
+                        operation, selected, previous, region, deadline, &mut pulse,
+                    ),
                     #[cfg(feature = "development-resident-bootstrap")]
                     ReadOnlyRequest::CaptureVisual => {
                         connection.capture_visual_with_progress(operation, deadline, &mut pulse)
@@ -183,7 +223,7 @@ impl ResidentRuntime {
             (Ok(_), Err(error)) => return Err(error),
             (Ok(value), Ok(())) => value,
         };
-        self.observe_companion(deadline, &mut || admission.pulse(deadline))?;
+        self.observe_companion(deadline, &mut |_| admission.pulse(deadline))?;
         self.full_read_only_boundary(deadline, admission)?;
         self.pulse()?;
         before(deadline)?;

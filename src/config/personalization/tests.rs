@@ -159,6 +159,135 @@ fn without_personalization(mut value: Value) -> Value {
 }
 
 #[test]
+fn offline_edits_remain_restart_required_and_optional_absence_keeps_defaults() {
+    let f = Fixture::new(4);
+    let initial = Config::load(Some(f.path.clone())).unwrap();
+    let startup = Config {
+        source_snapshot: Some(super::super::SourceSnapshot::observed(f.path.clone(), None)),
+        ..initial
+    };
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    let enabled = f.set("Verified offline preference.");
+    let report = f.run(Operation::Set, &enabled);
+    assert_eq!(report.status, Status::Ok);
+    assert_eq!(report.runtime_activation, "restart-required");
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    assert_eq!(
+        Config::load(Some(f.path.clone()))
+            .unwrap()
+            .request_personalization()
+            .unwrap()
+            .effective_text(),
+        Some("Verified offline preference.")
+    );
+    fs::remove_file(&f.path).unwrap();
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
+    let f = Fixture::new(4);
+    let startup = Config::load(Some(f.path.clone())).unwrap();
+    let pinned = startup.saved_revision().unwrap();
+    let store = std::sync::Arc::new(Store::open_source_target_startup(&startup).unwrap());
+    let mut legacy_drive = startup.clone();
+    legacy_drive.sync.enabled = true;
+    assert!(start_live(&legacy_drive, store.clone()).is_err());
+    let endpoint = start_live(&startup, store.clone()).unwrap();
+    // This authenticated client never finishes its input. Other maintenance
+    // commands must still be admitted, and teardown must cancel the waiter.
+    let _stalled =
+        std::os::unix::net::UnixStream::connect_addr(&live::address(&f.path).unwrap()).unwrap();
+    let first = f.set("First.\r\nα");
+    assert_eq!(f.run(Operation::Set, &first).status, Status::Busy);
+    let edit = |operation, input: &Value| {
+        run_negotiated(
+            operation,
+            Some(f.path.clone()),
+            &mut serde_json::to_vec(input).unwrap().as_slice(),
+        )
+    };
+    let old = without_personalization(f.raw());
+    let saved = edit(Operation::Set, &first);
+    assert_eq!(saved.status, Status::Ok);
+    assert_eq!(saved.runtime_activation, "next-request");
+    assert!(saved.disk_reload_verified && pinned.current());
+    let in_flight = startup.request_personalization().unwrap();
+    assert_eq!(in_flight.effective_text(), Some("First.\r\nα"));
+    let verified_bytes = fs::read(&f.path).unwrap();
+    fs::remove_file(&f.path).unwrap();
+    assert_eq!(startup.request_personalization().unwrap(), in_flight);
+    let mut foreign: Value = serde_json::from_slice(&verified_bytes).unwrap();
+    foreign["paths"]["data"] = serde_json::to_value(f.root.join("foreign-data")).unwrap();
+    foreign["personalization"]["text"] = json!("Foreign preference.");
+    files::atomic(&f.path, &serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert_eq!(startup.request_personalization().unwrap(), in_flight);
+    files::atomic(&f.path, &verified_bytes).unwrap();
+    let mut reads = crate::storage::selection::SelectedReadBudget::new(0, 1, MAX_RECORD as u64, 0);
+    store.check_runtime_policy(&mut reads).unwrap();
+    assert_eq!(without_personalization(f.raw()), old);
+    assert_eq!(edit(Operation::Set, &first).status, Status::Conflict);
+    let disable = edit(Operation::Disable, &f.request());
+    assert_eq!(disable.status, Status::Ok);
+    assert_eq!(disable.personalization.unwrap().text, "First.\r\nα");
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    assert_eq!(in_flight.effective_text(), Some("First.\r\nα"));
+    assert!(pinned.current());
+    let clear = edit(Operation::Clear, &f.request());
+    assert_eq!(clear.status, Status::Ok);
+    assert_eq!(clear.personalization.unwrap(), Personalization::default());
+    assert_eq!(
+        startup.request_personalization().unwrap(),
+        Personalization::default().snapshot().unwrap()
+    );
+    assert!(pinned.current());
+    let verified_bytes = fs::read(&f.path).unwrap();
+    let equivalent = serde_json::to_vec_pretty(&f.raw()).unwrap();
+    assert_ne!(verified_bytes, equivalent);
+    files::atomic(&f.path, &equivalent).unwrap();
+    assert!(!pinned.current());
+    let mut reads = crate::storage::selection::SelectedReadBudget::new(0, 1, MAX_RECORD as u64, 0);
+    assert!(store.check_runtime_policy(&mut reads).is_err());
+    assert_ne!(
+        edit(Operation::Set, &f.set("Refuse equivalent rewrite.")).status,
+        Status::Ok
+    );
+    assert_eq!(fs::read(&f.path).unwrap(), equivalent);
+    files::atomic(&f.path, &verified_bytes).unwrap();
+    assert!(pinned.current());
+    let mut foreign = f.raw();
+    foreign["model"] = json!("external model change");
+    files::atomic(&f.path, &serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert!(!pinned.current());
+    assert_ne!(edit(Operation::Set, &f.set("Refuse.")).status, Status::Ok);
+    assert_eq!(f.raw(), foreign);
+    drop(endpoint);
+    assert_eq!(edit(Operation::Set, &f.set("Busy.")).status, Status::Busy);
+    drop(store);
+    assert_eq!(
+        edit(Operation::Set, &f.set("Offline.")).runtime_activation,
+        "restart-required"
+    );
+}
+
+#[test]
 fn raw_declarations_and_retained_records_survive_all_mutations_and_reload() {
     for version in [1, 4] {
         for local in [false, true] {

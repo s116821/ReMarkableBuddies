@@ -3,8 +3,15 @@
 `reader-buddy --handwriting` is an offline command with one strict bounded JSON
 request on stdin and one JSON report on stdout. Select an existing owned configuration
 with `REMARKABLE_BUDDIES_CONFIG`. It does not start a model, device or sync worker.
-The first delivery is local-only correction retention, not improved recognition,
-automatic learning, training or Reader/Writer/native integration.
+Stop Buddy before using this command against its local store.
+
+With `handwriting.enabled` set to `true` and `handwriting.profile` set to the
+confirmed profile ID, the running service can send up to three eligible example
+images and their original and corrected text to the configured recognition model.
+It excludes the target image. Writer uses the examples to read the instruction
+even when Reader is disabled. For a current-page note, it reuses those examples
+to extract the page content and leaves them out of the drafting request.
+Ordinary follow-up messages do not register examples or train the model.
 
 The coordinated [central change](https://github.com/s116821/ReMarkableBuddiesDocs/pull/106)
 defines confirm/update/inspect/query/forget/status fields, limits and exact report
@@ -25,6 +32,5 @@ The command holds ordinary local ownership through actual output and excludes
 existing/future legacy publishers while its report is live. Selected/shared/isolated
 sync modes are unsupported. Reads validate bounded retained causal closure, including
 known-key tombstones, before calling metadata a usable correction. Exhausted or
-incomplete closure refuses; omitted samples are not all decoded. No supported
-sample display, model consumption, learning efficacy or cross-device activation
-follows from an available stored record.
+incomplete closure refuses; omitted samples are not all decoded. Storing a record alone
+does not enable a profile or guarantee better recognition.

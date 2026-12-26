@@ -1,6 +1,31 @@
 //! Real selected Workflow source route. Historical pixels confer no output lease.
+// The researched route is deliberately disabled pending intent admission.
+#[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) mod editor;
+
+#[cfg(feature = "installed-resident-output")]
+pub(crate) fn editor_shortcut_configured() -> bool {
+    std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return")
+}
+
+#[allow(dead_code)]
+pub(super) mod original_pdf;
+#[cfg(feature = "installed-resident-output")]
+mod selected_first_page;
+#[cfg(feature = "installed-resident-output")]
+mod selected_typed;
+
+#[cfg(feature = "installed-resident-output")]
+use super::resident_output::{runtime_session, StockAppendSource};
 #[cfg(test)]
 use super::resident_runtime::ReadOnlyAdmission;
+#[cfg(all(
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+use super::resident_supervisor::writer_request::{
+    GenerationPin, SelectedRefinement, SlotAction, WriterAtRelease,
+};
 use super::{
     resident_request::{FailureKind, RequestFailure},
     resident_runtime::{ReadOnlyRequest as Request, ResidentRuntime},
@@ -9,6 +34,8 @@ use super::{
         recovery::activation::{InstalledReaderSelection, Session},
     },
 };
+#[cfg(feature = "installed-resident-output")]
+use crate::device::stock_notebook::StockSwipeBeforeDispatch;
 use crate::{
     conversation::ResidentSourceCapture,
     device::request_input::{InputProgress, ReleasedReaderInput, RequestInput, ResidentGesture},
@@ -16,7 +43,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use remarkable_open_sdk::{
-    native_adapter::{Reply, RuntimeIdentity},
+    native_adapter::{HistoricalCapture, ReaderFacts, Reply, RuntimeIdentity},
     OperationId, Uuid,
 };
 use std::{
@@ -25,6 +52,46 @@ use std::{
 };
 
 pub(super) const ACQUISITION: Duration = Duration::from_secs(90);
+pub(super) const ORDINARY_RESEARCH_AFTER_ACQUISITION: Duration = Duration::from_secs(270);
+#[cfg(feature = "installed-resident-output")]
+const LEGACY_INSTALLED_CAPTURE_PAGES: usize = 17;
+const LEGACY_INSERTION_PAGES: usize = 16;
+
+fn native_insertion_page_limit(installed_editor: bool) -> usize {
+    if installed_editor {
+        remarkable_open_sdk::native_adapter::MAX_EDITOR_ORIGINAL_PAGES
+    } else {
+        LEGACY_INSERTION_PAGES
+    }
+}
+#[cfg(feature = "installed-resident-output")]
+type OrdinaryBookCapture = (
+    ResidentSourceCapture,
+    Result<Option<original_pdf::OrdinaryBookSource>>,
+);
+
+#[derive(Debug)]
+pub(super) struct FinalizedCancellation;
+
+impl std::fmt::Display for FinalizedCancellation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Resident source request canceled")
+    }
+}
+
+impl std::error::Error for FinalizedCancellation {}
+
+#[derive(Debug)]
+struct ForegroundInterrupted;
+
+impl std::fmt::Display for ForegroundInterrupted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Resident source request canceled")
+    }
+}
+
+impl std::error::Error for ForegroundInterrupted {}
+
 fn operation() -> OperationId {
     OperationId(Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID"))
 }
@@ -38,6 +105,11 @@ fn admitted_progress(deadline: Instant, progress: impl FnOnce() -> Result<()>) -
 }
 
 trait SourceSession {
+    fn check_selection(
+        &self,
+        selection: &InstalledReaderSelection,
+        deadline: Instant,
+    ) -> Result<()>;
     fn pulse(&mut self, health: &mut ServiceHealth) -> Result<()>;
     fn delivery(
         &mut self,
@@ -46,8 +118,59 @@ trait SourceSession {
         deadline: Instant,
     ) -> std::result::Result<(), RequestFailure>;
     fn runtime(&self) -> &ResidentRuntime;
+    #[cfg(feature = "installed-resident-output")]
+    fn editor(&mut self) -> Option<&mut Session> {
+        None
+    }
+    #[cfg(feature = "installed-resident-output")]
+    fn show_pending(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: remarkable_open_sdk::PageKey,
+        input: &mut RequestInput,
+        request_deadline: Instant,
+    ) -> Option<Result<()>> {
+        if !editor::matches_preview(&self.identity()) {
+            return None;
+        }
+        Some(self.editor()?.offer_reader_progress(
+            health,
+            input,
+            operation(),
+            page,
+            request_deadline,
+        ))
+    }
     fn identity(&self) -> RuntimeIdentity {
         self.runtime().identity().clone()
+    }
+    #[cfg(feature = "installed-resident-output")]
+    fn supports_editor_order(&self) -> bool {
+        editor::matches_preview(&self.identity())
+    }
+    #[cfg(feature = "installed-resident-output")]
+    fn supports_question_ink(&self) -> bool {
+        editor::matches_preview(self.runtime().identity())
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    fn writer_at_release(&self, _released_boot_second: u64) -> Result<WriterAtRelease> {
+        Ok(WriterAtRelease::Empty)
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    fn writer_request_for_page(
+        &self,
+        _document: crate::storage::Uuid,
+        _page: crate::storage::Uuid,
+        _selected: SelectedRefinement,
+        _action: SlotAction,
+    ) -> Result<Option<crate::writer::Request>> {
+        Ok(None)
     }
     #[cfg(all(
         feature = "development-resident-bootstrap",
@@ -57,7 +180,17 @@ trait SourceSession {
         &self,
         _document: crate::storage::Uuid,
         _page: crate::storage::Uuid,
-    ) -> Result<Option<crate::writer::Request>> {
+        _selected: Option<&GenerationPin>,
+    ) -> Result<Option<super::resident_supervisor::writer_request::InstalledRequest>> {
+        Ok(None)
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    fn peek_regional_writer(
+        &self,
+    ) -> Result<Option<super::resident_supervisor::writer_request::RegionalPin>> {
         Ok(None)
     }
     fn reconnect(
@@ -96,6 +229,20 @@ trait SourceSession {
     }
 }
 impl SourceSession for Session {
+    fn check_selection(
+        &self,
+        selection: &InstalledReaderSelection,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.check_output_selection(selection, deadline)
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    fn writer_at_release(&self, released_boot_second: u64) -> Result<WriterAtRelease> {
+        Session::writer_at_release(self, released_boot_second)
+    }
     fn pulse(&mut self, health: &mut ServiceHealth) -> Result<()> {
         self.source_pulse(health)
     }
@@ -110,6 +257,23 @@ impl SourceSession for Session {
     fn runtime(&self) -> &ResidentRuntime {
         self.source_runtime()
     }
+    #[cfg(feature = "installed-resident-output")]
+    fn editor(&mut self) -> Option<&mut Session> {
+        Some(self)
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    fn writer_request_for_page(
+        &self,
+        document: crate::storage::Uuid,
+        page: crate::storage::Uuid,
+        selected: SelectedRefinement,
+        action: SlotAction,
+    ) -> Result<Option<crate::writer::Request>> {
+        Session::writer_request_for_page(self, document, page, selected, action)
+    }
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
@@ -118,8 +282,18 @@ impl SourceSession for Session {
         &self,
         document: crate::storage::Uuid,
         page: crate::storage::Uuid,
-    ) -> Result<Option<crate::writer::Request>> {
-        Session::take_writer_request(self, document, page)
+        selected: Option<&GenerationPin>,
+    ) -> Result<Option<super::resident_supervisor::writer_request::InstalledRequest>> {
+        Session::take_writer_request(self, document, page, selected)
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    fn peek_regional_writer(
+        &self,
+    ) -> Result<Option<super::resident_supervisor::writer_request::RegionalPin>> {
+        Session::peek_regional_writer(self)
     }
     fn reconnect(
         &mut self,
@@ -185,16 +359,289 @@ impl Factory for InstalledFactory {
     }
 }
 
-#[derive(Clone)]
-struct PlacedOutput {
-    target: remarkable_open_sdk::native_adapter::ReaderFacts,
-    runtime: RuntimeIdentity,
-    newly_created: bool,
+/// A retained notice or Writer result can start the next draft after an exact save.
+/// Keep the conversation revision out of the keyboard renderer.
+pub(crate) enum ResidentReply<'a> {
+    Text(super::resident_output::ResidentOutputText<'a>),
+    #[cfg(feature = "installed-resident-output")]
+    Retained {
+        text: super::resident_output::ResidentOutputText<'a>,
+        root: crate::storage::Uuid,
+    },
 }
 
-struct OpenedReaderPage {
+impl<'a> From<super::resident_output::ResidentOutputText<'a>> for ResidentReply<'a> {
+    fn from(text: super::resident_output::ResidentOutputText<'a>) -> Self {
+        Self::Text(text)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OutputPurpose<'a> {
+    #[cfg(feature = "installed-resident-output")]
+    Open {
+        retained: &'a HistoricalCapture,
+        recover_confirmed: bool,
+    },
+    Render(super::resident_output::ResidentOutputText<'a>),
+}
+
+/// Use the observation itself only when the caller has just checked the
+/// selected page and full order, with no intervening classification or effect.
+#[derive(Clone, Copy)]
+enum PageTurn<'a> {
+    Next(&'a ReaderFacts),
+    NextFromObservation(&'a ReaderFacts),
+    Previous(&'a ReaderFacts),
+}
+
+#[derive(Clone)]
+struct PlacedOutput {
+    target: ReaderFacts,
+    runtime: RuntimeIdentity,
+    newly_created: bool,
+    #[cfg(feature = "installed-resident-output")]
+    conversation: crate::storage::Uuid,
+    #[cfg(feature = "installed-resident-output")]
+    recovered: bool,
+    #[cfg(feature = "installed-resident-output")]
+    stock_append: Option<crate::storage::Uuid>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+enum RecognitionFeedback {
+    Title,
+    ReusedHeading,
+}
+
+// A request-local binding to the page already opened, never a live write lease.
+#[cfg(feature = "installed-resident-output")]
+struct OpenedOutput {
     placement: PlacedOutput,
-    binding: crate::conversation::HistoricalPageAssociation,
+    association: crate::conversation::HistoricalPageAssociation,
+    initial_display: bool,
+    recognition_feedback: Option<RecognitionFeedback>,
+    request_deadline: Instant,
+    render_started: bool,
+    answer_retained: bool,
+    prefix: Option<DisplayedReaderPrefix>,
+    reopened_watch: Option<Box<dyn super::resident_output::ReaderSaveObservation>>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn portrait_question(bounds: [i32; 4]) -> Option<remarkable_open_sdk::native_adapter::InkRect> {
+    use remarkable_open_sdk::native_adapter::InkRect;
+
+    // Scale edges, not widths. Both axes use 1404/768 = 1872/1024 = 117/64.
+    let area = crate::conversation::reader_plan::checked_region(bounds).ok()?;
+    if bounds == [0, 0, 768, 1024] {
+        return None;
+    }
+    let edges = |start: i32, length: i32| {
+        let first = start as u32 * 117 / 64;
+        let end = ((start + length) as u32 * 117).div_ceil(64);
+        (first as u16, (end - first) as u16)
+    };
+    let (x, width) = edges(area.x, area.width);
+    let (y, height) = edges(area.y, area.height);
+    Some(InkRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn runtime_fingerprint(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn matches_runtime(
+    binding: &crate::conversation::HistoricalPageAssociation,
+    runtime: &RuntimeIdentity,
+) -> bool {
+    binding.receipt().matches_resident_producer(
+        &runtime_fingerprint(&runtime.adapter_sha256),
+        &runtime_fingerprint(&runtime.profile_sha256),
+    )
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn tracks_first_notebook_output(binding: &crate::conversation::HistoricalPageAssociation) -> bool {
+    use super::resident_output::development::{UNIFIED_BINDING_PROCEDURE, UNWRITTEN_SCENE};
+
+    let receipt = binding.receipt();
+    binding.locally_installed()
+        && receipt.acquisition.is_inserted()
+        && receipt.source.evidence_procedure == UNIFIED_BINDING_PROCEDURE
+        && (receipt.persisted_revision == UNWRITTEN_SCENE
+            || crate::storage::valid_digest(&receipt.persisted_revision))
+}
+
+#[cfg(feature = "installed-resident-output")]
+struct DisplayedReaderPrefix {
+    question: Option<String>,
+    typed: String,
+    // Confirm all staged text and the final answer against the original scene.
+    watch: Box<dyn super::resident_output::ReaderSaveObservation>,
+    // A missing save event can be retried. A lost or conflicting witness is final.
+    prewrite: Result<Option<super::resident_output::ReaderReplySave>, ()>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl DisplayedReaderPrefix {
+    fn saved_revision(&self) -> Option<&str> {
+        let saved = self.prewrite.as_ref().ok()?.as_ref()?;
+        saved.observation.content_revision.as_deref()
+    }
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) struct SelectedReaderPrefix {
+    reused: Option<SelectedFirstOutputTarget>,
+    pub(in crate::workflow) question: String,
+    typed: String,
+    output: super::resident_output::SelectedFirstRenderer,
+    prewrite: Result<Option<super::resident_output::ReaderReplySave>, ()>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl SelectedReaderPrefix {
+    pub(in crate::workflow) fn saved_question(
+        &self,
+    ) -> Option<&crate::conversation::SourceObservation> {
+        Some(&self.prewrite.as_ref().ok()?.as_ref()?.observation)
+    }
+}
+
+#[cfg(feature = "installed-resident-output")]
+struct ReaderSave {
+    watch: Box<dyn super::resident_output::ReaderSaveObservation>,
+    // An early listener is possible only after the final key release.
+    released_page: Option<remarkable_open_sdk::PageKey>,
+    expected: String,
+    binding_revision: crate::storage::Uuid,
+    render_session: String,
+    render_profile: String,
+    pending: Option<ReaderSavePending>,
+    question_ink: Option<(Request, Instant)>,
+    input: Option<RequestInput>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+enum ReaderSavePending {
+    // Titles, notices and Writer results already have a root. None settles a Reader answer.
+    DraftBoundary(crate::storage::Uuid),
+    Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
+    Selected(SelectedSave),
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(super) enum SelectedSave {
+    Answer(Box<crate::conversation::selected_reader_output::Pending>),
+    Blank {
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        binding: Box<crate::conversation::SelectedBindingCandidate>,
+    },
+    Notice {
+        reader: crate::conversation::SelectedAdmission,
+        conversation: crate::storage::Uuid,
+        document: crate::storage::Uuid,
+        page: crate::storage::Uuid,
+        root: crate::storage::Uuid,
+        revision: crate::storage::Uuid,
+    },
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(crate) struct SelectedFirstOutputTarget {
+    conversation: crate::storage::Uuid,
+    source: crate::conversation::SourceObservation,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl SelectedFirstOutputTarget {
+    fn after_saved_question(
+        mut self,
+        saved: crate::conversation::SourceObservation,
+    ) -> Result<Self> {
+        ensure!(
+            saved.document == self.source.document
+                && saved.page == self.source.page
+                && saved.session == self.source.session
+                && saved.capability_revision == self.source.capability_revision
+                && saved.visit == self.source.visit
+                && saved
+                    .content_revision
+                    .as_deref()
+                    .is_some_and(crate::storage::valid_digest)
+                && saved.content_revision != self.source.content_revision,
+            "Shared Reader question was not saved on the original visit"
+        );
+        self.source.content_revision = saved.content_revision;
+        Ok(self)
+    }
+
+    pub(in crate::workflow) fn for_reused_stock(
+        binding: &crate::conversation::SelectedBindingCandidate,
+        opened: &crate::device::stock_reader::Selection,
+        revision: &str,
+    ) -> Result<Self> {
+        let receipt = binding.receipt();
+        let order = opened.order();
+        anyhow::ensure!(
+            receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && receipt.observed_document == opened.document()
+                && receipt.observed_page == opened.page()
+                && order
+                    .windows(2)
+                    .any(|pair| pair == [receipt.source.page, opened.page()])
+                && crate::storage::valid_digest(revision),
+            "selected stock output differs from the verified reused page"
+        );
+        Ok(Self {
+            conversation: receipt.conversation,
+            source: crate::conversation::SourceObservation {
+                document: opened.document(),
+                page: opened.page(),
+                session: opened.session.clone(),
+                visit: opened.visit.clone(),
+                content_revision: Some(revision.into()),
+                order_revision: Some(crate::storage::digest(&serde_json::to_vec(&order)?)),
+                capability_revision: crate::device::stock_reader::PROCEDURE.into(),
+                evidence_procedure: crate::conversation::STOCK_REUSED_PREWRITE.into(),
+            },
+        })
+    }
+
+    pub(in crate::workflow) fn for_stock(
+        binding: &crate::conversation::SelectedBindingCandidate,
+        opened: &crate::device::stock_reader::Selection,
+    ) -> Result<Self> {
+        let receipt = binding.receipt();
+        anyhow::ensure!(
+            receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && receipt.observed_document == opened.document()
+                && receipt.observed_page == opened.page()
+                && receipt.observed_order == opened.order()
+                && receipt.source.session == opened.session,
+            "selected stock output differs from its first opening"
+        );
+        Ok(Self {
+            conversation: receipt.conversation,
+            source: receipt.source.clone(),
+        })
+    }
+
+    pub(crate) fn conversation(&self) -> crate::storage::Uuid {
+        self.conversation
+    }
+
+    pub(crate) fn source(&self) -> &crate::conversation::SourceObservation {
+        &self.source
+    }
 }
 
 pub(super) struct ResidentSourceOwner {
@@ -204,19 +651,124 @@ pub(super) struct ResidentSourceOwner {
     session: Option<Box<dyn SourceSession>>,
     input: Option<RequestInput>,
     gesture: Option<ResidentGesture>,
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    writer_at_release: WriterAtRelease,
     deadline: Option<Instant>,
     reconnect: bool,
     canceled: bool,
+    foreground_interrupted: bool,
     fatal: bool,
-    captured_source: Option<remarkable_open_sdk::native_adapter::ReaderFacts>,
+    captured_source: Option<ReaderFacts>,
     #[cfg(feature = "installed-resident-output")]
-    opened_reader: Option<OpenedReaderPage>,
+    opened_output: Option<OpenedOutput>,
+    #[cfg(feature = "installed-resident-output")]
+    pending_label: bool,
+    #[cfg(feature = "installed-resident-output")]
+    reader_save: Option<ReaderSave>,
+    #[cfg(feature = "installed-resident-output")]
+    editor: editor::DraftInput,
+    #[cfg(all(test, feature = "installed-resident-output"))]
+    ordinary_pdf_fixture: Option<(std::path::PathBuf, std::path::PathBuf)>,
+    #[cfg(all(feature = "installed-resident-output", test))]
+    original_book_fixture_selected: bool,
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
     ))]
     development_diagnostics: Option<std::path::PathBuf>,
 }
+
+#[cfg(feature = "installed-resident-output")]
+impl super::Workflow {
+    // The first gesture's guard ends with that request. Carry the guard from
+    // this Submit through the clear and reply, then retire it with this turn.
+    pub(super) fn with_native_reply_input<T>(
+        &mut self,
+        expected: &crate::conversation::SourceObservation,
+        mut input: RequestInput,
+        write: impl FnOnce(
+            &mut Self,
+            &mut RequestInput,
+            &RuntimeIdentity,
+            super::resident_output::ReplyKeyboard,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.check_request_progress()?;
+        let identity = self
+            .resident_source
+            .as_ref()
+            .and_then(ResidentSourceOwner::native_reply_identity)
+            .context("Native editor unavailable for Submit")?;
+        ensure!(
+            runtime_session(&identity) == expected.session,
+            "Native editor changed"
+        );
+        let keyboard = match self
+            .resident_source
+            .as_ref()
+            .and_then(|owner| owner.editor.shared_keyboard.clone())
+        {
+            Some(keyboard) => {
+                let pin = self
+                    .resident_source
+                    .as_ref()
+                    .context("Missing selected Reader")?
+                    .installed_output()?
+                    .context("Selected editor profile absent")?;
+                pin.current()?;
+                ensure!(pin.admits(&identity), "Selected editor changed");
+                keyboard
+            }
+            None => self
+                .device
+                .resident_output_backend()
+                .context("Native output backend absent")?
+                .typed_reply_keyboard(&identity)?,
+        };
+        let path = keyboard
+            .try_borrow_mut()?
+            .owned_sysfs()?
+            .context("Native keyboard absent")?;
+        let result = input
+            .bind_owned_keyboard(&path)
+            .and_then(|()| write(self, &mut input, &identity, keyboard));
+        if input.integrity_lost() {
+            self.resident_source
+                .as_mut()
+                .context("Native editor ended")?
+                .fail_idle(
+                    self.service_health
+                        .as_ref()
+                        .context("Service health absent")?,
+                );
+            anyhow::bail!("Native Submit input lost");
+        }
+        result
+    }
+}
+
+#[cfg(feature = "installed-resident-output")]
+struct StockNotebookRequest<'a> {
+    owner: &'a mut ResidentSourceOwner,
+    health: &'a mut ServiceHealth,
+    end: Instant,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl super::resident_output::StockNotebookObservation for StockNotebookRequest<'_> {
+    fn progress(&mut self) -> Result<()> {
+        admitted_progress(self.end, || self.owner.progress(self.health))
+    }
+
+    fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts> {
+        self.owner
+            .output_observe_with(self.health, self.end.min(end), Some(input))
+    }
+}
+
 impl ResidentSourceOwner {
     pub(super) fn new(selection: InstalledReaderSelection, store: Arc<Store>) -> Self {
         Self {
@@ -226,13 +778,29 @@ impl ResidentSourceOwner {
             session: None,
             input: None,
             gesture: None,
+            #[cfg(all(
+                feature = "development-resident-bootstrap",
+                feature = "development-input-diagnostics"
+            ))]
+            writer_at_release: WriterAtRelease::Unobserved,
             deadline: None,
             reconnect: false,
             canceled: false,
+            foreground_interrupted: false,
             fatal: false,
             captured_source: None,
             #[cfg(feature = "installed-resident-output")]
-            opened_reader: None,
+            opened_output: None,
+            #[cfg(feature = "installed-resident-output")]
+            pending_label: false,
+            #[cfg(feature = "installed-resident-output")]
+            reader_save: None,
+            #[cfg(feature = "installed-resident-output")]
+            editor: editor::DraftInput::default(),
+            #[cfg(all(test, feature = "installed-resident-output"))]
+            ordinary_pdf_fixture: None,
+            #[cfg(all(feature = "installed-resident-output", test))]
+            original_book_fixture_selected: false,
             #[cfg(all(
                 feature = "development-resident-bootstrap",
                 feature = "development-input-diagnostics"
@@ -286,6 +854,9 @@ impl ResidentSourceOwner {
             || RequestInput::new(corner.clone(), None),
         )?;
         session.finish_source_request();
+        #[cfg(feature = "installed-resident-output")]
+        self.editor
+            .configure(corner, session.source_runtime().identity());
         self.session = Some(Box::new(session));
         self.reconnect = true;
         log::info!("Resident Reader activated before the first request");
@@ -300,20 +871,54 @@ impl ResidentSourceOwner {
         &mut self,
         corner: crate::device::touch::TriggerCorner,
         health: &mut ServiceHealth,
+        deadline: Option<Instant>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.activate_at_startup_with_input(
+            health,
+            deadline,
+            || RequestInput::new(corner.clone(), None),
+            check,
+        )?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(session) = self.session.as_ref() {
+            if self.installed_output_selected() {
+                self.editor.configure_shared(corner, &session.identity())?;
+            } else {
+                self.editor.configure_shortcut(corner, &session.identity());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    fn activate_at_startup_with_input(
+        &mut self,
+        health: &mut ServiceHealth,
+        deadline: Option<Instant>,
+        input: impl FnOnce() -> Result<RequestInput>,
+        check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         ensure!(
             !self.fatal && self.session.is_none() && self.input.is_none(),
             "resident startup activation requires an unused owner"
         );
+        if let Some(deadline) = deadline {
+            before(deadline)?;
+        }
         // Startup observes quiet input without creating a released Reader request.
-        let mut input = RequestInput::new(corner, None)?;
+        let mut input = input()?;
         input.require_quiet()?;
+        check()?;
         let mut session = self.factory.activate(
             &self.selection,
             self.store.clone(),
             health,
             &mut input,
-            Instant::now() + ACQUISITION,
+            deadline.unwrap_or_else(|| Instant::now() + ACQUISITION),
         )?;
         session.finish();
         self.session = Some(session);
@@ -329,15 +934,77 @@ impl ResidentSourceOwner {
         self.fatal
     }
     pub(super) fn canceled(&self) -> bool {
-        self.canceled
+        self.canceled || self.foreground_interrupted
     }
     pub(super) fn blank_start_requested(&self) -> bool {
         self.gesture == Some(ResidentGesture::BlankStart)
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn shared_heading_pending(&self) -> bool {
+        matches!(
+            self.reader_save
+                .as_ref()
+                .and_then(|save| save.pending.as_ref()),
+            Some(ReaderSavePending::Selected(SelectedSave::Blank { .. }))
+        )
+    }
+
+    pub(super) fn admits_release(
+        &mut self,
+        released: &ReleasedReaderInput,
+        config: Option<&crate::config::Config>,
+    ) -> Result<bool> {
+        let reader = config.is_none_or(|settings| settings.reader_enabled());
+        let writer = config.is_none_or(|settings| settings.admits_writer(false));
+        if released.gesture == ResidentGesture::BlankStart {
+            return Ok(reader || writer);
+        }
+        #[cfg(all(
+            feature = "development-resident-bootstrap",
+            feature = "development-input-diagnostics"
+        ))]
+        if writer && self.selection.has_installed_output() {
+            // A failed read cannot carry over a previously observed request.
+            self.writer_at_release = WriterAtRelease::Unavailable;
+            self.writer_at_release = match (&self.session, released.released_boot_second) {
+                (Some(session), Some(second)) => session.writer_at_release(second)?,
+                _ => WriterAtRelease::Unobserved,
+            };
+            return Ok(reader
+                || (cfg!(feature = "installed-resident-output")
+                    && config.is_some_and(|settings| {
+                        super::conversation_dispatch::RuntimeRoute::for_config(settings)
+                            == super::conversation_dispatch::RuntimeRoute::OrdinaryLocal
+                    }))
+                || matches!(
+                    self.writer_at_release,
+                    WriterAtRelease::Refinement(_) | WriterAtRelease::Generation(_)
+                ));
+        }
+        Ok(reader)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn installed_output_selected(&self) -> bool {
         self.selection.has_installed_output()
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn native_reply_identity(&self) -> Option<RuntimeIdentity> {
+        // After finish(), the captured page and touch observer are gone. The
+        // retained session lets the editor report a fresh conversation visit.
+        if !self.installed_output_selected()
+            || self.input.is_some()
+            || self.captured_source.is_some()
+            || self.opened_output.is_some()
+            || self.deadline.is_some()
+            || self.fatal
+            || self.canceled()
+        {
+            return None;
+        }
+        Some(self.session.as_ref()?.identity())
     }
 
     /// An unbound final page has no successor to reuse. The original
@@ -355,10 +1022,14 @@ impl ResidentSourceOwner {
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
     ))]
-    pub(super) fn take_installed_writer(
+    pub(super) fn installed_writer_for_page(
         &self,
         capture: &ResidentSourceCapture,
-    ) -> Result<Option<super::resident_output::SelectedConversationRequest>> {
+        action: SlotAction,
+    ) -> Result<Option<crate::writer::Request>> {
+        let WriterAtRelease::Refinement(selected) = self.writer_at_release else {
+            return Ok(None);
+        };
         if self.gesture != Some(ResidentGesture::Reader) || !self.selection.has_installed_output() {
             return Ok(None);
         }
@@ -366,30 +1037,116 @@ impl ResidentSourceOwner {
             .session
             .as_ref()
             .context("resident Writer session absent")?;
+        session.writer_request_for_page(capture.document(), capture.page(), selected, action)
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(super) fn take_installed_writer(
+        &self,
+        capture: &ResidentSourceCapture,
+    ) -> Result<Option<super::resident_output::SelectedConversationRequest>> {
+        if self.gesture != Some(ResidentGesture::Reader) || !self.selection.has_installed_output() {
+            return Ok(None);
+        }
+        let selected = match &self.writer_at_release {
+            WriterAtRelease::Generation(pin) => Some(pin),
+            // A first Reader gesture can start the session that owns the slot.
+            WriterAtRelease::Unobserved => None,
+            _ => return Ok(None),
+        };
+        use super::{
+            resident_output::SelectedConversationRequest,
+            resident_supervisor::writer_request::InstalledRequest,
+        };
+
+        let session = self
+            .session
+            .as_ref()
+            .context("resident Writer session absent")?;
         Ok(session
-            .take_writer_request(capture.document(), capture.page())?
-            .map(
-                |request| super::resident_output::SelectedConversationRequest::WriterRefinement {
-                    request,
-                    require_current_draft: true,
-                },
-            ))
+            .take_writer_request(capture.document(), capture.page(), selected)?
+            .map(|request| match request {
+                InstalledRequest::GenerateRegion(_) => {
+                    SelectedConversationRequest::UnsupportedRegionalWriter
+                }
+                InstalledRequest::GenerateCurrentTarget(request) => {
+                    SelectedConversationRequest::WriterCurrentTarget(
+                        crate::writer::target::CurrentRequest {
+                            operation: request.operation,
+                            request: request.request,
+                            guidance: request.guidance,
+                        },
+                    )
+                }
+            }))
+    }
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(super) fn regional_writer_for_release(
+        &self,
+        gesture: ResidentGesture,
+    ) -> Result<Option<super::resident_supervisor::writer_request::RegionalPin>> {
+        if gesture != ResidentGesture::Reader || !self.selection.has_installed_output() {
+            return Ok(None);
+        }
+        self.session
+            .as_ref()
+            .map(|session| session.peek_regional_writer())
+            .transpose()
+            .map(Option::flatten)
     }
     pub(super) fn begin(
         &mut self,
         released: ReleasedReaderInput,
         health: &mut ServiceHealth,
     ) -> Result<()> {
+        self.begin_with_check(released, health, || Ok(()))
+    }
+
+    pub(super) fn begin_with_check(
+        &mut self,
+        released: ReleasedReaderInput,
+        health: &mut ServiceHealth,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.begin_until(released, health, ACQUISITION, check)
+    }
+
+    pub(super) fn begin_until(
+        &mut self,
+        released: ReleasedReaderInput,
+        health: &mut ServiceHealth,
+        acquisition: Duration,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            acquisition <= ACQUISITION,
+            "resident acquisition may only be clamped"
+        );
         ensure!(
             !self.fatal && self.input.is_none(),
             "Resident source request cannot restart"
         );
-        self.deadline = Some(released.released_at + ACQUISITION);
+        #[cfg(feature = "installed-resident-output")]
+        {
+            // The next release can arrive before the idle loop sees the save.
+            // Drain a ready reply once, without waiting or writing more keys.
+            self.check_reader_save(None);
+            self.reader_save = None;
+            self.cancel_editor();
+        }
+        self.deadline = Some(released.released_at + acquisition);
         self.input = Some(released.input);
         self.gesture = Some(released.gesture);
         self.canceled = false;
+        self.foreground_interrupted = false;
         self.captured_source = None;
         self.progress(health)?;
+        check()?;
         let deadline = self.deadline.unwrap();
         before(deadline)?;
         let input = self.input.as_mut().unwrap();
@@ -408,6 +1165,7 @@ impl ResidentSourceOwner {
                 }
             }
         } else if self.reconnect {
+            let _timing = crate::measurement::Span::new("resident.source_reconnect");
             let end = deadline.min(Instant::now() + Duration::from_secs(30));
             let result = self.session.as_mut().unwrap().reconnect(health, input, end);
             if let Err(error) = result {
@@ -427,7 +1185,33 @@ impl ResidentSourceOwner {
         self.reconnect = true;
         Err(anyhow::Error::new(error))
     }
+    fn read_failure<T>(&mut self, health: &ServiceHealth, error: RequestFailure) -> Result<T> {
+        if error.kind == FailureKind::Canceled {
+            if let Some(input) = self.input.as_mut() {
+                match input.poll() {
+                    Ok(InputProgress::Canceled) => {
+                        self.foreground_interrupted = true;
+                        self.reconnect = true;
+                        return Err(error.into());
+                    }
+                    Err(lost) => {
+                        self.fatal = true;
+                        health.poison();
+                        return Err(lost);
+                    }
+                    Ok(InputProgress::Quiet) => {}
+                }
+            }
+        }
+        self.failure(health, error)
+    }
     pub(super) fn progress(&mut self, health: &mut ServiceHealth) -> Result<()> {
+        self.captured_progress(health)?;
+        ensure!(!self.foreground_interrupted, ForegroundInterrupted);
+        Ok(())
+    }
+
+    pub(super) fn captured_progress(&mut self, health: &mut ServiceHealth) -> Result<()> {
         ensure!(!self.fatal, "Resident source integrity lost");
         if let Err(error) = health.progress() {
             self.fatal = true;
@@ -443,7 +1227,11 @@ impl ResidentSourceOwner {
         if let Some(input) = &mut self.input {
             match input.poll() {
                 Ok(InputProgress::Quiet) => {}
-                Ok(InputProgress::Canceled) => self.canceled = true,
+                Ok(InputProgress::Canceled) => {
+                    self.foreground_interrupted = true;
+                    #[cfg(feature = "installed-resident-output")]
+                    self.clear_reader_progress();
+                }
                 Err(error) => {
                     self.fatal = true;
                     health.poison();
@@ -454,27 +1242,495 @@ impl ResidentSourceOwner {
         ensure!(!self.canceled, "Resident source request canceled");
         Ok(())
     }
-    pub(super) fn acquisition_current(&mut self, health: &mut ServiceHealth) -> Result<()> {
+
+    pub(super) fn progress_idle(&mut self, health: &mut ServiceHealth) -> Result<()> {
+        self.progress(health)?;
+        #[cfg(feature = "installed-resident-output")]
+        self.check_reader_save(Some(health));
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn check_reader_save(&mut self, health: Option<&mut ServiceHealth>) {
+        if let Some(mut save) = self.reader_save.take() {
+            match self.observe_reader_save(&mut save) {
+                Ok(false) => self.reader_save = Some(save),
+                Ok(true) => {
+                    // The optional ink read would disconnect an early Submit
+                    // or delay starting the first listener on a fast save.
+                    if self.prioritize_saved_composer() {
+                        return;
+                    }
+                    if let (Some(health), Some(input), Some((request, end))) =
+                        (health, save.input.as_mut(), save.question_ink)
+                    {
+                        self.inspect_saved_question(health, input, request, end);
+                    }
+                }
+                Err(_) => {
+                    self.cancel_editor();
+                    log::debug!("Resident Reader save could not be verified");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn defer_reader_save(
+        &mut self,
+        pending: &crate::conversation::PendingResidentReaderOutput,
+        stored_answer: &str,
+    ) -> bool {
+        let Some(save) = self.reader_save.as_mut() else {
+            return false;
+        };
+        if !pending.has_readback_pins() {
+            return false;
+        }
+        // The page witness verifies the typed text. Settlement verifies the
+        // pinned draft body, which can also include the prepared About line.
+        save.pending = Some(ReaderSavePending::Ordinary(Box::new((
+            pending.clone(),
+            stored_answer.to_owned(),
+        ))));
+        true
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn observe_reader_save(&mut self, save: &mut ReaderSave) -> Result<bool> {
+        let input = save
+            .input
+            .as_mut()
+            .context("Reader save input witness absent")?;
+        let pending = save
+            .pending
+            .as_ref()
+            .context("Reader save pending acknowledgment absent")?;
+        // A draft or navigation can flush a reply after the final key.
+        // Keep input loss fatal even when the original page verifies exactly.
+        input.poll()?;
+        let shared_answer = matches!(
+            pending,
+            ReaderSavePending::Selected(SelectedSave::Answer(_))
+        );
+        let observed = save.watch.observe_released(&save.expected, shared_answer)?;
+        let Some((reply, listen_here)) = observed else {
+            return Ok(false);
+        };
+        if reply.baseline.is_some() {
+            input.poll()?;
+        } else {
+            input.require_quiet()?;
+        }
+        let (observation, baseline) = (reply.observation, reply.baseline);
+        ensure!(
+            observation.session == save.render_session
+                && observation.capability_revision == save.render_profile,
+            "Reader save differs from its render session"
+        );
+        if !listen_here {
+            // The saved text can settle the original operation, but its early
+            // listener and adjacent ink query belong to the departed visit.
+            self.cancel_editor();
+            save.question_ink = None;
+            self.editor.recheck_visit();
+        }
+        let ledger = crate::conversation::Ledger::new(self.store.clone());
+        let root = match pending {
+            ReaderSavePending::DraftBoundary(root) => *root,
+            ReaderSavePending::Ordinary(ordinary) => {
+                let (pending, stored_answer) = ordinary.as_ref();
+                ledger.complete_saved_reader_output(
+                    pending,
+                    save.binding_revision,
+                    &save.render_session,
+                    &save.render_profile,
+                    observation.clone(),
+                    stored_answer,
+                )?
+            }
+            ReaderSavePending::Selected(SelectedSave::Notice {
+                reader,
+                conversation,
+                document,
+                page,
+                root,
+                revision,
+            }) => {
+                ensure!(
+                    observation.evidence_procedure
+                        == crate::conversation::INSTALLED_SUBMITTED_READBACK
+                        && observation.document == *document
+                        && observation.page == *page
+                        && !observation.visit.is_empty()
+                        && observation
+                            .content_revision
+                            .as_deref()
+                            .is_some_and(crate::storage::valid_digest),
+                    "Reader notice save differs from its render visit"
+                );
+                if let Some(scene) = baseline {
+                    // The watcher verified the notice and preserved the input
+                    // line. Arm the same draft boundary as a later visit.
+                    let mut observation = observation;
+                    observation.evidence_procedure =
+                        crate::conversation::selected_reviewed_save::INSTALLED_SAVED_DRAFT.into();
+                    observation.order_revision = None;
+                    reader.remember_shared_input(
+                        &observation,
+                        save.binding_revision,
+                        *root,
+                        &scene,
+                        Some(
+                            crate::conversation::selected_reviewed_save::WriterDisplay::Notice(
+                                *revision,
+                            ),
+                        ),
+                    );
+                    if !listen_here {
+                        return Ok(true);
+                    }
+                    let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_notice(
+                        observation, save.binding_revision, *root, scene, *revision,
+                    )?;
+                    self.editor.arm_selected(*conversation, Some(armed));
+                }
+                return Ok(true);
+            }
+            ReaderSavePending::Selected(SelectedSave::Blank { reader, binding }) => {
+                if let Some(page) = baseline {
+                    let armed = super::orchestrator::stock_reader::StockTypedBaseline::remember_shared_blank(
+                        reader, binding, observation, page,
+                    )?;
+                    if listen_here {
+                        self.editor
+                            .arm_selected(binding.receipt().conversation, Some(armed));
+                    }
+                }
+                return Ok(true);
+            }
+            ReaderSavePending::Selected(SelectedSave::Answer(selected)) => {
+                let root = selected.complete_editor_answer(&observation, baseline.as_ref())?;
+                if let Some(page) = baseline.filter(|_| listen_here) {
+                    let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_reply(
+                        observation, selected.binding_revision(), root, page,
+                    ).ok();
+                    self.editor.arm_selected(selected.conversation(), armed);
+                }
+                return Ok(true);
+            }
+        };
+        if let Some(page) = baseline {
+            use super::orchestrator::stock_reader::StockTypedBaseline;
+            if listen_here && self.editor.supports_history() {
+                let armed = StockTypedBaseline::native_arm(
+                    &ledger,
+                    observation.clone(),
+                    save.binding_revision,
+                    root,
+                    page.clone(),
+                )
+                .ok();
+                if matches!(pending, ReaderSavePending::DraftBoundary(_)) {
+                    // A verified composer boundary alone does not grant Undo.
+                    if self.editor.enabled() {
+                        self.editor.stage(armed);
+                    }
+                } else {
+                    self.editor.delivered(armed);
+                }
+            }
+            if !StockTypedBaseline::remember_native_reply(
+                &ledger,
+                observation,
+                save.binding_revision,
+                root,
+                page,
+            ) {
+                log::warn!("Could not cache the conversation for draft recovery");
+            }
+        }
+        Ok(true)
+    }
+    pub(super) fn acquisition_current(&mut self, health: &mut ServiceHealth) -> Result<Instant> {
         let deadline = self
             .deadline
             .context("Resident source requires a released gesture")?;
-        admitted_progress(deadline, || self.progress(health))
+        admitted_progress(deadline, || self.progress(health))?;
+        Ok(deadline)
     }
     pub(super) fn acquire(&mut self, health: &mut ServiceHealth) -> Result<ResidentSourceCapture> {
+        self.acquire_with_check(health, |_| Ok(()))
+    }
+
+    pub(super) fn acquire_with_check(
+        &mut self,
+        health: &mut ServiceHealth,
+        check: impl FnMut(Option<&ReaderFacts>) -> Result<()>,
+    ) -> Result<ResidentSourceCapture> {
+        self.acquire_with_source(health, None, false, check, |_, _, _| Ok(()))
+            .map(|(capture, ())| capture)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn acquire_for_opening(
+        &mut self,
+        health: &mut ServiceHealth,
+    ) -> Result<ResidentSourceCapture> {
+        let retain_peer = self.gesture == Some(ResidentGesture::Reader)
+            && self.installed_output_selected()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.supports_editor_order());
+        let result =
+            self.acquire_with_source(health, None, retain_peer, |_| Ok(()), |_, _, _| Ok(()));
+        if retain_peer && result.is_err() {
+            self.retire_capture_peer();
+        }
+        result.map(|(capture, ())| capture)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn retire_capture_peer(&mut self) {
+        if self.reconnect {
+            return;
+        }
+        if let Some(session) = &mut self.session {
+            session.finish();
+            self.reconnect = true;
+        }
+    }
+
+    /// Acquire the original PDF under the existing released-input owner. The
+    /// caller supplies short selected boundaries and a separate progress check.
+    /// Neither callback may retain a gate across source I/O or worker waits.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(super) fn acquire_original_pdf_with_check(
+        &mut self,
+        health: &mut ServiceHealth,
+        admitted_document: crate::storage::Uuid,
+        acquisition_deadline: Instant,
+        request_deadline: Instant,
+        check: impl FnMut(Option<&ReaderFacts>) -> Result<()>,
+        mut progress: impl FnMut() -> Result<()>,
+    ) -> Result<(ResidentSourceCapture, original_pdf::CapturedOriginalPdf)> {
+        let deadline = self.original_pdf_deadline(acquisition_deadline, request_deadline)?;
+        self.acquire_original_pdf_using(
+            health,
+            deadline,
+            request_deadline,
+            check,
+            |facts, pulse| {
+                original_pdf::ObservedOriginalPdf::observe(
+                    facts,
+                    admitted_document,
+                    deadline,
+                    pulse,
+                )
+            },
+            &mut progress,
+            original_pdf::ObservedOriginalPdf::captured_by_owner,
+        )
+    }
+
+    #[cfg(all(feature = "installed-resident-output", test))]
+    pub(super) fn original_book_fixture_selected(&self) -> bool {
+        self.original_book_fixture_selected
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn acquire_ordinary_book(
+        &mut self,
+        health: &mut ServiceHealth,
+        pdf: bool,
+        epub: bool,
+    ) -> Result<OrdinaryBookCapture> {
+        if self.gesture != Some(ResidentGesture::Reader) {
+            return Ok((self.acquire(health)?, Ok(None)));
+        }
+        let deadline = self.deadline.context("Resident source deadline absent")?;
+        self.acquire_with_source(
+            health,
+            Some(deadline),
+            false,
+            |_| Ok(()),
+            |_owner, _, facts| {
+                // Only metadata is sampled here. Writer arbitration precedes
+                // every byte read from either asset.
+                #[cfg(test)]
+                if let Some((root, _)) = &_owner.ordinary_pdf_fixture {
+                    return Ok(original_pdf::OrdinaryBookSource::pin_fixture(
+                        root, facts, pdf, epub,
+                    )
+                    .map(Some));
+                }
+                Ok(original_pdf::OrdinaryBookSource::pin(facts, pdf, epub).map(Some))
+            },
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn read_ordinary_book(
+        &mut self,
+        health: &mut ServiceHealth,
+        mut source: original_pdf::OrdinaryBookSource,
+    ) -> Result<Option<original_pdf::ObservedOriginalBook>> {
+        let facts = self.current_source_order()?;
+        let deadline = self.deadline.context("Resident source deadline absent")?;
         self.acquisition_current(health)?;
-        let deadline = self.deadline.unwrap();
+        if self.opened_output.is_some() {
+            source.after_opening(&facts)?;
+        }
+        source.read(&facts, deadline, &mut || {
+            self.original_pdf_progress(health, deadline, &mut || Ok(()))
+        })
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn complete_ordinary_book(
+        &mut self,
+        health: &mut ServiceHealth,
+        observed: original_pdf::ObservedOriginalBook,
+        deadline: Instant,
+        retained: Option<original_pdf::OrdinaryBookCache>,
+    ) -> Result<(
+        original_pdf::CapturedOriginalBook,
+        Option<original_pdf::OrdinaryBookCache>,
+    )> {
+        let facts = self.current_source_order()?;
+        let acquired = self.deadline.context("Resident source deadline absent")?;
+        let executable = std::path::Path::new(original_pdf::INSTALLED_EXECUTABLE);
+        #[cfg(test)]
+        let fixture = self.ordinary_pdf_fixture.clone();
+        #[cfg(test)]
+        let executable = fixture
+            .as_ref()
+            .map_or(executable, |(_, path)| path.as_path());
+        observed.complete_ordinary(&facts, executable, deadline, retained, &mut || {
+            self.original_pdf_progress(health, acquired, &mut || Ok(()))
+        })
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn ordinary_book_deadline(&self) -> Result<Instant> {
+        let acquired = self.deadline.context("Resident source deadline absent")?;
+        // Bound both readings, optional research and the final answer using
+        // the original release's acquisition deadline.
+        Ok(acquired + ORDINARY_RESEARCH_AFTER_ACQUISITION)
+    }
+
+    fn original_pdf_deadline(
+        &self,
+        acquisition_deadline: Instant,
+        request_deadline: Instant,
+    ) -> Result<Instant> {
+        ensure!(
+            !self.reconnect
+                && self.captured_source.is_none()
+                && self.gesture == Some(ResidentGesture::Reader)
+                && acquisition_deadline <= request_deadline,
+            "Original PDF capture is unavailable for this release"
+        );
+        let owner_deadline = self
+            .deadline
+            .context("Resident source requires a released gesture")?;
+        Ok(owner_deadline.min(acquisition_deadline))
+    }
+
+    fn original_pdf_progress(
+        &mut self,
+        health: &mut ServiceHealth,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        admitted_progress(deadline, || {
+            self.progress(health)?;
+            progress()
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_original_pdf_using<T>(
+        &mut self,
+        health: &mut ServiceHealth,
+        deadline: Instant,
+        request_deadline: Instant,
+        check: impl FnMut(Option<&ReaderFacts>) -> Result<()>,
+        observe: impl FnOnce(
+            &ReaderFacts,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<original_pdf::ObservedOriginalPdf>,
+        progress: &mut dyn FnMut() -> Result<()>,
+        complete: impl FnOnce(
+            original_pdf::ObservedOriginalPdf,
+            &ReaderFacts,
+            Instant,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<T>,
+    ) -> Result<(ResidentSourceCapture, T)> {
+        let result = self.acquire_with_source(
+            health,
+            Some(deadline),
+            false,
+            check,
+            |owner, health, facts| {
+                let mut pulse = || owner.original_pdf_progress(health, deadline, progress);
+                observe(facts, &mut pulse)
+            },
+        );
+        if result.is_err() && !self.reconnect {
+            // Refuse any retry against this release, even if local PDF
+            // admission failed before the capture request reached the SDK.
+            if let Some(session) = self.session.as_mut() {
+                session.finish();
+            }
+            self.reconnect = true;
+        }
+        let (capture, pdf) = result?;
+        let verified = self
+            .captured_source
+            .clone()
+            .context("Resident PDF capture facts absent")?;
+        let mut pulse = || self.original_pdf_progress(health, deadline, progress);
+        Ok((
+            capture,
+            complete(pdf, &verified, request_deadline, &mut pulse)?,
+        ))
+    }
+
+    fn acquire_with_source<T>(
+        &mut self,
+        health: &mut ServiceHealth,
+        deadline: Option<Instant>,
+        retain_peer: bool,
+        mut check: impl FnMut(Option<&ReaderFacts>) -> Result<()>,
+        observed_source: impl FnOnce(&mut Self, &mut ServiceHealth, &ReaderFacts) -> Result<T>,
+    ) -> Result<(ResidentSourceCapture, T)> {
+        self.acquisition_current(health)?;
+        let prepare_source = deadline.is_some();
+        if let Some(deadline) = deadline {
+            before(deadline)?;
+        }
+        check(None)?;
+        let deadline = deadline.unwrap_or_else(|| self.deadline.unwrap());
         let observation = operation();
         let capture = operation();
         let session = self.session.as_mut().context("Resident Session absent")?;
         let runtime = session.identity();
+        #[cfg(feature = "installed-resident-output")]
+        let editor_order = session.supports_editor_order();
         let input = self.input.as_mut().unwrap();
-        let observed = session.request(
-            health,
-            input,
-            observation,
-            Request::Observe,
-            deadline.min(Instant::now() + Duration::from_secs(10)),
-        );
+        let observed = {
+            let _timing = crate::measurement::Span::new("resident.source_observe");
+            session.request(
+                health,
+                input,
+                observation,
+                Request::Observe,
+                deadline.min(Instant::now() + Duration::from_secs(10)),
+            )
+        };
         let facts = match observed {
             Ok(Reply::Observed(facts)) => facts,
             Ok(other) => {
@@ -482,7 +1738,11 @@ impl ResidentSourceOwner {
                     feature = "development-resident-bootstrap",
                     feature = "development-input-diagnostics"
                 ))]
-                if let Some(directory) = &self.development_diagnostics {
+                if let Some(directory) = self
+                    .development_diagnostics
+                    .as_ref()
+                    .filter(|_| !prepare_source)
+                {
                     // Explicit installed development profile only. A visual sample
                     // permits fixture setup inspection, never page authority.
                     let visual = session.request(
@@ -518,17 +1778,43 @@ impl ResidentSourceOwner {
                 return self.failure(health, error);
             }
         };
+        check(Some(&facts))?;
+        #[cfg(feature = "installed-resident-output")]
+        if self.installed_output_selected() {
+            let limit = if editor_order {
+                remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES
+            } else {
+                LEGACY_INSTALLED_CAPTURE_PAGES
+            };
+            ensure!(
+                facts.order().len() <= limit,
+                "Resident source capture supports at most {limit} pages (observed {})",
+                facts.order().len()
+            );
+        }
+        let source = observed_source(self, health, &facts)?;
+        if prepare_source {
+            check(Some(&facts))?;
+        }
         before(deadline)?;
-        let reply = session.request(
-            health,
-            input,
-            capture,
-            Request::CaptureSource(facts.clone()),
-            deadline.min(Instant::now() + Duration::from_secs(10)),
-        );
-        // End only this socket/request. Native Session/child remains owned.
-        session.finish();
-        self.reconnect = true;
+        let session = self.session.as_mut().context("Resident Session absent")?;
+        let input = self.input.as_mut().unwrap();
+        let reply = {
+            let _timing = crate::measurement::Span::new("resident.source_pixels");
+            session.request(
+                health,
+                input,
+                capture,
+                Request::CaptureSource(facts.clone()),
+                deadline.min(Instant::now() + Duration::from_secs(10)),
+            )
+        };
+        // An immediate native opening can use the same authenticated peer.
+        // Navigation and insertion still require fresh admission.
+        if !retain_peer || !matches!(&reply, Ok(Reply::Captured(_))) {
+            session.finish();
+            self.reconnect = true;
+        }
         let historical = match reply {
             Ok(Reply::Captured(value)) => value,
             Ok(other) => anyhow::bail!("Resident source capture refused: {other:?}"),
@@ -537,9 +1823,19 @@ impl ResidentSourceOwner {
         self.acquisition_current(health)?;
         self.captured_source = Some(facts.clone());
         // Retain only information actually supplied/validated by this route.
-        match ResidentSourceCapture::from_session(&runtime, observation, capture, facts, historical)
-        {
-            Ok(value) => Ok(value),
+        #[cfg(feature = "installed-resident-output")]
+        let installed_output = self.installed_output_selected();
+        #[cfg(not(feature = "installed-resident-output"))]
+        let installed_output = false;
+        match ResidentSourceCapture::from_session(
+            &runtime,
+            observation,
+            capture,
+            facts,
+            historical,
+            installed_output,
+        ) {
+            Ok(value) => Ok((value, source)),
             Err(error) => {
                 self.fatal = true;
                 Err(error)
@@ -547,8 +1843,35 @@ impl ResidentSourceOwner {
         }
     }
     pub(super) fn deliver(&mut self, health: &mut ServiceHealth) -> Result<()> {
-        self.acquisition_current(health)?;
-        let deadline = self.deadline.unwrap();
+        self.check_source_delivery(health)?;
+        self.deadline = None;
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn opened_request_deadline(&self) -> Result<Instant> {
+        let opened = self
+            .opened_output
+            .as_ref()
+            .context("Reader destination is not bound")?;
+        ensure!(self.deadline.is_some(), "Reader capture already consumed");
+        let deadline = opened.request_deadline;
+        super::resident_request::before(deadline, "Reader request expired")?;
+        Ok(deadline)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn consume_opened_capture(&mut self) -> Result<()> {
+        // Capture delivery was checked before opening the destination.
+        ensure!(
+            self.opened_output.is_some() && self.deadline.take().is_some(),
+            "shared Reader capture was not active"
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_source_delivery(&mut self, health: &mut ServiceHealth) -> Result<Instant> {
+        let deadline = self.acquisition_current(health)?;
         let result = self
             .session
             .as_mut()
@@ -563,34 +1886,209 @@ impl ResidentSourceOwner {
         if let Err(error) = result {
             return self.failure(health, error);
         }
-        #[cfg(feature = "installed-resident-output")]
-        if let Some(opened) = &self.opened_reader {
-            let target = opened.placement.target.clone();
-            let observed = self.output_observe(health, deadline)?;
-            super::resident_output::exact(&observed, &target)?;
-        }
         self.acquisition_current(health)?;
-        self.deadline = None;
-        Ok(())
+        Ok(deadline)
     }
     pub(super) fn finish(&mut self, health: &mut ServiceHealth) -> Result<()> {
         let result = self.progress(health);
-        if let Some(session) = &mut self.session {
+        let canceled = result.is_err() && self.canceled() && !self.fatal && !health.failed();
+        #[cfg(feature = "installed-resident-output")]
+        let retained = !self.canceled
+            && self
+                .opened_output
+                .as_ref()
+                .is_some_and(|output| output.answer_retained);
+        #[cfg(feature = "installed-resident-output")]
+        let edited_after_reply = !self.canceled
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is::<ForegroundInterrupted>());
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(save) = &mut self.reader_save {
+            if (result.is_ok() || edited_after_reply) && save.pending.is_some() {
+                // A save may already be ready. Verify it while the request still
+                // owns the input witness. Later saves are checked at idle.
+                save.input = self.input.take();
+                self.check_reader_save(Some(health));
+            } else {
+                self.reader_save = None;
+            }
+        }
+        // The accepted draft must be cleared on the connection that offered it.
+        #[cfg(feature = "installed-resident-output")]
+        let keep_editor = self.editor.has_successor() && (result.is_ok() || edited_after_reply);
+        #[cfg(not(feature = "installed-resident-output"))]
+        let keep_editor = false;
+        if let Some(session) = self.session.as_mut().filter(|_| !keep_editor) {
             session.finish();
             self.reconnect = true;
         }
         self.input = None;
         self.gesture = None;
+        #[cfg(all(
+            feature = "development-resident-bootstrap",
+            feature = "development-input-diagnostics"
+        ))]
+        {
+            self.writer_at_release = WriterAtRelease::Unobserved;
+        }
         self.deadline = None;
         self.captured_source = None;
         #[cfg(feature = "installed-resident-output")]
         {
-            self.opened_reader = None;
+            self.opened_output = None;
+            self.pending_label = false;
         }
         self.canceled = false;
-        // The old guard is gone, never renewed. Cancellation stayed sticky
-        // throughout its request; only a distinct release can begin another.
-        result
+        self.foreground_interrupted = false;
+        // Input that submitted the successor ended the previous foreground
+        // write. It is not an error for the newly accepted request.
+        if keep_editor {
+            return Ok(());
+        }
+        // Only a distinct release can begin another request.
+        if canceled {
+            #[cfg(feature = "installed-resident-output")]
+            if retained || edited_after_reply {
+                return Ok(());
+            }
+            Err(FinalizedCancellation.into())
+        } else {
+            result
+        }
+    }
+}
+
+enum InsertionFence {
+    Blocked(Uuid),
+    #[cfg(feature = "installed-resident-output")]
+    Recover(Box<super::resident_client::HistoricalAttempt>),
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn replacement_conversation_id(
+    conversation: crate::storage::Uuid,
+    page: crate::storage::Uuid,
+) -> crate::storage::Uuid {
+    crate::writer::stage(
+        conversation,
+        &format!("deleted-buddy-page-conversation:{page}"),
+    )
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn matches_native_binding(
+    receipt: &crate::conversation::BindingReceipt,
+    attempt: &super::resident_client::HistoricalAttempt,
+) -> bool {
+    let Some(insertion) = attempt.possible_insertion() else {
+        return false;
+    };
+    let source = insertion.source.page();
+    let stored = |id: Uuid| crate::storage::Uuid::from_bytes(*id.as_bytes());
+    matches!(&attempt.reply, Some(Reply::InsertionObserved { target, after_order })
+        if attempt.conversation == receipt.conversation
+            && stored(source.document) == receipt.source.document
+            && stored(source.page) == receipt.source.page
+            && stored(target.document) == receipt.observed_document
+            && stored(target.page) == receipt.observed_page
+            && insertion.target == target.page
+            && insertion.source.order().iter().copied().map(stored)
+                .eq(receipt.expected_order.iter().copied())
+            && after_order.iter().copied().map(stored)
+                .eq(receipt.observed_order.iter().copied()))
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn fresh_opening_conversation(
+    ledger: &crate::conversation::Ledger,
+    backend: &dyn super::resident_output::ResidentOutputBackend,
+    source: &ReaderFacts,
+    mut conversation: crate::storage::Uuid,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<(crate::storage::Uuid, Option<crate::storage::Uuid>)> {
+    use crate::{
+        device::stock_notebook::retained_operation,
+        storage::{Namespace, Uuid as StoredUuid},
+    };
+
+    let document = StoredUuid::from_bytes(*source.page().document.as_bytes());
+    let source_page = StoredUuid::from_bytes(*source.page().page.as_bytes());
+    let mut previous = None;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        progress()?;
+        let marker = retained_operation(&ledger.store().paths.data, source, previous)?;
+        if ledger
+            .expected(Namespace::Conversation, conversation)?
+            .0
+            .is_empty()
+        {
+            ensure!(marker.is_none(), "stock append was already attempted");
+            return Ok((conversation, previous));
+        }
+        let Some(binding) = ledger.retained_installed_binding(conversation)? else {
+            ensure!(marker.is_none(), "stock append was already attempted");
+            return Ok((conversation, previous));
+        };
+        let receipt = binding.receipt;
+        let target = receipt.observed_page;
+        ensure!(
+            receipt.acquisition.is_inserted()
+                && receipt.source.document == document
+                && receipt.observed_document == document
+                && receipt.source.page == source_page
+                && !source
+                    .order()
+                    .iter()
+                    .any(|page| page.as_bytes() == target.as_bytes())
+                && seen.insert(target),
+            "prior Buddy page may still exist or its binding does not match"
+        );
+        // Legacy claims and generic insertion receipts cannot be joined by source
+        // identity alone. A separate SDK journal may no longer be available.
+        if binding.replacement_restored {
+            // The archive identifies an occupied conversation ID and the old page.
+            // It cannot settle any possible effect issued on this device.
+            ensure!(
+                marker.is_none(),
+                "local stock append remains unresolved after restore"
+            );
+            ensure!(
+                !super::resident_client::attempts(ledger.store())?
+                    .iter()
+                    .any(|attempt| {
+                        attempt.possible_insertion().is_some_and(|insertion| {
+                            insertion.source.page() == source.page()
+                                && !matches!(attempt.reply, Some(Reply::InsertionObserved { .. }))
+                        })
+                    }),
+                "local native insertion remains unresolved after restore"
+            );
+        } else if let Some(marker) = marker {
+            ensure!(
+                marker == Some(receipt.operation)
+                    && receipt.expected_order.last() == Some(&source_page)
+                    && receipt
+                        .observed_order
+                        .strip_prefix(receipt.expected_order.as_slice())
+                        == Some(&[target]),
+                "historical stock append claim has no matching binding"
+            );
+        } else {
+            ensure!(
+                super::resident_client::attempts(ledger.store())?
+                    .iter()
+                    .any(|attempt| matches_native_binding(&receipt, attempt)),
+                "historical native insertion has no matching acknowledgment"
+            );
+        }
+        ensure!(
+            backend.confirms_notebook_page_deleted(source, target)?,
+            "deletion of the prior Buddy page could not be verified"
+        );
+        previous = Some(target);
+        conversation = replacement_conversation_id(conversation, target);
     }
 }
 
@@ -599,12 +2097,18 @@ fn unsettled_output_insertion(
     facts: &remarkable_open_sdk::native_adapter::ReaderFacts,
     conversation: crate::storage::Uuid,
     reader_boot: Option<Uuid>,
-) -> Result<Option<Uuid>> {
+    _opening_runtime: Option<&RuntimeIdentity>,
+    #[cfg(feature = "installed-resident-output")] opening_backend: Option<
+        &dyn super::resident_output::ResidentOutputBackend,
+    >,
+) -> Result<Option<InsertionFence>> {
     use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
     use crate::storage::Uuid as StoredUuid;
 
     let page = facts.page();
     let document = StoredUuid::from_bytes(*page.document.as_bytes());
+    #[cfg(feature = "installed-resident-output")]
+    let mut recover = None;
     for attempt in super::resident_client::attempts(ledger.store())? {
         let Some(insertion) = attempt.possible_insertion() else {
             continue;
@@ -625,62 +2129,373 @@ fn unsettled_output_insertion(
         {
             continue;
         }
-        // A request can select a new conversation after an interrupted binding.
-        // The historical target must already be bound and still next to its source.
+        // An acknowledged operation still owns this adjacency. An unbound
+        // target requires a fresh ordinary opening and separate blank-page proof.
         let adjacent = facts
             .order()
             .windows(2)
             .any(|pair| pair == [source.page, insertion.target]);
-        if !adjacent || !matches!(attempt.reply, Some(Reply::InsertionObserved { .. })) {
-            return Ok(Some(insertion.target));
+        let Some(Reply::InsertionObserved { after_order, .. }) = &attempt.reply else {
+            return Ok(Some(InsertionFence::Blocked(insertion.target)));
+        };
+        if !adjacent {
+            #[cfg(feature = "installed-resident-output")]
+            if let Some(backend) = opening_backend {
+                if source == page
+                    && !facts.order().contains(&insertion.target)
+                    && ledger
+                        .retained_installed_binding(attempt.conversation)?
+                        .is_some_and(|binding| {
+                            !binding.replacement_restored
+                                && binding.receipt.acquisition.is_inserted()
+                                && matches_native_binding(&binding.receipt, &attempt)
+                        })
+                    && backend.confirms_notebook_page_deleted(
+                        facts,
+                        StoredUuid::from_bytes(*insertion.target.as_bytes()),
+                    )?
+                {
+                    continue;
+                }
+            }
+            return Ok(Some(InsertionFence::Blocked(insertion.target)));
         }
         let target = StoredUuid::from_bytes(*insertion.target.as_bytes());
         let binding = ledger.inspect_page_association(attempt.conversation, document, target)?;
-        if !matches!(binding, HistoricalCandidate(association)
+        if matches!(&binding, HistoricalCandidate(association)
             if association.receipt().source.document == document
                 && association.receipt().source.page.as_bytes() == source.page.as_bytes())
         {
-            return Ok(Some(insertion.target));
+            continue;
         }
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(runtime) = _opening_runtime {
+            let previous = &attempt.request.frame().scope.runtime;
+            if recover.is_none()
+                && source == page
+                && after_order == facts.order()
+                && runtime.profile_sha256 == previous.profile_sha256
+                && runtime.adapter_sha256 == previous.adapter_sha256
+                && matches!(
+                    binding,
+                    crate::conversation::HistoricalPageAssociationInspection::Unresolved(
+                        crate::conversation::HistoricalPageAssociationUnresolved::BindingMissing
+                    )
+                )
+            {
+                recover = Some(InsertionFence::Recover(Box::new(attempt)));
+                continue;
+            }
+        }
+        #[cfg(not(feature = "installed-resident-output"))]
+        let _ = after_order;
+        return Ok(Some(InsertionFence::Blocked(insertion.target)));
     }
-    Ok(None)
+    #[cfg(not(feature = "installed-resident-output"))]
+    let recover = None;
+    Ok(recover)
 }
 
 impl ResidentSourceOwner {
-    fn output_observe(
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn require_ordinary_book_current(
+        &mut self,
+        health: &mut ServiceHealth,
+        deadline: Instant,
+    ) -> Result<()> {
+        ensure!(
+            self.captured_page_matches(health, deadline)?,
+            "Reader source or page order changed"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(super) fn require_writer_page_current(&mut self, health: &mut ServiceHealth) -> Result<()> {
+        let deadline = self.deadline.context("Writer source deadline absent")?;
+        ensure!(
+            self.captured_page_matches(health, deadline)?,
+            "Writer source page or page order changed before claiming the draft"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(super) fn captured_page_matches(
+        &mut self,
+        health: &mut ServiceHealth,
+        deadline: Instant,
+    ) -> Result<bool> {
+        let original = self
+            .captured_source
+            .as_ref()
+            .context("Resident capture facts absent")?;
+        #[cfg(feature = "installed-resident-output")]
+        let opened = self
+            .opened_output
+            .as_ref()
+            .map(|opened| &opened.placement.target);
+        #[cfg(not(feature = "installed-resident-output"))]
+        let opened: Option<&ReaderFacts> = None;
+        let expected = opened.unwrap_or(original).clone();
+        let already_open = opened.is_some();
+        self.reconnect_for_observation(health, deadline)?;
+        let current = self.output_observe(health, deadline)?;
+        if current != expected && already_open {
+            self.foreground_interrupted = true;
+        }
+        // Provider and indexing work can outlast an idle client connection.
+        // Retain the same owner and open a fresh read-only connection when needed.
+        self.session
+            .as_mut()
+            .context("resident Session absent")?
+            .finish();
+        self.reconnect = true;
+        Ok(current == expected)
+    }
+
+    fn reconnect_for_observation(
         &mut self,
         health: &mut ServiceHealth,
         end: Instant,
-    ) -> Result<remarkable_open_sdk::native_adapter::ReaderFacts> {
+    ) -> Result<()> {
         admitted_progress(end, || self.progress(health))?;
+        if self.reconnect {
+            let reconnect_end = end.min(Instant::now() + Duration::from_secs(30));
+            let result = self
+                .session
+                .as_mut()
+                .context("resident Session absent")?
+                .reconnect(
+                    health,
+                    self.input.as_mut().context("resident input guard absent")?,
+                    reconnect_end,
+                );
+            if let Err(error) = result {
+                return self.read_failure(health, error);
+            }
+            self.reconnect = false;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn append_stock_page(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        source: StockAppendSource<'_>,
+        data: &std::path::Path,
+        runtime: &RuntimeIdentity,
+        end: Instant,
+    ) -> Result<(ReaderFacts, crate::storage::Uuid)> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::{native_adapter::InsertAfter, PageKey};
+
+        admitted_progress(end, || self.progress(health))?;
+        let original = source.facts;
+        let input = self.input.take().context("stock navigation guard absent")?;
+        let (input, target, operation) = match backend.append_stock_notebook(
+            input,
+            source,
+            data,
+            runtime,
+            end,
+            &mut StockNotebookRequest {
+                owner: self,
+                health,
+                end,
+            },
+        ) {
+            Ok(completion) => completion,
+            // The normal iteration teardown releases this request.
+            Err(error) if error.is::<StockSwipeBeforeDispatch>() => return Err(error),
+            Err(error) => {
+                self.fatal = true;
+                health.poison();
+                return Err(error);
+            }
+        };
+        self.input = Some(input);
+        let expected = ReaderFacts::new(
+            PageKey {
+                document: original.page().document,
+                page: target,
+            },
+            InsertAfter {
+                source: original.clone(),
+                target,
+            }
+            .expected_after_order(),
+        )
+        .map_err(|error| anyhow::anyhow!("stock target facts: {error:?}"))?;
+        exact(&self.output_observe(health, end)?, &expected)?;
+        Ok((expected, operation))
+    }
+
+    fn check_output_selection(&self, end: Instant) -> Result<()> {
+        self.session
+            .as_ref()
+            .context("resident output session absent")?
+            .check_selection(&self.selection, end)
+    }
+
+    // Observe runs the full service and broker boundary before dispatch and
+    // checks ownership again on reply. A standalone delivery check immediately
+    // before it would repeat the same work without observing the page.
+    fn output_observe(&mut self, health: &mut ServiceHealth, end: Instant) -> Result<ReaderFacts> {
+        self.output_observe_with(health, end, None)
+    }
+
+    fn output_observe_with(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+        mut external_input: Option<&mut RequestInput>,
+    ) -> Result<ReaderFacts> {
+        match self.output_observation(health, end, external_input.as_deref_mut())? {
+            Reply::Observed(facts) => {
+                admitted_progress(end, || self.progress(health))?;
+                if let Some(input) = external_input {
+                    input.require_quiet()?;
+                }
+                Ok(facts)
+            }
+            reply => anyhow::bail!("resident output observation refused: {reply:?}"),
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn attach_question_region(&mut self, bounds: [i32; 4], deadline: Instant) {
+        let (Some(source), Some(save)) = (self.captured_source.as_ref(), self.reader_save.as_mut())
+        else {
+            return;
+        };
+        let Some(
+            ReaderSavePending::Ordinary(_) | ReaderSavePending::Selected(SelectedSave::Answer(_)),
+        ) = &save.pending
+        else {
+            return;
+        };
+        let (Some(selected), Some(region)) = (save.released_page, portrait_question(bounds)) else {
+            return;
+        };
+        let previous = source.page();
+        if selected.document != previous.document {
+            return;
+        }
+        let request = Request::InspectPreviousInk {
+            selected,
+            previous: previous.page,
+            region,
+        };
+        save.question_ink = Some((request, deadline));
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn inspect_saved_question(
+        &mut self,
+        health: &mut ServiceHealth,
+        input: &mut RequestInput,
+        request: Request,
+        end: Instant,
+    ) {
+        let Request::InspectPreviousInk { region, .. } = request else {
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if Instant::now() >= end || !session.supports_question_ink() {
+            return;
+        }
+        match input.poll() {
+            Ok(InputProgress::Quiet) => {}
+            Ok(InputProgress::Canceled) => return,
+            Err(_) => {
+                self.fatal = true;
+                health.poison();
+                return;
+            }
+        }
+        // Reuse the resident read limit and the source deadline. A delayed
+        // save can arrive at idle, after the original socket was retired.
+        let end = end.min(Instant::now() + Duration::from_secs(10));
+        let result = (|| {
+            if self.reconnect {
+                session.reconnect(health, input, end)?;
+            }
+            session.request(health, input, operation(), request, end)
+        })();
+        if self.reconnect {
+            session.finish();
+        }
+        match result {
+            Ok(Reply::PreviousInk(lines)) => {
+                let crossing = lines
+                    .iter()
+                    .filter(|line| {
+                        line.x < region.x
+                            || line.y < region.y
+                            || line.x + line.width > region.x + region.width
+                            || line.y + line.height > region.y + region.height
+                    })
+                    .count();
+                log::info!(
+                    "Reader question ink: intersecting={} crossing={crossing}",
+                    lines.len()
+                );
+            }
+            Err(error) if error.kind == FailureKind::Integrity => {
+                self.fatal = true;
+                health.poison();
+            }
+            _ => log::info!("Reader question ink unavailable"),
+        }
+    }
+
+    fn output_observation(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+        external_input: Option<&mut RequestInput>,
+    ) -> Result<Reply> {
+        admitted_progress(end, || self.progress(health))?;
+        let input = match external_input {
+            Some(input) => {
+                input.require_quiet()?;
+                input
+            }
+            None => self
+                .input
+                .as_mut()
+                .context("resident output guard absent")?,
+        };
         let result = self
             .session
             .as_mut()
             .context("resident output Session absent")?
             .request(
                 health,
-                self.input
-                    .as_mut()
-                    .context("resident output guard absent")?,
+                input,
                 operation(),
                 Request::Observe,
                 end.min(Instant::now() + Duration::from_secs(10)),
             );
-        match result {
-            Ok(Reply::Observed(facts)) => {
-                admitted_progress(end, || self.progress(health))?;
-                Ok(facts)
-            }
-            Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
-            Err(error) => self.failure(health, error),
-        }
+        result.or_else(|error| self.read_failure(health, error))
     }
     fn output_capture(
         &mut self,
         health: &mut ServiceHealth,
         expected: &remarkable_open_sdk::native_adapter::ReaderFacts,
         end: Instant,
-    ) -> Result<remarkable_open_sdk::native_adapter::HistoricalCapture> {
+    ) -> Result<HistoricalCapture> {
         let result = self
             .session
             .as_mut()
@@ -715,61 +2530,910 @@ impl ResidentSourceOwner {
         conversation: crate::storage::Uuid,
         expected: &remarkable_open_sdk::native_adapter::ReaderFacts,
         blank_start_source: bool,
-        retained: Option<&remarkable_open_sdk::native_adapter::HistoricalCapture>,
+        protect_source: bool,
+        pixels: Option<&HistoricalCapture>,
         end: Instant,
     ) -> Result<super::resident_output::PageUse> {
         let runtime = self.session.as_ref().unwrap().identity();
-        let fresh;
-        let image = if let Some(image) = retained {
-            ensure!(
-                image.before() == expected && image.after() == expected,
-                "retained source capture does not match the current placement source"
-            );
-            image
-        } else {
-            fresh = self.output_capture(health, expected, end)?;
-            &fresh
-        };
-        backend.classify(
+        let role = backend.classify(
             ledger,
             conversation,
             &runtime,
             expected,
-            image,
+            pixels,
             blank_start_source,
             end,
             &mut || admitted_progress(end, || self.progress(health)),
-        )
+        )?;
+        if protect_source {
+            ensure!(
+                role == super::resident_output::PageUse::ConfirmedNonBuddy,
+                "Writer source page cannot be used for draft placement"
+            );
+        }
+        Ok(role)
     }
-    fn output_navigate(
+    fn output_navigate<DispatchGuard>(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
-        direction: remarkable_open_sdk::navigation::LogicalDirection,
+        turn: PageTurn<'_>,
         end: Instant,
-        before_effect: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<()> {
+        before_effect: &mut dyn FnMut() -> Result<DispatchGuard>,
+    ) -> Result<ReaderFacts> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::navigation::LogicalDirection;
+
+        let (source, direction) = match turn {
+            PageTurn::Next(source) | PageTurn::NextFromObservation(source) => {
+                (source, LogicalDirection::Next)
+            }
+            PageTurn::Previous(source) => (source, LogicalDirection::Previous),
+        };
+        // Never navigate backward from a page the user reached independently.
+        if direction == LogicalDirection::Previous {
+            exact(&self.output_observe(health, end)?, source)?;
+        }
         admitted_progress(end, || self.progress(health))?;
-        before_effect()?;
+        #[cfg(feature = "installed-resident-output")]
+        let stock_target = if backend.uses_stock_notebook_navigation()? {
+            let index = source
+                .order()
+                .iter()
+                .position(|page| *page == source.page().page)
+                .context("stock navigation source missing from order")?;
+            let page = match direction {
+                LogicalDirection::Next => source.order().get(index + 1),
+                LogicalDirection::Previous => {
+                    index.checked_sub(1).and_then(|i| source.order().get(i))
+                }
+            }
+            .copied()
+            .context("stock navigation requires an existing adjacent page")?;
+            if matches!(turn, PageTurn::Next(_)) {
+                // Classification may have taken time since the original Observe.
+                exact(&self.output_observe(health, end)?, source)?;
+            }
+            Some(
+                ReaderFacts::new(
+                    remarkable_open_sdk::PageKey {
+                        document: source.page().document,
+                        page,
+                    },
+                    source.order().to_vec(),
+                )
+                .map_err(|error| anyhow::anyhow!("adjacent stock target facts: {error:?}"))?,
+            )
+        } else {
+            None
+        };
+        let dispatch_guard = before_effect()?;
         admitted_progress(end, || self.progress(health))?;
         let runtime = self.session.as_ref().unwrap().identity();
         let old = self
             .input
             .take()
             .context("resident navigation guard absent")?;
-        let result = backend.navigate(old, direction, &runtime, end, &mut || {
-            admitted_progress(end, || self.progress(health))
-        });
+        let mut pulse = || admitted_progress(end, || self.progress(health));
+        #[cfg(feature = "installed-resident-output")]
+        let result = if stock_target.is_some() {
+            backend.navigate_stock_adjacent(
+                old,
+                source,
+                direction,
+                &runtime,
+                end,
+                &mut StockNotebookRequest {
+                    owner: self,
+                    health,
+                    end,
+                },
+            )
+        } else {
+            backend.navigate(old, direction, &runtime, end, &mut pulse)
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let result = backend.navigate(old, direction, &runtime, end, &mut pulse);
+        drop(dispatch_guard);
         match result {
             Ok(input) => self.input = Some(input),
+            #[cfg(feature = "installed-resident-output")]
+            Err(error) if stock_target.is_some() && error.is::<StockSwipeBeforeDispatch>() => {
+                return Err(error)
+            }
             Err(error) => {
                 self.fatal = true;
                 health.poison();
                 return Err(error);
             }
         }
-        admitted_progress(end, || self.progress(health))
+        admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(target) = stock_target {
+            return crate::device::stock_notebook::wait_for_adjacent_selection(
+                source,
+                &target,
+                end,
+                |deadline| self.output_observe(health, deadline),
+            );
+        }
+        self.output_observe(health, end)
     }
+    #[allow(clippy::too_many_arguments)]
+    fn insert_and_open(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        conversation: crate::storage::Uuid,
+        operation: OperationId,
+        insertion: remarkable_open_sdk::native_adapter::InsertAfter,
+        end: Instant,
+        before_effect: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<ReaderFacts>> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::PageKey;
+
+        let source = insertion.source.page();
+        let target = PageKey {
+            document: source.document,
+            page: insertion.target,
+        };
+        let after_order = insertion.expected_after_order();
+        // The client reserves the exact request before dispatch. An unknown
+        // reply never permits another insertion from this release.
+        before_effect()?;
+        let result = {
+            let _timing = crate::measurement::Span::new("resident.insert_after");
+            self.session
+                .as_mut()
+                .context("resident output Session absent")?
+                .insert(
+                    health,
+                    self.input
+                        .as_mut()
+                        .context("resident output guard absent")?,
+                    conversation,
+                    operation,
+                    insertion,
+                    end.min(Instant::now() + Duration::from_secs(30)),
+                )
+        };
+        match result {
+            Ok(Reply::InsertionObserved {
+                target: observed,
+                after_order: order,
+            }) => {
+                ensure!(
+                    observed == target && order == after_order,
+                    "insertion result does not match original source/allocated target/order"
+                );
+                log::info!("Resident insertion observed on {}", target.page);
+            }
+            Ok(Reply::Rejected(reason)) => {
+                log::info!("Resident page insertion refused: {reason:?}");
+                return Ok(None);
+            }
+            Ok(other) => anyhow::bail!("resident insertion unresolved; no retry: {other:?}"),
+            Err(error) => return self.failure(health, error),
+        }
+        let expected = ReaderFacts::new(target, after_order.clone())
+            .map_err(|error| anyhow::anyhow!("inserted target facts: {error:?}"))?;
+        let observed = {
+            let _timing = crate::measurement::Span::new("resident.selection_after_insert");
+            self.output_observe(health, end)?
+        };
+        if observed != expected {
+            let source_after = ReaderFacts::new(source, after_order)
+                .map_err(|error| anyhow::anyhow!("source facts after insertion: {error:?}"))?;
+            exact(&observed, &source_after)?;
+            let observed = self.output_navigate(
+                health,
+                backend,
+                PageTurn::NextFromObservation(&observed),
+                end,
+                before_effect,
+            )?;
+            exact(&observed, &expected)?;
+        }
+        Ok(Some(expected))
+    }
+
+    /// The caller owns the original release. The returned dispatch guard
+    /// covers the single input handoff and drops before target observation.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn open_selected_neighbor<DispatchGuard>(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        source: &ReaderFacts,
+        target: remarkable_open_sdk::PageKey,
+        end: Instant,
+        before_dispatch: &mut dyn FnMut() -> Result<DispatchGuard>,
+    ) -> Result<ReaderFacts> {
+        use super::resident_output::exact;
+
+        ensure!(
+            self.captured_source.as_ref() == Some(source) && self.installed_output_selected(),
+            "selected navigation requires its current installed source"
+        );
+        self.check_output_selection(end)?;
+        let end = end.min(self.check_source_delivery(health)?);
+        self.reconnect_for_observation(health, end)?;
+        let session = self
+            .session
+            .as_ref()
+            .context("selected navigation session absent")?;
+        ensure!(
+            session.runtime().unresolved_operation().is_none(),
+            "selected navigation has unresolved native work"
+        );
+        backend.admit(&session.identity(), None, end)?;
+        let expected = ReaderFacts::new(target, source.order().to_vec())
+            .map_err(|error| anyhow::anyhow!("selected neighbor identity: {error:?}"))?;
+        let current = self.output_observe(health, end)?;
+        exact(&current, source)?;
+        let observed = self.output_navigate(
+            health,
+            backend,
+            PageTurn::NextFromObservation(&current),
+            end,
+            before_dispatch,
+        )?;
+        exact(&observed, &expected)?;
+        Ok(observed)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn prepare_selected_reuse(
+        &self,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        target: &ReaderFacts,
+        binding: &crate::conversation::SelectedBindingCandidate,
+        reader: &crate::conversation::SelectedAdmission,
+    ) -> Result<Option<super::resident_output::SelectedReusedRenderer>> {
+        if self.selected_foreground_interrupted() {
+            return Ok(None);
+        }
+        let runtime = self
+            .session
+            .as_ref()
+            .context("shared editor session absent")?
+            .identity();
+        backend.prepare_selected_reused_question(&runtime, target, binding, reader)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn confirm_selected_neighbor(
+        &mut self,
+        health: &mut ServiceHealth,
+        expected: &ReaderFacts,
+        end: Instant,
+    ) -> Result<()> {
+        super::resident_output::exact(&self.output_observe(health, end)?, expected)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn selected_departure(&self, error: &anyhow::Error) -> bool {
+        self.selected_foreground_interrupted()
+            && (error.is::<ForegroundInterrupted>()
+                || error
+                    .downcast_ref::<RequestFailure>()
+                    .is_some_and(|failure| failure.kind == FailureKind::Canceled))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn resume_after_recognition(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+    ) -> Result<()> {
+        // A progress label retires its peer. Reconnect outside the store locks.
+        // A departure still lets Reader keep the question without foreground output.
+        if !self.reconnect || self.selected_foreground_interrupted() {
+            return Ok(());
+        }
+        match self.reconnect_for_observation(health, end) {
+            Err(error) if self.selected_departure(&error) => Ok(()),
+            result => result,
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn continue_selected_reader_capture(
+        &mut self,
+        health: &mut ServiceHealth,
+        expected: &ReaderFacts,
+        end: Instant,
+    ) -> Result<()> {
+        admitted_progress(end, || self.captured_progress(health))?;
+        if self.selected_foreground_interrupted() {
+            return Ok(());
+        }
+        let observation = self.output_observation(health, end, None);
+        admitted_progress(end, || self.captured_progress(health))?;
+        match observation {
+            Ok(Reply::Observed(observed))
+                if observed.page().document == expected.page().document =>
+            {
+                let only_destination_absent = self.captured_source.as_ref().is_some_and(|source| {
+                    source == &observed
+                        && expected.order().len() == source.order().len() + 1
+                        && expected
+                            .order()
+                            .iter()
+                            .filter(|page| **page != expected.page().page)
+                            .eq(source.order())
+                });
+                if observed.page() != expected.page()
+                    && (observed.order() == expected.order() || only_destination_absent)
+                {
+                    // Keep the captured request and binding. The observation grants no output.
+                    self.foreground_interrupted = true;
+                    return Ok(());
+                }
+                super::resident_output::exact(&observed, expected)
+            }
+            // A different document, or an editor without an identifiable page,
+            // cannot grant any native output for the original request.
+            Ok(
+                Reply::Observed(_)
+                | Reply::Rejected(remarkable_open_sdk::native_adapter::Rejection::UnknownIdentity),
+            ) => {
+                self.foreground_interrupted = true;
+                Ok(())
+            }
+            Err(error) if self.selected_departure(&error) => Ok(()),
+            Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn return_from_neighbor(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        neighbor: &ReaderFacts,
+        source: &ReaderFacts,
+        end: Instant,
+        before_effect: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use super::resident_output::exact;
+
+        let observed = self.output_navigate(
+            health,
+            backend,
+            PageTurn::Previous(neighbor),
+            end,
+            before_effect,
+        )?;
+        exact(&observed, source)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_submission_page(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        ledger: &crate::conversation::Ledger,
+        conversation: crate::storage::Uuid,
+        association: Option<&crate::conversation::HistoricalPageAssociation>,
+        retained: &HistoricalCapture,
+        continue_captured_reader: bool,
+    ) -> Result<()> {
+        use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
+
+        ensure!(
+            self.opened_output.is_none(),
+            "Buddy page already opened for this request"
+        );
+        // Only an immediate Reader opening keeps the capture peer. Its next
+        // Observe or InsertAfter runs full admission under this same deadline.
+        let end = if self.reconnect {
+            self.check_source_delivery(health)?
+        } else {
+            self.acquisition_current(health)?
+        };
+        let placement = self
+            .place_output(
+                health,
+                backend,
+                ledger,
+                conversation,
+                OutputPurpose::Open {
+                    retained,
+                    recover_confirmed: continue_captured_reader,
+                },
+                association,
+                &mut || Ok(()),
+                end,
+            )?
+            .map_err(|outcome| anyhow::anyhow!("Buddy page opening: {outcome:?}"))?;
+        if placement.newly_created {
+            let stock_capture = if let Some(operation) = placement.stock_append {
+                Some((
+                    self.output_capture(health, &placement.target, end)?,
+                    operation,
+                ))
+            } else {
+                None
+            };
+            // Insertion and selection are already verified. Leaving the page
+            // revokes foreground output, but the confirmed binding must survive.
+            admitted_progress(end, || self.captured_progress(health))?;
+            let _timing = crate::measurement::Span::new("resident.bind_opened_page");
+            backend.bind_opened_page(
+                ledger,
+                placement.conversation,
+                &placement.target,
+                stock_capture
+                    .as_ref()
+                    .map(|(capture, operation)| (capture.png(), *operation)),
+            )?;
+        }
+        // Only the retained handwritten source can continue without the foreground.
+        let from_distinct_source = self
+            .captured_source
+            .as_ref()
+            .is_some_and(|source| source.page() != placement.target.page());
+        if continue_captured_reader && from_distinct_source {
+            admitted_progress(end, || self.captured_progress(health))?;
+        } else {
+            admitted_progress(end, || self.progress(health))?;
+        }
+        let document =
+            crate::storage::Uuid::from_bytes(*placement.target.page().document.as_bytes());
+        let page = crate::storage::Uuid::from_bytes(*placement.target.page().page.as_bytes());
+        let HistoricalCandidate(binding) =
+            ledger.inspect_page_association(placement.conversation, document, page)?
+        else {
+            anyhow::bail!("opened Buddy page binding unavailable");
+        };
+        // This post-selection snapshot also supplies the root for the new turn.
+        ensure!(
+            association
+                .is_none_or(|expected| expected.binding_revision() == binding.binding_revision()),
+            "Buddy page opening: Unresolved"
+        );
+        let receipt = binding.receipt();
+        let unwritten =
+            receipt.persisted_revision == super::resident_output::development::UNWRITTEN_SCENE;
+        let initial_display = if placement.newly_created || placement.recovered {
+            true
+        } else if tracks_first_notebook_output(&binding) {
+            if ledger.first_scene_output_available(&binding)? {
+                let blank = backend
+                    .resume_blank_notebook(&placement.target, &receipt.persisted_revision)?;
+                if !blank {
+                    ledger.close_unwritten_scene(&binding)?;
+                }
+                blank
+            } else {
+                ensure!(
+                    !unwritten || !backend.observes_unwritten_scene(&placement.target)?,
+                    "unwritten Reader scene baseline has already closed"
+                );
+                false
+            }
+        } else {
+            false
+        };
+        let reopened_watch = if !matches_runtime(&binding, &placement.runtime) {
+            ensure!(
+                binding.locally_installed() && binding.receipt().acquisition.is_inserted(),
+                "upgraded Reader page lacks a local installed binding"
+            );
+            // Preserve the current scene, including any edits saved after the last answer.
+            let watch = if initial_display {
+                backend.watch_reader_save(&placement.runtime, &placement.target, &binding)?
+            } else {
+                backend.watch_reused_reader_save(&placement.runtime, &placement.target, &binding)?
+            }
+            .context("upgraded Reader page has no current scene watch")?;
+            super::resident_output::exact(&self.output_observe(health, end)?, &placement.target)?;
+            Some(watch)
+        } else {
+            None
+        };
+        let feedback = if !continue_captured_reader || self.foreground_interrupted {
+            None
+        } else if placement.newly_created && backend.can_stage_title(&placement.target) {
+            Some(RecognitionFeedback::Title)
+        } else if from_distinct_source
+            && !initial_display
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.supports_editor_order())
+        {
+            Some(RecognitionFeedback::ReusedHeading)
+        } else {
+            None
+        };
+        // Only a reused heading can use the current peer for one last,
+        // nonblocking display request after the provider starts.
+        if !matches!(feedback, Some(RecognitionFeedback::ReusedHeading)) {
+            self.retire_capture_peer();
+        }
+        self.opened_output = Some(OpenedOutput {
+            placement,
+            association: *binding,
+            initial_display,
+            recognition_feedback: feedback,
+            // Source delivery consumes the acquisition deadline before the model runs.
+            request_deadline: self.ordinary_book_deadline()?,
+            render_started: false,
+            answer_retained: false,
+            prefix: None,
+            reopened_watch,
+        });
+        log::info!("Buddy conversation page observed before model submission");
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn show_recognition_feedback(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        ledger: &crate::conversation::Ledger,
+    ) -> Result<()> {
+        let Some(opened) = &mut self.opened_output else {
+            return Ok(());
+        };
+        if self.foreground_interrupted {
+            return Ok(());
+        }
+        match opened.recognition_feedback {
+            Some(RecognitionFeedback::ReusedHeading) => {
+                let page = opened.placement.target.page();
+                let deadline = opened.request_deadline;
+                self.offer_reader_progress(health, page, deadline);
+                return Ok(());
+            }
+            Some(RecognitionFeedback::Title) => opened.recognition_feedback = None,
+            None => return Ok(()),
+        }
+        let binding = opened.association.clone();
+        if let Err(error) = self.render_answer(
+            health,
+            backend,
+            ledger,
+            binding.receipt().conversation,
+            super::resident_output::ResidentOutputText::Plain(""),
+            Some(&binding),
+            &mut || Ok(()),
+        ) {
+            if self.fatal || health.failed() || self.canceled {
+                return Err(error);
+            }
+            // Before the first typing boundary the title is optional. Once we
+            // could have typed, stop subsequent writes for this request.
+            self.foreground_interrupted |= self.opened_render_started();
+            log::debug!("Optional Reader title was not confirmed: {error:#}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn finish_recognition_feedback(&mut self) {
+        let Some(opened) = &mut self.opened_output else {
+            return;
+        };
+        if matches!(
+            opened.recognition_feedback,
+            Some(RecognitionFeedback::ReusedHeading)
+        ) {
+            opened.recognition_feedback = None;
+            // Even a skipped display must leave the next write on a fresh peer.
+            self.pending_label = false;
+            self.retire_capture_peer();
+        }
+    }
+
+    fn check_opened_binding(
+        &mut self,
+        ledger: &crate::conversation::Ledger,
+        binding: &crate::conversation::HistoricalPageAssociation,
+        retained_root: Option<crate::storage::Uuid>,
+    ) -> Result<()> {
+        use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
+        let receipt = binding.receipt();
+        match ledger.inspect_page_association(
+            receipt.conversation,
+            receipt.observed_document,
+            receipt.observed_page,
+        )? {
+            HistoricalCandidate(current)
+                if current.binding_revision() == binding.binding_revision()
+                    && retained_root.is_none_or(|root| current.root_revision() == root) =>
+            {
+                Ok(())
+            }
+            _ => {
+                self.foreground_interrupted = true;
+                anyhow::bail!("opened Buddy page binding changed")
+            }
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn opened_foreground_interrupted(&self) -> bool {
+        self.opened_output.is_some() && self.foreground_interrupted && !self.canceled && !self.fatal
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn selected_foreground_interrupted(&self) -> bool {
+        self.foreground_interrupted && !self.canceled && !self.fatal
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn show_reader_progress(&mut self, health: &mut ServiceHealth) {
+        if self.displayed_reader_question().is_none() {
+            return;
+        }
+        if let Some(opened) = &self.opened_output {
+            self.offer_reader_progress(
+                health,
+                opened.placement.target.page(),
+                opened.request_deadline,
+            );
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn offer_reader_progress(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: remarkable_open_sdk::PageKey,
+        deadline: Instant,
+    ) {
+        if self.canceled() || self.fatal || self.reconnect || self.pending_label {
+            return;
+        }
+        let (Some(session), Some(input)) = (&mut self.session, &mut self.input) else {
+            return;
+        };
+        // The display write is nonblocking, but its broker ownership checks
+        // can stall. Spend at most one existing provider progress interval.
+        let deadline = deadline.min(Instant::now() + super::indicator::CADENCE);
+        let Some(result) = session.show_pending(health, page, input, deadline) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                self.pending_label = true;
+                log::debug!("Reader progress offered to the conversation editor");
+            }
+            Err(_) => {
+                // A lost label has no document effect to reconcile.
+                // Never use that peer for the actual answer.
+                session.finish();
+                self.reconnect = true;
+                log::debug!("Reader progress unavailable");
+            }
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn clear_reader_progress(&mut self) {
+        if std::mem::take(&mut self.pending_label) {
+            // Disconnect also removes the visual. A slow response can outlive
+            // the editor's idle socket, so re-admit the answer on a fresh peer.
+            if let Some(session) = &mut self.session {
+                session.finish();
+            }
+            self.reconnect = true;
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn observe_saved_reader_prefix(&mut self) {
+        // Movement ends foreground input, not read-only observation of a save
+        // on the original page. Actual cancellation still ends the request.
+        if self.canceled || self.fatal || self.input.is_none() {
+            return;
+        }
+        let Some(opened) = &mut self.opened_output else {
+            return;
+        };
+        let Some(prefix) = &mut opened.prefix else {
+            return;
+        };
+        if !matches!(prefix.prewrite, Ok(None)) || opened.render_started {
+            return;
+        }
+        let receipt = opened.association.receipt();
+        prefix.prewrite = match prefix.watch.observe_original_prefix(&prefix.typed) {
+            Ok(None) => Ok(None),
+            Ok(Some(mut save))
+                if save.observation.document == receipt.observed_document
+                    && save.observation.page == receipt.observed_page
+                    && save.observation.session == runtime_session(&opened.placement.runtime)
+                    && !save.observation.visit.is_empty()
+                    && save
+                        .observation
+                        .content_revision
+                        .as_deref()
+                        .is_some_and(crate::storage::valid_digest) =>
+            {
+                if !self.editor.enabled() || prefix.question.is_none() {
+                    save.baseline = None;
+                }
+                Ok(Some(save))
+            }
+            _ => Err(()),
+        };
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn observe_selected_prefix(
+        &mut self,
+        page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
+    ) {
+        let Some(prefix) = &mut page.prefix else {
+            return;
+        };
+        if !matches!(prefix.prewrite, Ok(None)) {
+            return;
+        }
+        if self.fatal || self.canceled() {
+            prefix.prewrite = Err(());
+            return;
+        }
+        let Some(input) = &mut self.input else {
+            prefix.prewrite = Err(());
+            return;
+        };
+        let receipt = page.binding.receipt();
+        // The watch binds its readback to the visit where typing started.
+        prefix.prewrite = match prefix.output.watch.observe_current_prefix(&prefix.typed) {
+            Ok(None) => Ok(None),
+            Ok(Some(mut save))
+                if save.observation.document == receipt.observed_document
+                    && save.observation.page == receipt.observed_page
+                    && save.observation.session == receipt.source.session
+                    && save.observation.capability_revision
+                        == receipt.source.capability_revision
+                    && !save.observation.visit.is_empty()
+                    && save
+                        .observation
+                        .content_revision
+                        .as_deref()
+                        .is_some_and(crate::storage::valid_digest)
+                    && input.require_quiet().is_ok() =>
+            {
+                if !self.editor.enabled() {
+                    save.baseline = None;
+                }
+                Ok(Some(save))
+            }
+            _ => Err(()),
+        };
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn retain_opened_answer(
+        &mut self,
+        attempt: &mut super::reader_attempt::Attempt,
+        ledger: &crate::conversation::Ledger,
+    ) -> Result<()> {
+        // Pick up a save that raced the final provider progress callback.
+        self.observe_saved_reader_prefix();
+        let opened = self
+            .opened_output
+            .as_mut()
+            .context("opened conversation absent")?;
+        let scene_sha256 = opened
+            .prefix
+            .as_ref()
+            .filter(|shown| {
+                match shown.question.as_deref() {
+                    Some(text) => attempt.user.text.as_deref() == Some(text),
+                    // Only an acknowledged first heading can stand in for a
+                    // question we never started typing. An uncertain edit cannot.
+                    None => {
+                        opened.placement.newly_created
+                            && !opened.render_started
+                            && shown.typed
+                                == format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
+                    }
+                }
+            })
+            .and_then(DisplayedReaderPrefix::saved_revision);
+        attempt.retain_answer_for_page(ledger, &opened.association, scene_sha256)?;
+        opened.answer_retained = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn opened_render_started(&self) -> bool {
+        self.opened_output
+            .as_ref()
+            .is_some_and(|output| output.render_started)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn displayed_reader_question(&self) -> Option<&str> {
+        self.opened_output
+            .as_ref()?
+            .prefix
+            .as_ref()?
+            .question
+            .as_deref()
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn confirm_displayed_prefix(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+        wait: bool,
+    ) -> Result<bool> {
+        let opened = self
+            .opened_output
+            .as_mut()
+            .context("Reader page is no longer open")?;
+        let mut shown = opened
+            .prefix
+            .take()
+            .context("Reader prefix was not submitted")?;
+        let confirmed = if wait {
+            shown
+                .watch
+                .confirm_question(&shown.typed, end, &mut || {
+                    admitted_progress(end, || self.progress(health))
+                })
+                .map(|()| true)
+        } else {
+            admitted_progress(end, || self.progress(health))
+                .and_then(|()| shown.watch.check_prefix(&shown.typed))
+        };
+        self.opened_output.as_mut().unwrap().prefix = Some(shown);
+        if confirmed.is_err() {
+            self.foreground_interrupted = true;
+        }
+        confirmed.context("Buddy could not confirm the submitted text on the open page")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn opened_page_is_new(&self) -> bool {
+        self.opened_output
+            .as_ref()
+            .is_some_and(|output| output.initial_display)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn opened_association(
+        &self,
+    ) -> Option<&crate::conversation::HistoricalPageAssociation> {
+        self.opened_output
+            .as_ref()
+            .map(|output| &output.association)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn current_source_order(&self) -> Result<ReaderFacts> {
+        let source = self
+            .captured_source
+            .as_ref()
+            .context("Resident source absent")?;
+        if let Some(opened) = &self.opened_output {
+            return ReaderFacts::new(source.page(), opened.placement.target.order().to_vec())
+                .map_err(|error| anyhow::anyhow!("opened document order: {error:?}"));
+        }
+        Ok(source.clone())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn opened_source_order(&self) -> Result<Option<ReaderFacts>> {
+        self.opened_output
+            .as_ref()
+            .map(|_| self.current_source_order())
+            .transpose()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn place_output(
         &mut self,
@@ -777,19 +3441,17 @@ impl ResidentSourceOwner {
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
+        purpose: OutputPurpose<'_>,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
-        reader_output: bool,
-        retained: Option<&remarkable_open_sdk::native_adapter::HistoricalCapture>,
         before_effect: &mut dyn FnMut() -> Result<()>,
         end: Instant,
-    ) -> Result<Result<PlacedOutput, super::resident_output::ResidentOutputOutcome>> {
-        use super::resident_output::{exact, PageUse, ResidentOutputOutcome as Outcome};
-        use remarkable_open_sdk::{
-            native_adapter::{InsertAfter, ReaderFacts},
-            navigation::LogicalDirection,
-            PageKey,
+    ) -> Result<std::result::Result<PlacedOutput, super::resident_output::ResidentOutputOutcome>>
+    {
+        use super::resident_output::{
+            exact, PageUse, ResidentOutputOutcome as Outcome, ResidentOutputText,
         };
-        self.selection.current(end)?;
+        use remarkable_open_sdk::{native_adapter::InsertAfter, PageKey};
+        self.check_output_selection(end)?;
         admitted_progress(end, || self.progress(health))?;
         let original = self
             .captured_source
@@ -800,6 +3462,20 @@ impl ResidentSourceOwner {
             .as_ref()
             .context("resident output Session absent")?
             .identity();
+        #[cfg(feature = "installed-resident-output")]
+        if association.is_some_and(|binding| !matches_runtime(binding, &runtime)) {
+            ensure!(
+                self.installed_output_selected()
+                    && matches!(
+                        purpose,
+                        OutputPurpose::Open {
+                            recover_confirmed: true,
+                            ..
+                        }
+                    ),
+                "upgraded binding requires the installed Reader opening"
+            );
+        }
         backend.admit(&runtime, association, end)?;
         #[cfg(feature = "development-resident-bootstrap")]
         if let Some(keyboard) = backend.owned_keyboard()? {
@@ -809,29 +3485,112 @@ impl ResidentSourceOwner {
                 .bind_owned_keyboard(&keyboard)?;
         }
 
-        admitted_progress(end, || self.progress(health))?;
-        if self.reconnect {
-            let reconnect_end = end.min(Instant::now() + Duration::from_secs(30));
-            let result = self.session.as_mut().unwrap().reconnect(
-                health,
-                self.input
-                    .as_mut()
-                    .context("resident output guard absent")?,
-                reconnect_end,
-            );
-            if let Err(error) = result {
-                return self.failure(health, error);
+        #[cfg(feature = "installed-resident-output")]
+        let opening = matches!(purpose, OutputPurpose::Open { .. });
+        #[cfg(not(feature = "installed-resident-output"))]
+        let opening = false;
+        #[cfg(feature = "installed-resident-output")]
+        let recover_confirmed = matches!(
+            purpose,
+            OutputPurpose::Open {
+                recover_confirmed: true,
+                ..
             }
-            self.reconnect = false;
+        );
+        #[cfg(not(feature = "installed-resident-output"))]
+        let recover_confirmed = false;
+        // CaptureSource already bracketed the pixels with the exact source and
+        // order. Plan on that same connection. The ledger only returns a
+        // binding for this page or its immediate successor. Keep the current
+        // page check, but let output_navigate check the source just before a
+        // stock swipe to the successor. InsertAfter checks it inside Qt.
+        #[cfg(feature = "installed-resident-output")]
+        let plan_from_capture = recover_confirmed
+            && !self.reconnect
+            && association.is_none_or(|binding| {
+                binding.receipt().observed_page.as_bytes() != original.page().page.as_bytes()
+            })
+            && self.installed_output_selected()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.supports_editor_order())
+            && !backend.requires_stock_append()?
+            && (original.order().last() == Some(&original.page().page)
+                || backend.uses_stock_notebook_navigation()?);
+        #[cfg(not(feature = "installed-resident-output"))]
+        let plan_from_capture = false;
+        if self.reconnect {
+            self.reconnect_for_observation(health, end)?;
         }
-        let fresh = self.output_observe(health, end)?;
-        exact(&fresh, &original)?;
-        let reader_boot = reader_output.then_some(runtime.boot);
-        if let Some(target) = unsettled_output_insertion(ledger, &fresh, conversation, reader_boot)?
+        if plan_from_capture {
+            admitted_progress(end, || self.progress(health))?;
+        } else {
+            exact(&self.output_observe(health, end)?, &original)?;
+        }
+        let reader_boot = (opening
+            || matches!(
+                purpose,
+                OutputPurpose::Render(
+                    ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion { .. }
+                )
+            ))
+        .then_some(runtime.boot);
+        let fence = unsettled_output_insertion(
+            ledger,
+            &original,
+            conversation,
+            reader_boot,
+            (recover_confirmed && association.is_none()).then_some(&runtime),
+            #[cfg(feature = "installed-resident-output")]
+            recover_confirmed.then_some(&*backend),
+        )?;
+        let recovering = match fence {
+            Some(InsertionFence::Blocked(target)) => {
+                log::info!(
+                    "Resident output requires reconciliation for historical insertion {target}"
+                );
+                return Ok(Err(Outcome::Unresolved));
+            }
+            #[cfg(feature = "installed-resident-output")]
+            Some(InsertionFence::Recover(attempt)) => Some(attempt),
+            None => None,
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let _: Option<()> = recovering;
+        #[cfg(feature = "installed-resident-output")]
+        let (conversation, after_deleted) = if recovering.is_none()
+            && recover_confirmed
+            && association.is_none()
+            && (!backend.requires_stock_append()?
+                || original.order().last() == Some(&original.page().page))
         {
-            log::info!("Resident output requires reconciliation for historical insertion {target}");
-            return Ok(Err(Outcome::Unresolved));
-        }
+            fresh_opening_conversation(ledger, backend, &original, conversation, &mut || {
+                admitted_progress(end, || self.progress(health))
+            })?
+        } else {
+            (conversation, None)
+        };
+        #[cfg(feature = "installed-resident-output")]
+        let conversation = if let Some(attempt) = &recovering {
+            attempt.conversation
+        } else {
+            use crate::storage::Namespace;
+            if opening
+                && association.is_none()
+                && ledger
+                    .expected(Namespace::Conversation, conversation)?
+                    .0
+                    .is_empty()
+            {
+                let created_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?;
+                ledger.create(conversation, crate::storage::Uuid::new_v4(), created_ms)?;
+            }
+            conversation
+        };
         let association_current = || -> Result<bool> {
             let Some(expected) = association else {
                 return Ok(true);
@@ -843,22 +3602,97 @@ impl ResidentSourceOwner {
                     if current.binding_revision() == expected.binding_revision()
             ))
         };
-        if !association_current()? {
+        // A captured Reader checks the exact binding in the neighbor lookup
+        // immediately before navigating. Current-page reuse needs no page turn.
+        if !recover_confirmed && !association_current()? {
             return Ok(Err(Outcome::Unresolved));
         }
         let blank_start_source = self.blank_start_requested();
-        let current = self.output_role(
-            health,
-            backend,
-            ledger,
-            conversation,
-            &original,
-            blank_start_source,
-            retained,
-            end,
-        )?;
+        let current = {
+            let captured;
+            let source_capture = match purpose {
+                #[cfg(feature = "installed-resident-output")]
+                OutputPurpose::Open { retained, .. } => retained,
+                OutputPurpose::Render(_) => {
+                    captured = self.output_capture(health, &original, end)?;
+                    &captured
+                }
+            };
+            self.output_role(
+                health,
+                backend,
+                ledger,
+                conversation,
+                &original,
+                blank_start_source,
+                matches!(
+                    purpose,
+                    OutputPurpose::Render(ResidentOutputText::WriterSourceDraft(_))
+                ),
+                Some(source_capture),
+                end,
+            )?
+        };
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(attempt) = recovering {
+            if current != PageUse::ConfirmedNonBuddy {
+                return Ok(Err(Outcome::Unresolved));
+            }
+            let insertion = attempt
+                .possible_insertion()
+                .context("missing acknowledged insertion")?;
+            let expected = ReaderFacts::new(
+                PageKey {
+                    document: original.page().document,
+                    page: insertion.target,
+                },
+                original.order().to_vec(),
+            )
+            .map_err(|error| anyhow::anyhow!("recovered target facts: {error:?}"))?;
+            let observed = self.output_navigate(
+                health,
+                backend,
+                PageTurn::Next(&original),
+                end,
+                before_effect,
+            )?;
+            exact(&observed, &expected)?;
+            let capture = self.output_capture(health, &expected, end)?;
+            let binding = backend.bind_recovered_opened_page(
+                ledger,
+                &attempt,
+                &expected,
+                capture.png(),
+                &mut || exact(&self.output_observe(health, end)?, &expected),
+            );
+            if let Err(error) = binding {
+                if error.is::<crate::device::native_text::PageContainsContent>() {
+                    self.return_from_neighbor(
+                        health,
+                        backend,
+                        &expected,
+                        &original,
+                        end,
+                        before_effect,
+                    )?;
+                }
+                return Err(error);
+            }
+            return Ok(Ok(PlacedOutput {
+                target: expected,
+                runtime,
+                newly_created: false,
+                conversation,
+                recovered: true,
+                stock_append: None,
+            }));
+        }
         let mut newly_created = false;
         let target = if current == PageUse::RelevantBuddy {
+            if plan_from_capture {
+                // Current-page reuse involves neither an insertion nor a swipe.
+                exact(&self.output_observe(health, end)?, &original)?;
+            }
             original.clone() // current-first reuse: do not inspect a successor
         } else {
             if current != PageUse::ConfirmedNonBuddy {
@@ -869,45 +3703,106 @@ impl ResidentSourceOwner {
                 .iter()
                 .position(|id| *id == original.page().page)
                 .unwrap();
-            let mut reuse = None;
-            if let Some(next) = original.order().get(source_index + 1).copied() {
-                self.output_navigate(health, backend, LogicalDirection::Next, end, before_effect)?;
-                let expected = ReaderFacts::new(
-                    PageKey {
-                        document: original.page().document,
-                        page: next,
-                    },
-                    original.order().to_vec(),
-                )
+            let neighbor = original
+                .order()
+                .get(source_index + 1)
+                .map(|&page| {
+                    ReaderFacts::new(
+                        PageKey {
+                            document: original.page().document,
+                            page,
+                        },
+                        original.order().to_vec(),
+                    )
+                })
+                .transpose()
                 .map_err(|error| anyhow::anyhow!("target facts: {error:?}"))?;
-                let observed = self.output_observe(health, end)?;
-                exact(&observed, &expected)?;
-                let role = self.output_role(
+            #[cfg(feature = "installed-resident-output")]
+            let neighbor = match neighbor {
+                // Fresh placement can identify an ordinary neighbor even when
+                // this request cannot recover a prior Reader insertion.
+                Some(next) if recover_confirmed || association.is_none() => {
+                    use crate::conversation::{
+                        HistoricalPageAssociationInspection::{HistoricalCandidate, Unresolved},
+                        HistoricalPageAssociationUnresolved::BindingMissing,
+                    };
+                    use crate::storage::Uuid as StoredUuid;
+
+                    // Only a native insertion can preserve a page between two
+                    // originals. A known ordinary neighbor need never be displayed.
+                    match ledger.inspect_page_association(
+                        conversation,
+                        StoredUuid::from_bytes(*original.page().document.as_bytes()),
+                        StoredUuid::from_bytes(*next.page().page.as_bytes()),
+                    )? {
+                        HistoricalCandidate(current)
+                            if association.is_none_or(|expected| {
+                                expected.binding_revision() == current.binding_revision()
+                            }) =>
+                        {
+                            Some(next)
+                        }
+                        Unresolved(BindingMissing) if association.is_none() => {
+                            if backend.requires_stock_append()? {
+                                return Ok(Err(Outcome::Unavailable));
+                            }
+                            if backend.saved_neighbor_is_ordinary(&next)? {
+                                None
+                            } else {
+                                Some(next)
+                            }
+                        }
+                        _ => return Ok(Err(Outcome::Unresolved)),
+                    }
+                }
+                other => other,
+            };
+            let mut reuse = None;
+            if let Some(expected) = neighbor {
+                let observed = self.output_navigate(
                     health,
                     backend,
-                    ledger,
-                    conversation,
-                    &expected,
-                    false,
-                    None,
+                    PageTurn::Next(&original),
                     end,
+                    before_effect,
                 )?;
+                exact(&observed, &expected)?;
+                // The installed opening already checked this binding revision.
+                // Classify it again against the live selection after navigation.
+                let bound = opening
+                    && association.is_some_and(|binding| {
+                        binding.receipt().observed_page.as_bytes()
+                            == expected.page().page.as_bytes()
+                    });
+                let role = {
+                    let capture = if bound {
+                        None
+                    } else {
+                        Some(self.output_capture(health, &expected, end)?)
+                    };
+                    self.output_role(
+                        health,
+                        backend,
+                        ledger,
+                        conversation,
+                        &expected,
+                        false,
+                        false,
+                        capture.as_ref(),
+                        end,
+                    )?
+                };
                 if role == PageUse::RelevantBuddy {
                     reuse = Some(expected);
                 } else {
-                    // The inspected neighbor may be unrelated or unresolved.
-                    // Restore the original only from the exact observed neighbor.
-                    let observed = self.output_observe(health, end)?;
-                    exact(&observed, &expected)?;
-                    self.output_navigate(
+                    self.return_from_neighbor(
                         health,
                         backend,
-                        LogicalDirection::Previous,
+                        &expected,
+                        &original,
                         end,
                         before_effect,
                     )?;
-                    let observed = self.output_observe(health, end)?;
-                    exact(&observed, &original)?;
                     if role != PageUse::ConfirmedNonBuddy || association.is_some() {
                         log::info!(
                             "Resident output refused after restoring source {}",
@@ -923,76 +3818,98 @@ impl ResidentSourceOwner {
                 if association.is_some() {
                     return Ok(Err(Outcome::Unresolved));
                 }
-                ensure!(original.order().len() <= 16, "native insertion order bound");
-                let observed = self.output_observe(health, end)?;
-                exact(&observed, &original)?;
+                if match purpose {
+                    #[cfg(feature = "installed-resident-output")]
+                    OutputPurpose::Open { .. } => false,
+                    OutputPurpose::Render(text) => !backend.supports_page_text(text, true)?,
+                } {
+                    return Ok(Err(Outcome::Unavailable));
+                }
+                #[cfg(feature = "installed-resident-output")]
+                let stock = backend.requires_stock_append()?;
+                #[cfg(feature = "installed-resident-output")]
+                let installed_editor = !stock
+                    && self.installed_output_selected()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.supports_editor_order());
+                #[cfg(not(feature = "installed-resident-output"))]
+                let installed_editor = false;
+                ensure!(
+                    original.order().len() <= native_insertion_page_limit(installed_editor),
+                    "native insertion order bound"
+                );
+                // The installed editor checks the current document, source and
+                // full order inside InsertAfter, before invoking Qt. Keep the
+                // post-insert Observe because creation does not prove selection.
+                if !installed_editor || !opening {
+                    let observed = self.output_observe(health, end)?;
+                    exact(&observed, &original)?;
+                }
+                #[cfg(feature = "installed-resident-output")]
+                if stock {
+                    // Stock append is only for a captured Reader question on the final
+                    // page. An uncertain result never falls back to resident insertion.
+                    if !recover_confirmed || original.order().last() != Some(&original.page().page)
+                    {
+                        return Ok(Err(Outcome::Unavailable));
+                    }
+                    before_effect()?;
+                    let (expected, operation) = self.append_stock_page(
+                        health,
+                        backend,
+                        StockAppendSource {
+                            facts: &original,
+                            after_deleted,
+                            operation: None,
+                        },
+                        &ledger.store().paths.data,
+                        &runtime,
+                        end,
+                    )?;
+                    return Ok(Ok(PlacedOutput {
+                        target: expected,
+                        runtime,
+                        newly_created: true,
+                        conversation,
+                        recovered: false,
+                        stock_append: Some(operation),
+                    }));
+                }
                 let target = Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID");
                 let insertion = InsertAfter {
                     source: original.clone(),
                     target,
                 };
-                let after_order = insertion.expected_after_order();
-                // Existing resident_client persists canonical intent and uncertainty
-                // before dispatch; a refusal/error never dispatches a replacement.
-                before_effect()?;
-                let result = self.session.as_mut().unwrap().insert(
+                #[cfg(feature = "installed-resident-output")]
+                if let Some(prior) = after_deleted {
+                    ensure!(
+                        backend.confirms_notebook_page_deleted(&original, prior)?,
+                        "prior Buddy page deletion changed"
+                    );
+                }
+                let Some(expected) = self.insert_and_open(
                     health,
-                    self.input.as_mut().unwrap(),
+                    backend,
                     conversation,
                     operation(),
                     insertion,
-                    end.min(Instant::now() + Duration::from_secs(30)),
-                );
-                match result {
-                    Ok(Reply::InsertionObserved {
-                        target: actual,
-                        after_order: order,
-                    }) => {
-                        ensure!(actual==PageKey{document:original.page().document,page:target} && order==after_order,
-                            "insertion result does not match original source/allocated target/order");
-                        log::info!("Resident insertion observed on {target}");
-                    }
-                    Ok(Reply::Rejected(reason)) => {
-                        log::info!("Resident page insertion refused: {reason:?}");
-                        return Ok(Err(Outcome::InsertionRefused));
-                    }
-                    Ok(other) => {
-                        anyhow::bail!("resident insertion unresolved; no retry: {other:?}")
-                    }
-                    Err(error) => return self.failure(health, error),
-                }
+                    end,
+                    before_effect,
+                )?
+                else {
+                    return Ok(Err(Outcome::InsertionRefused));
+                };
                 newly_created = true;
-                let expected = ReaderFacts::new(
-                    PageKey {
-                        document: original.page().document,
-                        page: target,
-                    },
-                    after_order.clone(),
-                )
-                .map_err(|error| anyhow::anyhow!("inserted target facts: {error:?}"))?;
-                let observed = self.output_observe(health, end)?;
-                if observed != expected {
-                    let source_after =
-                        ReaderFacts::new(original.page(), after_order).map_err(|error| {
-                            anyhow::anyhow!("source facts after insertion: {error:?}")
-                        })?;
-                    exact(&observed, &source_after)?;
-                    self.output_navigate(
-                        health,
-                        backend,
-                        LogicalDirection::Next,
-                        end,
-                        before_effect,
-                    )?;
-                    let observed = self.output_observe(health, end)?;
-                    exact(&observed, &expected)?;
-                }
                 expected
             }
         };
         if let Some(expected) = association {
+            // Open checks the revision in open_submission_page's fresh read.
+            // Direct rendering still has to check it here before writing.
             if expected.receipt().observed_page.as_bytes() != target.page().page.as_bytes()
-                || !association_current()?
+                || (!opening && !association_current()?)
             {
                 return Ok(Err(Outcome::Unresolved));
             }
@@ -1001,100 +3918,481 @@ impl ResidentSourceOwner {
             target,
             runtime,
             newly_created,
+            #[cfg(feature = "installed-resident-output")]
+            conversation,
+            #[cfg(feature = "installed-resident-output")]
+            recovered: false,
+            #[cfg(feature = "installed-resident-output")]
+            stock_append: None,
         }))
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn open_reader_page(
+    pub(super) fn render_selected_first_answer(
         &mut self,
         health: &mut ServiceHealth,
-        backend: &mut dyn super::resident_output::ResidentOutputBackend,
-        ledger: &crate::conversation::Ledger,
-        conversation: crate::storage::Uuid,
-        association: Option<&crate::conversation::HistoricalPageAssociation>,
-        retained: &remarkable_open_sdk::native_adapter::HistoricalCapture,
-    ) -> Result<crate::conversation::HistoricalPageAssociation> {
-        use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
+        mut page: super::selected_resident_reader::bound::FirstAnswerPage,
+        text: super::resident_output::ResidentOutputText<'_>,
+        end: Instant,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
+    ) -> Result<()> {
+        self.render_selected_first_output(health, &mut page, text, end, start)
+    }
 
-        ensure!(self.opened_reader.is_none(), "Reader page already opened");
-        self.acquisition_current(health)?;
-        let end = self.deadline.context("Reader acquisition absent")?;
-        let placement = self
-            .place_output(
-                health,
-                backend,
-                ledger,
-                conversation,
-                association,
-                true,
-                Some(retained),
-                &mut || Ok(()),
-                end,
-            )?
-            .map_err(|outcome| anyhow::anyhow!("Reader page opening: {outcome:?}"))?;
-        if placement.newly_created {
-            backend.bind_opened_page(ledger, conversation, &placement.target)?;
-        }
-        let document =
-            crate::storage::Uuid::from_bytes(*placement.target.page().document.as_bytes());
-        let page = crate::storage::Uuid::from_bytes(*placement.target.page().page.as_bytes());
-        let HistoricalCandidate(binding) =
-            ledger.inspect_page_association(conversation, document, page)?
-        else {
-            anyhow::bail!("opened Reader page binding unavailable");
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn render_selected_first_writer(
+        &mut self,
+        health: &mut ServiceHealth,
+        mut page: super::selected_resident_reader::bound::FirstAnswerPage,
+        text: &str,
+        draft: Option<(
+            &crate::conversation::SelectedAdmission,
+            &crate::conversation::SelectedWriterAcknowledgment,
+        )>,
+        end: Instant,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<()>,
+    ) -> Result<()> {
+        self.render_selected_first_output_with_writer(
+            health,
+            &mut page,
+            super::resident_output::ResidentOutputText::WriterSourceDraft(text),
+            end,
+            &mut |target| start(target).map(|()| None),
+            draft,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn render_selected_first_output(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
+        text: super::resident_output::ResidentOutputText<'_>,
+        end: Instant,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
+    ) -> Result<()> {
+        self.render_selected_first_output_with_writer(health, page, text, end, start, None)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn render_selected_first_output_with_writer(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
+        text: super::resident_output::ResidentOutputText<'_>,
+        end: Instant,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
+        draft: Option<(
+            &crate::conversation::SelectedAdmission,
+            &crate::conversation::SelectedWriterAcknowledgment,
+        )>,
+    ) -> Result<()> {
+        use super::resident_output::{exact, format_answer_after_question, ResidentOutputText};
+
+        let super::selected_resident_reader::bound::FirstAnswerPage {
+            target,
+            binding,
+            backend,
+            reused,
+            prefix,
+        } = page;
+        let target = target.clone();
+        let receipt = binding.receipt();
+        let captured = self
+            .captured_source
+            .as_ref()
+            .context("selected source no longer captured")?;
+        ensure!(
+            self.installed_output_selected()
+                && captured.page().document == target.page().document
+                && receipt.source.page.as_bytes() == captured.page().page.as_bytes()
+                && receipt.observed_page.as_bytes() == target.page().page.as_bytes()
+                && receipt.matches_resident_placement(
+                    receipt.source.page,
+                    target
+                        .order()
+                        .iter()
+                        .map(|id| crate::storage::Uuid::from_bytes(*id.as_bytes()))
+                ),
+            "selected output differs from its captured opening"
+        );
+        self.check_output_selection(end)?;
+        self.reconnect_for_observation(health, end)?;
+        let runtime = self
+            .session
+            .as_ref()
+            .context("selected output session absent")?
+            .identity();
+        ensure!(
+            runtime_session(&runtime) == receipt.source.session
+                && runtime_fingerprint(&runtime.profile_sha256)
+                    == receipt.source.capability_revision,
+            "selected output runtime changed"
+        );
+        let observed = self.output_observe(health, end)?;
+        self.foreground_interrupted |= observed != target;
+        exact(&observed, &target)?;
+        let blank_heading = self.blank_start_requested()
+            && prefix.is_none()
+            && matches!(text, ResidentOutputText::Plain(""));
+        let first_answer = matches!(text, ResidentOutputText::Reader { .. });
+        let staged_question = match text {
+            ResidentOutputText::ReaderQuestion { question, .. } => Some(question),
+            _ => None,
         };
-        self.acquisition_current(health)?;
-        self.opened_reader = Some(OpenedReaderPage {
-            placement,
-            binding: (*binding).clone(),
-        });
-        Ok(*binding)
+        ensure!(
+            staged_question.is_none() || prefix.is_none(),
+            "selected Reader already showed its question"
+        );
+        let answer_tail;
+        let mut reuse_claim = None;
+        let (mut output, previous, tail) = if let Some(staged) = prefix.take() {
+            let tail = match text {
+                ResidentOutputText::Reader {
+                    question, answer, ..
+                } => {
+                    ensure!(
+                        question == staged.question,
+                        "selected Reader question changed"
+                    );
+                    answer_tail = format_answer_after_question(answer);
+                    answer_tail.as_str()
+                }
+                ResidentOutputText::Plain(tail) => tail,
+                _ => anyhow::bail!("selected Reader tail changed"),
+            };
+            let mut output = staged.output;
+            let mut progress = || admitted_progress(end, || self.progress(health));
+            if let Some(claim) = staged.reused {
+                let saved =
+                    match output
+                        .watch
+                        .confirm_saved_prefix(&staged.typed, end, &mut progress)?
+                    {
+                        Some(saved) => saved.observation,
+                        None => output
+                            .watch
+                            .observe(&staged.typed)?
+                            .context("Missing shared question save")?,
+                    };
+                reuse_claim = Some(claim.after_saved_question(saved)?);
+            } else {
+                output
+                    .watch
+                    .confirm_question(&staged.typed, end, &mut progress)?;
+            }
+            let observed = self.output_observe(health, end)?;
+            self.foreground_interrupted |= observed != target;
+            exact(&observed, &target)?;
+            (output, Some(staged.typed), Some(tail))
+        } else if let Some(prepared) = reused.take() {
+            let insertion = match text {
+                ResidentOutputText::ReaderQuestion { .. } => None,
+                ResidentOutputText::Plain(notice) if !notice.is_empty() => Some(notice),
+                _ => anyhow::bail!("Expected a handwritten question or clarification"),
+            };
+            reuse_claim = Some(prepared.admission);
+            (prepared.output, None, insertion)
+        } else {
+            let Some(output) =
+                backend.prepare_selected_first_answer(&runtime, &target, receipt, text)?
+            else {
+                return Ok(());
+            };
+            (output, None, None)
+        };
+        let fresh = SelectedFirstOutputTarget {
+            conversation: receipt.conversation,
+            source: receipt.source.clone(),
+        };
+        let admission = reuse_claim.as_ref().unwrap_or(&fresh);
+        let mut pending = None;
+        let mut before_input = || {
+            if pending.is_none() {
+                if let Some(previous) = &previous {
+                    ensure!(
+                        output.watch.check_prefix(previous)?,
+                        "selected Reader prefix changed"
+                    );
+                }
+                if reuse_claim.is_some() && previous.is_none() {
+                    output
+                        .watch
+                        .verify_prewrite()
+                        .map_err(|_| super::resident_output::ReaderTextUnavailable)?;
+                }
+                let save = start(admission)?;
+                if reuse_claim.is_some() && previous.is_none() && tail.is_some() {
+                    ensure!(
+                        matches!(save, Some(SelectedSave::Notice { .. })),
+                        "Unstaged shared text requires a saved Reader notice"
+                    );
+                }
+                pending = Some(save);
+            }
+            Ok(())
+        };
+        let mut lease = DevelopmentTargetLease {
+            owner: self,
+            health,
+            target: target.clone(),
+            runtime,
+            end,
+            steps: 0,
+            before_input: Some(&mut before_input),
+            observe_after_first_claim: true,
+            selected_target: true,
+            reply_save: if blank_heading || first_answer {
+                ReplySavePhase::Typing
+            } else {
+                ReplySavePhase::Inactive
+            },
+        };
+        let expected = if let Some(tail) = tail {
+            output.renderer.render_reader_tail(tail, &mut lease)?
+        } else {
+            output.renderer.render_output(text, &mut lease)?
+        }
+        .context("selected Reader output had no exact keyboard text")?;
+        let released = matches!(lease.reply_save, ReplySavePhase::Released);
+        if !released {
+            lease.current()?;
+        }
+        let render_session = runtime_session(&lease.runtime);
+        let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
+        drop(lease);
+        let pending = pending.context("selected Reader output lacked admission")?;
+        if let Some(question) = staged_question {
+            ensure!(
+                pending.is_none(),
+                "question acquired answer delivery authority"
+            );
+            *prefix = Some(SelectedReaderPrefix {
+                reused: reuse_claim,
+                question: question.to_owned(),
+                typed: expected,
+                output,
+                prewrite: Ok(None),
+            });
+            return Ok(());
+        }
+        if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
+            use super::orchestrator::stock_reader::StockTypedBaseline;
+
+            ensure!(
+                pending.is_none(),
+                "Writer draft acquired Reader delivery authority"
+            );
+            let confirm_draft = draft.is_some() && self.editor.enabled();
+            let mut progress = || admitted_progress(end, || self.progress(health));
+            let saved = if confirm_draft {
+                output
+                    .watch
+                    .confirm_writer_draft(&expected, end, &mut progress)?
+            } else {
+                output
+                    .watch
+                    .confirm_question(&expected, end, &mut progress)?;
+                None
+            };
+            let observed = self.output_observe(health, end)?;
+            self.foreground_interrupted |= observed != target;
+            exact(&observed, &target)?;
+            if let (Some((reader, draft)), Some(save)) = (draft, saved) {
+                let observation = save.observation;
+                ensure!(
+                    observation.document == receipt.observed_document
+                        && observation.page == receipt.observed_page
+                        && observation.session == render_session
+                        && observation.capability_revision == render_profile
+                        && !observation.visit.is_empty()
+                        && observation
+                            .content_revision
+                            .as_deref()
+                            .is_some_and(crate::storage::valid_digest),
+                    "Writer save differs from its render visit"
+                );
+                if let Some(page) = save.baseline {
+                    let armed = StockTypedBaseline::remember_shared_writer(
+                        reader,
+                        observation,
+                        binding.binding_revision(),
+                        draft.root.revision_id,
+                        page,
+                        draft.turn.revision_id,
+                    )?;
+                    self.editor.arm_selected(receipt.conversation, Some(armed));
+                }
+            }
+            return Ok(());
+        }
+        // A saved heading or notice can arm Submit without completing an answer.
+        if let Some(pending) = pending {
+            ensure!(
+                !matches!(pending, SelectedSave::Answer(_)) || (first_answer && released),
+                "Shared answer did not finish releasing its keys"
+            );
+            let expected = match previous {
+                Some(prefix) => prefix + &expected,
+                None => expected,
+            };
+            self.reader_save = Some(ReaderSave {
+                watch: output.watch,
+                released_page: released.then_some(target.page()),
+                expected,
+                binding_revision: binding.binding_revision(),
+                render_session,
+                render_profile,
+                pending: Some(ReaderSavePending::Selected(pending)),
+                question_ink: None,
+                input: None,
+            });
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_answer(
+    pub(super) fn render_answer<'a>(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
-        text: super::resident_output::ResidentOutputText<'_>,
+        reply: impl Into<ResidentReply<'a>>,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::resident_output::ResidentOutputOutcome> {
         use super::resident_output::{exact, ResidentOutputOutcome as Outcome, ResidentOutputText};
         let placement_started = Instant::now();
         let end = placement_started + Duration::from_secs(90);
-        let feedback = matches!(text, ResidentOutputText::ReaderFeedback { .. });
-        let reader_output = feedback || matches!(text, ResidentOutputText::Reader { .. });
         #[cfg(feature = "installed-resident-output")]
-        let saved = self.opened_reader.as_ref().filter(|_| reader_output);
+        let opened = self
+            .opened_output
+            .as_ref()
+            .map(|opened| (opened.placement.clone(), opened.association.clone()));
         #[cfg(not(feature = "installed-resident-output"))]
-        let saved: Option<&OpenedReaderPage> = None;
-        if feedback && saved.is_none() {
-            return Ok(Outcome::Unavailable);
-        }
-        let opened_binding = saved.map(|opened| opened.binding.clone());
-        let opened_answer = opened_binding.is_some() && !feedback;
+        let opened: Option<(PlacedOutput, crate::conversation::HistoricalPageAssociation)> = None;
+        let already_open = opened.is_some();
+        let (text, retained_root): (_, Option<crate::storage::Uuid>) = match reply.into() {
+            ResidentReply::Text(text) => (text, None),
+            #[cfg(feature = "installed-resident-output")]
+            ResidentReply::Retained { text, root } => {
+                ensure!(
+                    already_open && !text.is_empty(),
+                    "A retained result needs an open page"
+                );
+                (text, Some(root))
+            }
+        };
+        let bound_answer = already_open && matches!(text, ResidentOutputText::Reader { .. });
+        let bound_reply = bound_answer || retained_root.is_some();
+        let showing_question =
+            already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
+        let bound_input = showing_question || bound_reply;
+        #[cfg(feature = "installed-resident-output")]
+        let question_on_page = self.displayed_reader_question();
+        #[cfg(not(feature = "installed-resident-output"))]
+        let question_on_page: Option<&str> = None;
+        #[cfg(feature = "installed-resident-output")]
+        let append = self
+            .opened_output
+            .as_ref()
+            .is_some_and(|opened| opened.prefix.is_some());
+        #[cfg(not(feature = "installed-resident-output"))]
+        let append = false;
+        #[cfg(feature = "installed-resident-output")]
+        let showing_title = already_open && !append && text.is_empty();
+        #[cfg(feature = "installed-resident-output")]
+        let reopened = opened
+            .as_ref()
+            .is_some_and(|(placement, binding)| !matches_runtime(binding, &placement.runtime));
+        #[cfg(feature = "installed-resident-output")]
+        ensure!(
+            !reopened || bound_input,
+            "upgraded page requires a Reader exchange"
+        );
+        #[cfg(feature = "installed-resident-output")]
+        let end = if showing_title || showing_question || append {
+            end.min(
+                self.opened_output
+                    .as_ref()
+                    .context("Reader page is no longer open")?
+                    .request_deadline,
+            )
+        } else {
+            end
+        };
+        before(end)?;
+        let reply;
+        let output = match (question_on_page, text) {
+            (
+                Some(shown),
+                ResidentOutputText::Reader {
+                    question, answer, ..
+                },
+            ) => {
+                ensure!(
+                    question == shown,
+                    "Reader reply belongs to another question"
+                );
+                reply = super::resident_output::format_answer_after_question(answer);
+                ResidentOutputText::Plain(&reply)
+            }
+            (Some(_), ResidentOutputText::Plain(_)) | (None, _) => text,
+            (Some(_), _) => anyhow::bail!("Buddy already displayed a question for this request"),
+        };
         let PlacedOutput {
             target,
             runtime,
             newly_created,
-        } = if let Some(opened) = saved {
+            #[cfg(feature = "installed-resident-output")]
+            recovered,
+            ..
+        } = if let Some((placement, binding)) = opened {
             ensure!(
-                opened.binding.receipt().conversation == conversation,
-                "Reader conversation changed"
+                binding.receipt().conversation == conversation
+                    && association.is_some_and(|association| {
+                        association.binding_revision() == binding.binding_revision()
+                    }),
+                "opened Buddy page belongs to another request"
             );
-            opened.placement.clone()
+            self.check_opened_binding(ledger, &binding, retained_root)?;
+            #[cfg(feature = "installed-resident-output")]
+            if matches!(text, ResidentOutputText::ReaderQuestion { .. })
+                && binding.receipt().source.evidence_procedure
+                    != super::resident_output::development::UNIFIED_BINDING_PROCEDURE
+            {
+                return Ok(Outcome::Unavailable);
+            }
+            self.check_output_selection(end)?;
+            self.reconnect_for_observation(health, end)?;
+            ensure!(
+                self.session.as_ref().unwrap().identity() == placement.runtime,
+                "opened Buddy runtime changed"
+            );
+            #[cfg(feature = "installed-resident-output")]
+            let new_page = self.opened_page_is_new() && !append;
+            #[cfg(not(feature = "installed-resident-output"))]
+            let new_page = placement.newly_created && !append;
+            if bound_reply {
+                if !backend.supports_bound_reader_text(binding.receipt(), output, new_page)? {
+                    if retained_root.is_some() {
+                        return Ok(Outcome::Unavailable);
+                    }
+                    return Err(super::resident_output::ReaderTextUnavailable.into());
+                }
+            } else if !backend.supports_page_text(output, new_page)? {
+                return Ok(Outcome::Unavailable);
+            }
+            placement
         } else {
             match self.place_output(
                 health,
                 backend,
                 ledger,
                 conversation,
+                OutputPurpose::Render(text),
                 association,
-                reader_output,
-                None,
                 before_effect,
                 end,
             )? {
@@ -1102,32 +4400,142 @@ impl ResidentSourceOwner {
                 Err(outcome) => return Ok(outcome),
             }
         };
+        #[cfg(feature = "installed-resident-output")]
+        let initial_display = if already_open {
+            self.opened_page_is_new()
+        } else {
+            newly_created
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let initial_display = newly_created;
         if text.is_empty() && !newly_created {
             return Ok(Outcome::ReusedWithoutWrite);
         }
         let target_ready = Instant::now();
-        // Fresh full service/broker admission plus a second exact Observe before
-        // requesting a live render lease. Historical Insert/PNG are not that lease.
-        let delivery =
-            self.session
-                .as_mut()
-                .unwrap()
-                .delivery(health, self.input.as_mut().unwrap(), end);
-        if let Err(error) = delivery {
-            return self.failure(health, error);
-        }
         let observed = self.output_observe(health, end)?;
+        if already_open && observed != target {
+            self.foreground_interrupted = true;
+        }
         exact(&observed, &target)?;
-        if !opened_answer {
+        if !append && !bound_reply {
             before_effect()?;
         }
         admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        if recovered && !append {
+            let binding = association.context("recovered output binding absent")?;
+            backend.require_recovered_opened_revision(
+                &target,
+                &binding.receipt().persisted_revision,
+            )?;
+        }
+        #[cfg(feature = "installed-resident-output")]
+        let blank = if !already_open
+            && newly_created
+            && self.blank_start_requested()
+            && text.is_empty()
+            && self.installed_output_selected()
+            && backend.opens_submission_page()
+        {
+            // Blank Start renders directly, without Reader's earlier model-dispatch
+            // step. Bind the inserted page now so its save watch precedes typing.
+            use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
+            backend.bind_opened_page(ledger, conversation, &target, None)?;
+            let HistoricalCandidate(binding) = ledger.inspect_page_association(
+                conversation,
+                crate::storage::Uuid::from_bytes(*target.page().document.as_bytes()),
+                crate::storage::Uuid::from_bytes(*target.page().page.as_bytes()),
+            )?
+            else {
+                anyhow::bail!("Blank conversation binding unavailable");
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        #[cfg(feature = "installed-resident-output")]
+        let association = blank.as_deref().or(association);
+        #[cfg(feature = "installed-resident-output")]
+        let reopened_watch = if reopened && !append {
+            Some(
+                self.opened_output
+                    .as_mut()
+                    .and_then(|opened| opened.reopened_watch.take())
+                    .context("upgraded Reader scene watch already used")?,
+            )
+        } else {
+            None
+        };
+        #[cfg(feature = "installed-resident-output")]
+        let mut watch = match (reopened_watch, text, association) {
+            (Some(watch), _, _) => Some(watch),
+            (None, ResidentOutputText::Plain(""), Some(binding))
+                if showing_title || blank.is_some() =>
+            {
+                use super::resident_output::development::saved_reader::WatchSetupUnavailable;
+                match backend.watch_reader_save(&runtime, &target, binding) {
+                    Ok(Some(watch)) => Some(watch),
+                    // The renderer independently verifies a new blank page.
+                    // Only a missing watcher can fall back to a title without
+                    // Submit. A changed page or visit must still stop input.
+                    Ok(None) if blank.is_some() => None,
+                    Err(error) if blank.is_some() && error.is::<WatchSetupUnavailable>() => None,
+                    _ => return Ok(Outcome::Unavailable),
+                }
+            }
+            (None, _, Some(binding))
+                if bound_input
+                    && !append
+                    && self.installed_output_selected()
+                    && binding.receipt().acquisition.is_inserted() =>
+            {
+                use super::resident_output::development::saved_reader::WatchSetupUnavailable;
+                let watch = if initial_display {
+                    backend.watch_reader_save(&runtime, &target, binding)
+                } else {
+                    backend.watch_reused_reader_save(&runtime, &target, binding)
+                };
+                match watch {
+                    Ok(watch) => watch,
+                    // A missing event watch must not hide a retained result on a new page.
+                    // The renderer still verifies the page, but typing stays disarmed.
+                    Err(error)
+                        if initial_display
+                            && retained_root.is_some()
+                            && error.is::<WatchSetupUnavailable>() =>
+                    {
+                        None
+                    }
+                    Err(error)
+                        if retained_root.is_some()
+                            || (!initial_display && tracks_first_notebook_output(binding))
+                            || binding.receipt().persisted_revision
+                                == super::resident_output::development::UNWRITTEN_SCENE
+                            || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                                error.kind() == std::io::ErrorKind::NotFound
+                            }) =>
+                    {
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        log::debug!("Resident Reader save witness could not be armed");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        #[cfg(feature = "installed-resident-output")]
+        if showing_question && watch.is_none() && !append {
+            // Without an original baseline, keep the existing single-write exchange.
+            return Ok(Outcome::Unavailable);
+        }
         let mut renderer = backend.renderer(
             ledger,
             conversation,
             &runtime,
             &target,
-            newly_created,
+            initial_display && !append,
             end,
             &mut || admitted_progress(end, || self.progress(health)),
         )?;
@@ -1135,28 +4543,86 @@ impl ResidentSourceOwner {
         // Non-cloneable scoped lease borrows the REAL retained owner and guard.
         // Every lower effect takes full admission + fresh native Observe before
         // contact and checks owned input/runtime/deadline throughout and after.
-        let final_admission = self.session.as_mut().unwrap().delivery(
-            health,
-            self.input.as_mut().context("target input absent")?,
-            end,
-        );
-        if let Err(error) = final_admission {
-            return self.failure(health, error);
-        }
         let final_target = self.output_observe(health, end)?;
+        if already_open && final_target != target {
+            self.foreground_interrupted = true;
+        }
         exact(&final_target, &target)?;
-        if let Some(binding) = &opened_binding {
-            use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
-            let receipt = binding.receipt();
-            ensure!(
-                matches!(
-                    ledger.inspect_page_association(conversation, receipt.observed_document, receipt.observed_page)?,
-                    HistoricalCandidate(current) if current.binding_revision() == binding.binding_revision()
-                ),
-                "opened Reader binding changed"
-            );
+        if already_open {
+            self.check_opened_binding(
+                ledger,
+                association.context("opened output binding absent")?,
+                retained_root,
+            )?;
+        }
+        #[cfg(feature = "installed-resident-output")]
+        if append {
+            // A slower title save must not delay dispatch of the answer request.
+            if !self.confirm_displayed_prefix(health, end, !showing_question)? {
+                return Ok(Outcome::Unavailable);
+            }
+            self.check_opened_binding(
+                ledger,
+                association.context("opened output binding absent")?,
+                retained_root,
+            )?;
+            if !bound_reply {
+                before_effect()?;
+            }
         }
         admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(opened) = &mut self.opened_output {
+            opened.render_started = true;
+        }
+        #[cfg(feature = "installed-resident-output")]
+        let mut scene_claim = if let Some(binding) = association.filter(|binding| {
+            !append
+                && (binding.receipt().persisted_revision
+                    == super::resident_output::development::UNWRITTEN_SCENE
+                    || (initial_display && tracks_first_notebook_output(binding)))
+        }) {
+            if ledger.first_scene_output_available(binding)? {
+                Some(binding)
+            } else {
+                ensure!(
+                    !initial_display,
+                    "first scene output has already been attempted"
+                );
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(feature = "installed-resident-output")]
+        // First-display input revalidates the pinned blank revision in the renderer.
+        let mut verify_reopened_scene = reopened && !append && !initial_display;
+        #[cfg(feature = "installed-resident-output")]
+        let check_before_input = bound_input || scene_claim.is_some();
+        #[cfg(feature = "installed-resident-output")]
+        let watched_reply =
+            (blank.is_some() && watch.is_some()) || (bound_reply && (append || watch.is_some()));
+        #[cfg(not(feature = "installed-resident-output"))]
+        let watched_reply = false;
+        #[cfg(not(feature = "installed-resident-output"))]
+        let check_before_input = bound_input;
+        let mut check_input = || {
+            if bound_input {
+                admitted_progress(end, &mut *before_effect)?;
+            }
+            #[cfg(feature = "installed-resident-output")]
+            if std::mem::take(&mut verify_reopened_scene) {
+                watch
+                    .as_mut()
+                    .context("upgraded Reader scene watch unavailable")?
+                    .verify_prewrite()?;
+            }
+            #[cfg(feature = "installed-resident-output")]
+            if let Some(binding) = scene_claim.take() {
+                admitted_progress(end, || ledger.close_unwritten_scene(binding))?;
+            }
+            Ok(())
+        };
         let mut lease = DevelopmentTargetLease {
             owner: self,
             health,
@@ -1164,10 +4630,17 @@ impl ResidentSourceOwner {
             runtime,
             end,
             steps: 0,
-            before_first_input: opened_answer.then_some(before_effect),
+            before_input: check_before_input.then_some(&mut check_input),
+            observe_after_first_claim: false,
+            selected_target: false,
+            reply_save: if watched_reply {
+                ReplySavePhase::Typing
+            } else {
+                ReplySavePhase::Inactive
+            },
         };
         let render_started = Instant::now();
-        renderer.render_output(text, &mut lease)?;
+        let _typed = renderer.render_output(output, &mut lease)?;
         let render_finished = Instant::now();
         log::info!(
             "Resident page text input finished: placement_ms={} render_setup_ms={} text_input_ms={}",
@@ -1175,19 +4648,97 @@ impl ResidentSourceOwner {
             render_started.duration_since(target_ready).as_millis(),
             render_finished.duration_since(render_started).as_millis(),
         );
-        lease.current()?;
+        let released = matches!(lease.reply_save, ReplySavePhase::Released);
+        if !released {
+            lease.current()?;
+        }
         let rendered_target = lease.target.clone();
         let rendered_runtime = lease.runtime.clone();
         drop(lease);
         drop(renderer);
-        let rendered = self.output_capture(health, &rendered_target, end)?;
-        backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
+        #[cfg(feature = "installed-resident-output")]
+        if showing_title || showing_question {
+            let opened = self
+                .opened_output
+                .as_mut()
+                .context("opened Reader page absent")?;
+            let question = match text {
+                ResidentOutputText::ReaderQuestion { question, .. } => Some(question.to_owned()),
+                _ => None,
+            };
+            let typed = _typed.context("Reader prefix write was not acknowledged")?;
+            let (typed, watch) = match opened.prefix.take() {
+                Some(prefix) => (prefix.typed + &typed, prefix.watch),
+                None => (
+                    typed,
+                    watch.take().context("Reader prefix save baseline absent")?,
+                ),
+            };
+            opened.prefix = Some(DisplayedReaderPrefix {
+                question,
+                typed,
+                watch,
+                prewrite: Ok(None),
+            });
+            if showing_title {
+                opened.initial_display = false;
+            }
+            opened.render_started = false;
+            return Ok(Outcome::SubmittedUnverified);
+        }
+        if !released && backend.needs_rendered_capture() {
+            let rendered = self.output_capture(health, &rendered_target, end)?;
+            backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
+        }
+        #[cfg(feature = "installed-resident-output")]
+        if let (true, Some(binding), Some(mut expected)) = (
+            blank.is_some()
+                || retained_root.is_some()
+                || matches!(text, ResidentOutputText::Reader { .. }),
+            association,
+            _typed,
+        ) {
+            if let Some(shown) = self
+                .opened_output
+                .as_mut()
+                .and_then(|opened| opened.prefix.take())
+            {
+                expected.insert_str(0, &shown.typed);
+                watch = Some(shown.watch);
+            }
+            self.reader_save = watch.map(|watch| ReaderSave {
+                watch,
+                released_page: (released && bound_answer).then_some(rendered_target.page()),
+                expected,
+                binding_revision: binding.binding_revision(),
+                render_session: runtime_session(&rendered_runtime),
+                render_profile: runtime_fingerprint(&rendered_runtime.profile_sha256),
+                pending: retained_root
+                    .or_else(|| blank.as_ref().map(|binding| binding.root_revision()))
+                    .map(ReaderSavePending::DraftBoundary),
+                question_ink: None,
+                input: None,
+            });
+        }
         log::info!(
             "Resident answer submitted; persistence remains unverified; post_render_ms={}",
             render_finished.elapsed().as_millis(),
         );
         Ok(Outcome::SubmittedUnverified)
     }
+}
+
+enum ReplySavePhase {
+    Inactive,
+    Typing,
+    #[cfg_attr(
+        not(all(
+            feature = "development-resident-bootstrap",
+            feature = "development-input-diagnostics"
+        )),
+        allow(dead_code)
+    )]
+    Released,
 }
 
 /// Explicit development authority, NOT SDK PageObservation or durable permission.
@@ -1200,10 +4751,85 @@ pub struct DevelopmentTargetLease<'a> {
     runtime: RuntimeIdentity,
     end: Instant,
     steps: usize,
-    before_first_input: Option<&'a mut dyn FnMut() -> Result<()>>,
+    before_input: Option<&'a mut dyn FnMut() -> Result<()>>,
+    observe_after_first_claim: bool,
+    selected_target: bool,
+    reply_save: ReplySavePhase,
 }
 impl DevelopmentTargetLease<'_> {
+    /// Reuse the editor connection from target observation. Claim the effect
+    /// after journaling, just before the guarded Qt edit.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn insert_shared(
+        &mut self,
+        conversation: crate::storage::Uuid,
+        insertion: remarkable_open_sdk::native_adapter::TextInsertion,
+    ) -> Result<()> {
+        ensure!(
+            self.selected_target
+                && self.steps == 0
+                && insertion.page == self.target.page()
+                && editor::matches_preview(&self.runtime),
+            "Shared Reader insertion requires the selected editor"
+        );
+        self.current()?;
+        let before = self
+            .before_input
+            .take()
+            .context("Shared Reader claim absent")?;
+        let end = self.end;
+        let input = self.owner.input.as_mut().context("Reader input absent")?;
+        let session = self
+            .owner
+            .session
+            .as_mut()
+            .and_then(|s| s.editor())
+            .context("Shared Reader editor absent")?;
+        self.steps += 1;
+        let result = session.with_editor(self.health, false, |client, deadline, progress| {
+            client.insert_text_with_progress(
+                conversation,
+                operation(),
+                insertion,
+                end.min(deadline),
+                &mut || {
+                    input.require_quiet()?;
+                    before()
+                },
+                progress,
+            )
+        })?;
+        match result {
+            Reply::TextInserted => {}
+            Reply::Rejected(_) => return Err(super::resident_output::ReaderTextUnavailable.into()),
+            _ => anyhow::bail!("Shared Reader insertion unconfirmed"),
+        }
+        let closing = self.current();
+        self.after_text_release(closing)
+    }
+
+    // A confirmed editor insertion or final keyboard release ends write
+    // access. A later edit can still share the save.
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(in crate::workflow) fn after_text_release(&mut self, closing: Result<()>) -> Result<()> {
+        if !matches!(self.reply_save, ReplySavePhase::Typing) {
+            return closing;
+        }
+        self.reply_save = ReplySavePhase::Released;
+        match closing {
+            Err(error) if error.is::<ForegroundInterrupted>() && !self.owner.fatal => Ok(()),
+            result => result,
+        }
+    }
+
     pub fn current(&mut self) -> Result<()> {
+        ensure!(
+            !matches!(self.reply_save, ReplySavePhase::Released),
+            "Reader reply already submitted"
+        );
         ensure!(
             self.owner
                 .session
@@ -1222,24 +4848,25 @@ impl DevelopmentTargetLease<'_> {
         action: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         ensure!(self.steps < 512, "development render step bound");
-        // An already-open answer can fail formatting before any input. Record the
-        // pending write only when the renderer actually asks for its first step.
-        if let Some(before_input) = self.before_first_input.as_mut() {
-            before_input()?;
-            self.before_first_input = None;
-        }
         self.current()?;
-        let result = self.owner.session.as_mut().unwrap().delivery(
-            self.health,
-            self.owner.input.as_mut().context("target input absent")?,
-            self.end,
-        );
-        if let Err(error) = result {
-            return self.owner.failure(self.health, error);
-        }
         let observed = self.owner.output_observe(self.health, self.end)?;
+        #[cfg(feature = "installed-resident-output")]
+        if (self.owner.opened_output.is_some() || self.selected_target) && observed != self.target {
+            self.owner.foreground_interrupted = true;
+        }
         super::resident_output::exact(&observed, &self.target)?;
         self.current()?;
+        if let Some(check) = self.before_input.as_mut() {
+            check()?;
+            self.current()?;
+            if std::mem::take(&mut self.observe_after_first_claim) {
+                let observed = self.owner.output_observe(self.health, self.end)?;
+                if self.selected_target && observed != self.target {
+                    self.owner.foreground_interrupted = true;
+                }
+                super::resident_output::exact(&observed, &self.target)?;
+            }
+        }
         self.steps += 1;
         let result = action(&mut || self.current());
         let closing = self.current();
@@ -1255,13 +4882,18 @@ impl DevelopmentTargetLease<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::workflow::resident_runtime::tests::Fixture;
+    #[cfg(feature = "installed-resident-output")]
+    use crate::workflow::resident_supervisor::writer_request::{
+        FixtureSlot, RefinementFixtureSlot, RegionalPin,
+    };
     use crate::workflow::{
         resident_client,
         resident_output::{
-            PageUse, ResidentOutputBackend, ResidentOutputOutcome, ResidentRenderer,
+            PageUse, ResidentOutputBackend, ResidentOutputOutcome, ResidentOutputText,
+            ResidentRenderer,
         },
     };
     use crate::{
@@ -1271,10 +4903,7 @@ mod tests {
     };
     use nix::libc;
     use remarkable_open_sdk::{
-        native_adapter::{
-            Command, ConnectionIdentity, Frame, HistoricalCapture, InsertAfter, Message,
-            ReaderFacts,
-        },
+        native_adapter::{Command, ConnectionIdentity, Frame, InsertAfter, Message, ReaderFacts},
         navigation::LogicalDirection,
     };
     use std::{
@@ -1284,16 +4913,40 @@ mod tests {
         rc::Rc,
     };
     type Events = Rc<RefCell<Vec<&'static str>>>;
+
+    #[cfg(feature = "installed-resident-output")]
+    type AfterNavigation = Box<dyn FnOnce() -> Result<()>>;
+
+    enum ObserveFileChange {
+        Pdf {
+            pdf: PathBuf,
+            armed: Rc<Cell<bool>>,
+        },
+        #[cfg(feature = "installed-resident-output")]
+        AfterNavigation {
+            position: PathBuf,
+            callback: RefCell<Option<AfterNavigation>>,
+        },
+    }
+
     struct OwnedSession {
         runtime: ResidentRuntime,
         _fixture: Fixture,
         events: Events,
         delivery_fault: bool,
+        observe_file_change: Option<ObserveFileChange>,
+        #[cfg(feature = "installed-resident-output")]
+        writer_slot: Option<Rc<FixtureSlot>>,
+        #[cfg(feature = "installed-resident-output")]
+        writer_slot_fault: bool,
+        #[cfg(feature = "installed-resident-output")]
+        refinement_slot: Option<Rc<RefinementFixtureSlot>>,
     }
     struct OwnedAdmission<'a> {
         health: &'a mut ServiceHealth,
         input: &'a mut RequestInput,
         policy_fault: bool,
+        observe_file_change: Option<&'a ObserveFileChange>,
     }
     impl ReadOnlyAdmission for OwnedAdmission<'_> {
         fn pulse(&mut self, deadline: Instant) -> Result<()> {
@@ -1312,8 +4965,159 @@ mod tests {
             }
             Ok(())
         }
+        fn reply_observed(&mut self) {
+            match self.observe_file_change {
+                Some(ObserveFileChange::Pdf { pdf, armed }) if armed.replace(false) => {
+                    std::fs::write(pdf, b"changed during native Observe").unwrap();
+                }
+                #[cfg(feature = "installed-resident-output")]
+                Some(ObserveFileChange::AfterNavigation { position, callback })
+                    if position.is_file() =>
+                {
+                    if let Some(advance_selection) = callback.borrow_mut().take() {
+                        advance_selection().unwrap();
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     impl SourceSession for OwnedSession {
+        fn check_selection(
+            &self,
+            selection: &InstalledReaderSelection,
+            deadline: Instant,
+        ) -> Result<()> {
+            selection.current(deadline)
+        }
+        #[cfg(feature = "installed-resident-output")]
+        fn supports_editor_order(&self) -> bool {
+            self.events.borrow().contains(&"long Reader editor")
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn supports_question_ink(&self) -> bool {
+            self.events.borrow().contains(&"ink available")
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn show_pending(
+            &mut self,
+            _health: &mut ServiceHealth,
+            page: remarkable_open_sdk::PageKey,
+            _input: &mut RequestInput,
+            deadline: Instant,
+        ) -> Option<Result<()>> {
+            assert!(
+                deadline.saturating_duration_since(Instant::now())
+                    <= crate::workflow::indicator::CADENCE
+            );
+            let mut events = self.events.borrow_mut();
+            if !events.contains(&"progress available") {
+                return None;
+            }
+            let (selected, _) = self._fixture.opened_page_probe();
+            let selected = std::fs::read_to_string(selected).unwrap();
+            assert_eq!(page.page, Uuid::parse(&selected).unwrap());
+            events.push("progress requested");
+            if !events.contains(&"keep progress attached") {
+                // A display peer can close during a long answer.
+                self.runtime.retire_connection();
+            }
+            Some(if events.contains(&"progress refused") {
+                Err(anyhow::anyhow!("progress unavailable"))
+            } else {
+                Ok(())
+            })
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn peek_regional_writer(&self) -> Result<Option<RegionalPin>> {
+            match &self.writer_slot {
+                Some(slot) => slot.peek_region(),
+                None => Ok(None),
+            }
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn writer_at_release(&self, released: u64) -> Result<WriterAtRelease> {
+            if self.writer_slot_fault {
+                self.events.borrow_mut().push("writer slot unavailable");
+                anyhow::bail!("Writer slot replaced while reading");
+            }
+            if let Some(slot) = &self.writer_slot {
+                return slot.at_release(released);
+            }
+            let selected = self
+                .refinement_slot
+                .as_ref()
+                .map(|slot| slot.at_release(released))
+                .transpose()?
+                .flatten();
+            Ok(selected.map_or(WriterAtRelease::Empty, WriterAtRelease::Refinement))
+        }
+        #[cfg(feature = "installed-resident-output")]
+        fn writer_request_for_page(
+            &self,
+            document: ConversationId,
+            page: ConversationId,
+            selected: SelectedRefinement,
+            action: SlotAction,
+        ) -> Result<Option<crate::writer::Request>> {
+            let Some(slot) = &self.refinement_slot else {
+                return Ok(None);
+            };
+            if action == SlotAction::Inspect
+                && self
+                    .events
+                    .borrow()
+                    .contains(&"change order on Writer inspect")
+            {
+                std::fs::write(
+                    self._fixture.ordinary_pdf_order_change(),
+                    ConversationId::new_v4().to_string(),
+                )?;
+            }
+            self.events.borrow_mut().push(match action {
+                SlotAction::Inspect => "writer inspect",
+                SlotAction::Claim => "writer claim",
+            });
+            slot.for_page(document, page, selected, action, 121)
+        }
+        #[cfg(feature = "installed-resident-output")]
+        fn take_writer_request(
+            &self,
+            document: ConversationId,
+            page: ConversationId,
+            selected: Option<&GenerationPin>,
+        ) -> Result<Option<super::super::resident_supervisor::writer_request::InstalledRequest>>
+        {
+            use super::super::resident_supervisor::writer_request::{
+                InstalledRequest, RegionalRequest,
+            };
+            if let Some(slot) = &self.writer_slot {
+                return slot.take_on_page(document, page, selected);
+            }
+            let mut events = self.events.borrow_mut();
+            let Some(index) = events
+                .iter()
+                .position(|event| *event == "current-target-writer-queued")
+            else {
+                return Ok(None);
+            };
+            events.remove(index);
+            events.push("current-target-writer-received");
+            Ok(Some(InstalledRequest::GenerateCurrentTarget(
+                RegionalRequest {
+                    document,
+                    page,
+                    operation: ConversationId::new_v4(),
+                    request: "Make a note about the current selected source".into(),
+                    guidance: None,
+                },
+            )))
+        }
+
         fn companion_pid(&self) -> Option<u32> {
             self.runtime.fixture_companion_pid()
         }
@@ -1327,12 +5131,17 @@ mod tests {
             input: &mut RequestInput,
             deadline: Instant,
         ) -> std::result::Result<(), RequestFailure> {
+            #[cfg(feature = "installed-resident-output")]
+            if self.supports_editor_order() {
+                self.events.borrow_mut().push("editor delivery");
+            }
             let result = self.runtime.read_only_boundary(
                 deadline,
                 &mut OwnedAdmission {
                     health,
                     input,
                     policy_fault: self.delivery_fault,
+                    observe_file_change: None,
                 },
             );
             super::super::resident_request::finish(&mut self.runtime, result)
@@ -1354,6 +5163,7 @@ mod tests {
                     health,
                     input,
                     policy_fault: false,
+                    observe_file_change: None,
                 },
             );
             super::super::resident_request::finish(&mut self.runtime, result)
@@ -1367,11 +5177,39 @@ mod tests {
             deadline: Instant,
         ) -> std::result::Result<Reply, RequestFailure> {
             assert!(deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(10));
-            self.events.borrow_mut().push(match &request {
-                Request::Observe => "observe",
-                Request::CaptureSource(_) => "capture",
+            let (event, observe_file_change) = match &request {
+                Request::Observe => ("observe", self.observe_file_change.as_ref()),
+                Request::CaptureSource(_) => ("capture", None),
+                #[cfg(feature = "installed-resident-output")]
+                Request::InspectPreviousInk {
+                    selected,
+                    previous,
+                    region,
+                } => {
+                    let (opened, _) = self._fixture.opened_page_probe();
+                    let (document, source): (ConversationId, ConversationId) =
+                        serde_json::from_slice(
+                            &std::fs::read(opened.with_file_name("declared-source.json")).unwrap(),
+                        )
+                        .unwrap();
+                    assert_eq!(selected.document.as_bytes(), document.as_bytes());
+                    assert_eq!(previous.as_bytes(), source.as_bytes());
+                    assert_eq!(
+                        selected.page,
+                        Uuid::parse(&std::fs::read_to_string(opened).unwrap()).unwrap()
+                    );
+                    assert_eq!(
+                        (region.x, region.y, region.width, region.height),
+                        (18, 18, 110, 56)
+                    );
+                    let mut events = self.events.borrow_mut();
+                    assert!(!events.contains(&"ink inspected"));
+                    events.push("ink inspected");
+                    return Ok(Reply::PreviousInk(vec![]));
+                }
                 _ => panic!("effect request"),
-            });
+            };
+            self.events.borrow_mut().push(event);
             let result = self.runtime.request_read_only(
                 operation,
                 request,
@@ -1380,8 +5218,43 @@ mod tests {
                     health,
                     input,
                     policy_fault: false,
+                    observe_file_change,
                 },
             );
+            #[cfg(feature = "installed-resident-output")]
+            {
+                let mut events = self.events.borrow_mut();
+                if let Some(index) = events
+                    .iter()
+                    .position(|event| *event == "depart after observing target")
+                    .filter(|_| {
+                        // The peer records the first selected non-source page before
+                        // replying to Observe, for both insertion and bound reuse.
+                        let Ok(Reply::Observed(facts)) = &result else {
+                            return false;
+                        };
+                        let (selected, _) = self._fixture.opened_page_probe();
+                        std::fs::read_to_string(selected)
+                            .is_ok_and(|page| page == facts.page().page.to_string())
+                    })
+                {
+                    events.remove(index);
+                    let (_, switch) = self._fixture.opened_page_probe();
+                    std::fs::rename(
+                        switch.with_file_name("switch-after-observed-target"),
+                        switch,
+                    )
+                    .expect("fixture notebook switch");
+                    // Let the observation finish, then leave the page.
+                    use crate::device::interaction::Interaction;
+                    *input = RequestInput::scripted(
+                        [Ok(vec![]), Ok(vec![Interaction::Invalidated])]
+                            .into_iter()
+                            .chain((0..32).map(|_| Ok(vec![])))
+                            .collect(),
+                    );
+                }
+            }
             super::super::resident_request::finish(&mut self.runtime, result)
         }
         fn insert(
@@ -1403,15 +5276,41 @@ mod tests {
                     health,
                     input,
                     policy_fault: false,
+                    observe_file_change: None,
                 },
             );
+            #[cfg(feature = "installed-resident-output")]
+            if matches!(result, Ok(Reply::InsertionObserved { .. })) {
+                let mut events = self.events.borrow_mut();
+                if let Some(index) = events
+                    .iter()
+                    .position(|event| *event == "interrupt before observing insertion")
+                {
+                    events.remove(index);
+                    *input = RequestInput::scripted(
+                        [Ok(vec![
+                            crate::device::interaction::Interaction::Invalidated,
+                        ])]
+                        .into_iter()
+                        .chain((0..32).map(|_| Ok(vec![])))
+                        .collect(),
+                    );
+                }
+            }
             super::super::resident_request::finish(&mut self.runtime, result)
         }
         fn finish(&mut self) {
             self.runtime.retire_connection();
+            let mut events = self.events.borrow_mut();
+            if events.last() == Some(&"progress requested")
+                && events.contains(&"keep progress attached")
+            {
+                events.push("progress detached");
+            }
         }
     }
     struct OwnedFactory {
+        source: Option<(ConversationId, ConversationId)>,
         events: Events,
         mode: &'static str,
         delay: Duration,
@@ -1432,6 +5331,9 @@ mod tests {
             std::thread::sleep(self.delay);
             before(deadline)?;
             let fixture = Fixture::new();
+            if let Some((document, page)) = self.source {
+                fixture.declare_source(document, page);
+            }
             let runtime = if self.mode == "source-handoff-companion" {
                 fixture.start_source_companion_with_store(
                     store,
@@ -1451,6 +5353,13 @@ mod tests {
                 _fixture: fixture,
                 events: self.events.clone(),
                 delivery_fault: self.mode == "reconnect-source-handoff-delivery-policy",
+                observe_file_change: None,
+                #[cfg(feature = "installed-resident-output")]
+                writer_slot_fault: false,
+                #[cfg(feature = "installed-resident-output")]
+                refinement_slot: None,
+                #[cfg(feature = "installed-resident-output")]
+                writer_slot: None,
             }))
         }
     }
@@ -1462,6 +5371,7 @@ mod tests {
     fn released(at: Instant) -> ReleasedReaderInput {
         ReleasedReaderInput {
             released_at: at,
+            released_boot_second: Some(120),
             gesture: ResidentGesture::Reader,
             input: quiet_guard(),
         }
@@ -1480,6 +5390,16 @@ mod tests {
             })
             .unwrap(),
         );
+        let (workflow, events, receiver) = workflow_with_store(mode, releases, delay, &store);
+        (workflow, store, base, events, receiver)
+    }
+
+    fn workflow_with_store(
+        mode: &'static str,
+        releases: Vec<ReleasedReaderInput>,
+        delay: Duration,
+        store: &Arc<Store>,
+    ) -> (Workflow, Events, UnixDatagram) {
         let events = Rc::new(RefCell::new(vec![]));
         let backend =
             super::super::selected_backend::RefusingBackend::with_resident_releases(releases);
@@ -1492,11 +5412,1436 @@ mod tests {
             .configure_resident_source(InstalledReaderSelection::fixture(), store.clone())
             .unwrap();
         workflow.resident_source.as_mut().unwrap().factory = Box::new(OwnedFactory {
+            source: None,
             events: events.clone(),
             mode,
             delay,
         });
-        (workflow, store, base, events, receiver)
+        (workflow, events, receiver)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn ordinary_installed_current_target_reaches_writer_without_reading_the_pdf() {
+        use std::{
+            ffi::CString,
+            fs::{self, File},
+            io::Read,
+            os::{
+                fd::{AsRawFd, FromRawFd},
+                unix::{ffi::OsStrExt, fs::DirBuilderExt},
+            },
+        };
+
+        let mode = "reconnect-source-handoff";
+        let (mut workflow, store, base, events, _notify) =
+            workflow(mode, vec![released(Instant::now())], Duration::ZERO);
+        let document = ConversationId::new_v4();
+        let page = ConversationId::new_v4();
+        let root = base.join("writer-pdf");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let table = root.join(format!("{document}.content"));
+        let pdf = root.join(format!("{document}.pdf"));
+        crate::storage::files::atomic_json(
+            &table,
+            &serde_json::json!({
+                "fileType": "pdf",
+                "cPages": {"original": {"value": 1}, "pages": [
+                    {"id": page, "idx": {"value": "a"}, "redir": {"value": 0}}
+                ]}
+            }),
+        )
+        .unwrap();
+        fs::write(&pdf, vec![0; 256 * 1024]).unwrap();
+
+        // Observe content access at the filesystem boundary. The Writer must
+        // reach dispatch even when either read would outlast its budget.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        assert!(fd >= 0);
+        let mut watch = unsafe { File::from_raw_fd(fd) };
+        for path in [&table, &pdf] {
+            let path = CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert!(
+                unsafe {
+                    libc::inotify_add_watch(watch.as_raw_fd(), path.as_ptr(), libc::IN_ACCESS)
+                } >= 0
+            );
+        }
+
+        let owner = workflow.resident_source.as_mut().unwrap();
+        owner.selection = InstalledReaderSelection::fixture_with_installed_output();
+        owner.ordinary_pdf_fixture = Some((root, PathBuf::new()));
+        owner.original_book_fixture_selected = true;
+        owner.factory = Box::new(OwnedFactory {
+            source: Some((document, page)),
+            events: events.clone(),
+            mode,
+            delay: Duration::ZERO,
+        });
+        events.borrow_mut().push("current-target-writer-queued");
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "paths": store.paths,
+            "reader": { "researched_pdf": {} }
+        }))
+        .unwrap();
+        let ledger = Ledger::new(store.clone());
+        let dispatch = super::super::conversation_dispatch::Dispatch::local(&config, &ledger)
+            .unwrap()
+            .with_regional_writer_model("fixture".into());
+        let calls = Rc::new(Cell::new(0));
+        let provider = Provider {
+            calls: calls.clone(),
+            batches: Rc::new(RefCell::new(vec![])),
+            images: vec![],
+            payload_delay: Duration::ZERO,
+            kill_pid: None,
+            selection_subject: Some("24 / 6"),
+        };
+        let mut reader = Orchestrator::new(workflow, provider, ledger);
+        let error = reader
+            .run_iteration_with_trigger(true, Some(&dispatch), Some(dispatch.config))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("requires a bound conversation"),
+            "{error:#}"
+        );
+        assert!(events.borrow().contains(&"current-target-writer-received"));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            watch.read(&mut [0; 4096]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        drop(reader);
+        drop(dispatch);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn writer_only_installed_current_target_places_the_masked_regional_draft() {
+        use super::super::resident_supervisor::writer_request::{FixtureSlot, RegionalRequest};
+        use crate::conversation::{
+            resident_capture::tests::capture_for,
+            target::{geometry::Geometry, Candidate, Understanding},
+            target_source::tests::Fixture as StoreFixture,
+            BindingAcquisition, BindingReceipt, ExpectedHeads, Mode, Role, SourceObservation, Turn,
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        #[derive(Default)]
+        struct RegionalModel {
+            calls: Rc<Cell<usize>>,
+            images: Vec<String>,
+            text: Vec<String>,
+        }
+
+        impl crate::LLMEngine for RegionalModel {
+            fn guarded_timeout(&self) -> Option<Duration> {
+                Some(Duration::from_secs(1))
+            }
+            fn execute_with_handoff(
+                &mut self,
+                progress: &mut dyn FnMut() -> Result<()>,
+                handoff: &mut crate::llm::ModelHandoff<'_>,
+            ) -> Result<String> {
+                progress()?;
+                let mut result = None;
+                handoff(&mut || {
+                    result = Some(self.execute());
+                    Ok(())
+                })?;
+                result.context("regional fixture provider was not dispatched")?
+            }
+            fn add_text_content(&mut self, text: &str) {
+                self.text.push(text.into());
+            }
+            fn add_image_content(&mut self, image: &str) {
+                self.images.push(image.into());
+            }
+            fn clear_content(&mut self) {
+                self.images.clear();
+                self.text.clear();
+            }
+            fn execute(&mut self) -> Result<String> {
+                let call = self.calls.get();
+                self.calls.set(call + 1);
+                match call {
+                    0 => {
+                        let [image] = self.images.as_slice() else {
+                            panic!("normalization must receive one masked original");
+                        };
+                        let png = STANDARD.decode(image).unwrap();
+                        let pixels =
+                            image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                                .unwrap()
+                                .to_rgba8();
+                        assert_eq!(pixels.dimensions(), (12, 20));
+                        assert_eq!(pixels.get_pixel(1, 1).0, [17, 29, 41, 255]);
+                        assert_eq!(pixels.get_pixel(10, 1).0, [255, 255, 255, 255]);
+                        Ok(
+                            r#"{"pages":[{"page":1,"status":"transcribed","text":"24 / 6 = 4"}]}"#
+                                .into(),
+                        )
+                    }
+                    1 => {
+                        assert!(self.images.is_empty());
+                        assert!(self.text.iter().any(|part| part.contains("24 / 6 = 4")));
+                        Ok("# Regional note\n\nSelected equation equals four.".into())
+                    }
+                    _ => panic!("unexpected extra model request"),
+                }
+            }
+        }
+
+        let base = StoreFixture(std::env::temp_dir().join(format!(
+            "resident-current-target-{}",
+            ConversationId::new_v4(),
+        )));
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "paths": StorePaths {
+                data: base.0.join("data"),
+                cache: base.0.join("cache"),
+                credentials: base.0.join("credentials"),
+            },
+            "product_settings": {"reader_enabled": false, "writer_enabled": true}
+        }))
+        .unwrap();
+        let store = Arc::new(Store::open_source_target_startup(&config).unwrap());
+        let ledger = Ledger::new(store.clone());
+        let document = ConversationId::new_v4();
+        let original = capture_for(document);
+        let page = original.page();
+        let conversation = ConversationId::new_v4();
+        ledger
+            .create(conversation, ConversationId::new_v4(), 1)
+            .unwrap();
+        let image_id = ConversationId::new_v4();
+        let mut user = Turn {
+            id: ConversationId::new_v4(),
+            conversation,
+            exchange: ConversationId::new_v4(),
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Prepared,
+            text: None,
+            sources: vec![],
+            correction_of: None,
+            created_ms: 1,
+            updated_ms: 1,
+            completion: None,
+        };
+        ledger
+            .prepare_resident_historical(
+                ConversationId::new_v4(),
+                ledger
+                    .expected(Namespace::Conversation, conversation)
+                    .unwrap(),
+                user.clone(),
+                image_id,
+                &original,
+            )
+            .unwrap();
+        let mut frame = ledger.target_source_frame(conversation, image_id).unwrap();
+        let user_heads = ledger.expected(Namespace::Conversation, user.id).unwrap();
+        user.outcome = Outcome::Interpreted;
+        user.updated_ms = 2;
+        user.text = Some("What is this?".into());
+        user.sources = vec![image_id];
+        ledger
+            .advance_with_source_target(
+                ConversationId::new_v4(),
+                user_heads,
+                user,
+                &mut frame,
+                &Candidate {
+                    subject: "24 / 6".into(),
+                    geometry: Some(Geometry {
+                        components: vec![vec![
+                            [0, 0],
+                            [500_000, 0],
+                            [500_000, 1_000_000],
+                            [0, 1_000_000],
+                        ]],
+                    }),
+                    understanding: Understanding::Interpreted,
+                },
+                Some(
+                    crate::analysis::SelectionCenter::from_pixels(192.0, 512.0, 768, 1024).unwrap(),
+                ),
+            )
+            .unwrap();
+        let target = ledger
+            .current_resident_writer_target(conversation, document, page)
+            .unwrap()
+            .unwrap();
+
+        let native = Fixture::new();
+        native.declare_source(document, page);
+        let runtime = native
+            .start_with_store(
+                store.clone(),
+                "reconnect-source-handoff",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let profile = InstalledReaderSelection::fixture_for_installed_output(
+            &base.0.join("output-profile"),
+            runtime.identity(),
+        )
+        .unwrap();
+        let hex = |bytes: [u8; 32]| {
+            bytes
+                .into_iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let bind = ConversationId::new_v4();
+        ledger
+            .bind(
+                bind,
+                ledger
+                    .expected(Namespace::Conversation, conversation)
+                    .unwrap(),
+                ExpectedHeads::default(),
+                BindingReceipt {
+                    operation: bind,
+                    conversation,
+                    request_fingerprint: "fixture-request".into(),
+                    adapter_fingerprint: hex(runtime.identity().adapter_sha256),
+                    source: SourceObservation {
+                        document,
+                        page,
+                        session: "fixture-session".into(),
+                        visit: "fixture-visit".into(),
+                        content_revision: None,
+                        order_revision: None,
+                        capability_revision: hex(runtime.identity().profile_sha256),
+                        evidence_procedure: "fixture-source".into(),
+                    },
+                    intended_target: Some(page),
+                    observed_document: document,
+                    observed_page: page,
+                    expected_order: vec![page],
+                    observed_order: vec![page],
+                    persisted_revision: "fixture-binding".into(),
+                    observed_ms: 3,
+                    evidence_origin: "installed-native-guarded-v1".into(),
+                    acquisition: BindingAcquisition::ExistingCurrent,
+                },
+            )
+            .unwrap();
+
+        let operation = ConversationId::new_v4();
+        let slot = Rc::new(FixtureSlot::current_target(RegionalRequest {
+            document,
+            page,
+            operation,
+            request: "Make a note about this marked source".into(),
+            guidance: None,
+        }));
+        let preview = Rc::new(RefCell::new(vec![]));
+        let backend =
+            super::super::selected_backend::RefusingBackend::with_resident_releases(vec![
+                released(Instant::now()),
+            ])
+            .with_test_output(Box::new(RecognitionProbe {
+                rendered_text: Some(preview.clone()),
+                ..RecognitionProbe::default()
+            }));
+        let mut workflow = Workflow::with_device(Box::new(backend), false);
+        let (socket, _notify) = UnixDatagram::pair().unwrap();
+        workflow
+            .enable_service_health(ServiceHealth::fixture(socket))
+            .unwrap();
+        workflow
+            .configure_resident_source(profile, store.clone())
+            .unwrap();
+        let events = Rc::new(RefCell::new(vec![]));
+        workflow.resident_source.as_mut().unwrap().session = Some(Box::new(OwnedSession {
+            runtime,
+            _fixture: native,
+            events: events.clone(),
+            delivery_fault: false,
+            observe_file_change: None,
+            refinement_slot: None,
+            writer_slot_fault: false,
+            writer_slot: Some(slot.clone()),
+        }));
+        let dispatch = super::super::conversation_dispatch::Dispatch::local(&config, &ledger)
+            .unwrap()
+            .with_regional_writer_model("fixture".into());
+        let provider = RegionalModel::default();
+        let calls = provider.calls.clone();
+        assert!(workflow.wait_for_idle_batch(None, Some(&config)).unwrap());
+        let mut reader = Orchestrator::new(workflow, provider, Ledger::new(store.clone()));
+        reader
+            .run_iteration_with_trigger(false, Some(&dispatch), Some(dispatch.config))
+            .unwrap();
+
+        assert_eq!(calls.get(), 2);
+        assert!(!slot.pending());
+        assert!(!events.borrow().contains(&"insert"));
+        assert_eq!(
+            preview.borrow().as_slice(),
+            &["Q: Make a note about this marked source\n\nA: Regional note\n\nAbout: 24 / 6\n\nSelected equation equals four.\n"],
+        );
+        let records = ledger.inspect(conversation, false).unwrap();
+        assert!(records.iter().any(|record| matches!(record,
+            Record::RegionSource(region) if region.target == target
+                && region.normalized.document.document == document)));
+        assert!(records.iter().any(|record| matches!(record,
+            Record::Turn(turn) if turn.exchange == operation
+                && turn.role == Role::Assistant
+                && turn.mode == Mode::Writer
+                && turn.outcome == Outcome::Generated)));
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) struct OrdinaryPdfFixtureRounds<'a> {
+        pub epub: bool,
+        pub rendered: Option<Rc<RefCell<Vec<String>>>>,
+        pub source_targets: bool,
+        pub bound_successor_for_book_edit: Option<ConversationId>,
+        pub count: usize,
+        pub before_round: Option<&'a mut OrdinaryPdfRoundHook<'a>>,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) type OrdinaryPdfRoundHook<'a> =
+        dyn FnMut(usize, &std::path::Path) -> Result<()> + 'a;
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn ordinary_pdf_receiver_fixture<M: crate::LLMEngine>(
+        document: ConversationId,
+        page: ConversationId,
+        root: PathBuf,
+        original_file_executable: Option<PathBuf>,
+        mut rounds: OrdinaryPdfFixtureRounds<'_>,
+        model: impl FnOnce(&Ledger, PathBuf, Rc<Cell<bool>>) -> M,
+        inspect: impl FnOnce(&Ledger, &[Record]) -> Result<()>,
+    ) -> Result<(Vec<Result<()>>, Vec<Record>)> {
+        let mode = if rounds.rendered.is_some() {
+            anyhow::ensure!(
+                rounds.count == 1,
+                "The placement fixture starts from one original page"
+            );
+            if rounds.bound_successor_for_book_edit.is_some() {
+                "reconnect-source-handoff-research-pages"
+            } else {
+                "reconnect-source-handoff-writer-insert"
+            }
+        } else {
+            "reconnect-source-handoff-ordinary-pdf"
+        };
+        let base = std::env::temp_dir().join(format!("resident-workflow-{}", uuid::Uuid::new_v4()));
+        let setting = if rounds.epub {
+            "researched_epub"
+        } else {
+            "researched_pdf"
+        };
+        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+            "paths": StorePaths {
+                data: base.join("data"),
+                cache: base.join("cache"),
+                credentials: base.join("credentials"),
+            },
+            "model": "gpt-6.1-terra",
+            "model_credential": "fixture_model_key",
+            "reader": { (setting): { "research_model": "gpt-5.6-terra" } },
+            "research_policy": "required"
+        }))?;
+        config
+            .validate_values()
+            .context("Validate ordinary PDF fixture configuration")?;
+        let store = if rounds.source_targets {
+            Store::open_source_target_startup(&config)
+        } else {
+            Store::open(config.paths.clone())
+        }
+        .context("Open ordinary PDF fixture Store")?;
+        let store = Arc::new(store);
+        let releases = (0..rounds.count)
+            .map(|_| released(Instant::now()))
+            .collect();
+        let (mut workflow, events, _notify) =
+            workflow_with_store(mode, releases, Duration::ZERO, &store);
+        let native = Fixture::new();
+        native.declare_source(document, page);
+        let successor = rounds.bound_successor_for_book_edit;
+        if let Some(successor) = successor {
+            native.declare_research_successor(successor);
+        }
+        let position = native.successor_position();
+        let runtime = native
+            .start_with_store(store.clone(), mode, Duration::from_secs(5))
+            .context("Start ordinary PDF fixture resident session")?;
+        let ledger = Ledger::new(store.clone());
+        if let Some(successor) = successor {
+            installed_reader_memory::bind_existing_reader_page(
+                &ledger,
+                runtime.identity(),
+                ConversationId::new_v4(),
+                document,
+                page,
+                successor,
+            )?;
+        }
+        let order_change = native.ordinary_pdf_order_change();
+        let change_file_on_observe = Rc::new(Cell::new(false));
+        let extension = if rounds.epub { "epub" } else { "pdf" };
+        let pdf = root.join(format!("{document}.{extension}"));
+        let owner = workflow.resident_source.as_mut().unwrap();
+        owner.selection = if let Some(rendered) = &rounds.rendered {
+            let output = RecognitionProbe {
+                confirmed_source: true,
+                insertion_source: successor.is_none().then_some(page),
+                successor: successor.map(|_| SuccessorProbe {
+                    position: position.clone(),
+                    interrupt_restore: false,
+                }),
+                book_edit_on_navigation: successor.map(|_| pdf.clone()),
+                rendered_text: Some(rendered.clone()),
+                ..RecognitionProbe::default()
+            };
+            workflow.device = Box::new(
+                super::super::selected_backend::RefusingBackend::with_resident_releases(vec![
+                    released(Instant::now()),
+                ])
+                .with_test_output(Box::new(output)),
+            );
+            InstalledReaderSelection::fixture_for_installed_output(
+                &base.join("output-profile"),
+                runtime.identity(),
+            )?
+        } else {
+            InstalledReaderSelection::fixture_with_installed_output()
+        };
+        owner.original_book_fixture_selected = original_file_executable.is_some();
+        owner.ordinary_pdf_fixture = Some((root, original_file_executable.unwrap_or_default()));
+        owner.session = Some(Box::new(OwnedSession {
+            runtime,
+            _fixture: native,
+            events: events.clone(),
+            delivery_fault: false,
+            observe_file_change: Some(ObserveFileChange::Pdf {
+                pdf,
+                armed: change_file_on_observe.clone(),
+            }),
+            refinement_slot: None,
+            writer_slot_fault: false,
+            writer_slot: None,
+        }));
+        crate::storage::files::atomic(
+            &store.paths.credentials.join("fixture_model_key"),
+            b"PRIVATE_RESEARCH_FIXTURE",
+        )
+        .context("Write ordinary PDF fixture model credential")?;
+        let dispatch = crate::workflow::conversation_dispatch::Dispatch::local(&config, &ledger)
+            .context("Admit ordinary PDF fixture local dispatch")?;
+        let mut reader = Orchestrator::new(
+            workflow,
+            model(&ledger, order_change.clone(), change_file_on_observe),
+            Ledger::new(store.clone()),
+        );
+        reader
+            .set_local_handwriting(&dispatch)
+            .context("Configure ordinary PDF fixture handwriting")?;
+        let mut results = Vec::with_capacity(rounds.count);
+        for ordinal in 0..rounds.count {
+            if let Some(before_round) = &mut rounds.before_round {
+                before_round(ordinal, &order_change)?;
+            }
+            results.push(reader.run_iteration_with_trigger(
+                true,
+                Some(&dispatch),
+                Some(dispatch.config),
+            ));
+            let mut events = events.borrow_mut();
+            let acquisition: &[&str] = if ordinal == 0 {
+                &["observe", "capture"]
+            } else {
+                &["reconnect", "observe", "capture"]
+            };
+            assert!(
+                events.starts_with(acquisition),
+                "unexpected fixture acquisition: {events:?}"
+            );
+            if rounds.rendered.is_some() {
+                assert_eq!(
+                    events.iter().filter(|&&event| event == "insert").count(),
+                    usize::from(successor.is_none()),
+                    "Expected placement to use its assigned page"
+                );
+                if successor.is_some() {
+                    assert!(
+                        position.exists(),
+                        "Expected navigation to the bound Buddy page. Request outcome: {:?}",
+                        results.last()
+                    );
+                }
+            } else {
+                let (observations, remainder) = events[acquisition.len()..].as_chunks::<2>();
+                assert!(remainder.is_empty());
+                assert!(observations
+                    .iter()
+                    .all(|pair| *pair == ["reconnect", "observe"]));
+            }
+            events.clear();
+        }
+        let records = store
+            .snapshot_heads_matching(
+                &[Namespace::Conversation],
+                crate::storage::MAX_ITEMS,
+                |_| true,
+            )
+            .context("Read ordinary PDF fixture conversation heads")?
+            .iter()
+            .map(Ledger::decode)
+            .collect::<Result<Vec<_>>>()
+            .context("Decode ordinary PDF fixture conversation records")?;
+        inspect(&ledger, &records).context("Inspect ordinary PDF fixture conversation")?;
+        drop((reader, dispatch, ledger, store));
+        std::fs::remove_dir_all(base).context("Remove ordinary PDF fixture Store")?;
+        Ok((results, records))
+    }
+
+    #[test]
+    fn resident_owner_brackets_original_pdf_source_and_refuses_same_release_retry() {
+        use std::{fs, os::unix::fs::DirBuilderExt};
+
+        for refusal in [None, Some("before"), Some("after")] {
+            let (mut workflow, store, base, events, _notify) =
+                workflow("reconnect-source-handoff", vec![], Duration::ZERO);
+            let document = ConversationId::from_u128(81);
+            let page = ConversationId::from_u128(82);
+            let root = base.join("original-pdf");
+            fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            let pdf_path = root.join(format!("{document}.pdf"));
+            if refusal != Some("before") {
+                fs::write(&pdf_path, b"synthetic original source").unwrap();
+            }
+            fs::write(
+                root.join(format!("{document}.content")),
+                serde_json::to_vec(&serde_json::json!({
+                    "fileType": "pdf",
+                    "cPages": {"original": {"value": 2}, "pages": [
+                        {"id": page, "idx": {"value": "a"}, "redir": {"value": 1}}
+                    ]}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let owner = workflow.resident_source.as_mut().unwrap();
+            let health = workflow.service_health.as_mut().unwrap();
+            owner.factory = Box::new(OwnedFactory {
+                source: Some((document, page)),
+                events: events.clone(),
+                mode: "reconnect-source-handoff",
+                delay: Duration::ZERO,
+            });
+            let started = Instant::now();
+            owner.begin(released(started), health).unwrap();
+            let requested = started + Duration::from_secs(20);
+            let deadline = owner.original_pdf_deadline(requested, requested).unwrap();
+            assert_eq!(deadline, requested);
+            let checks = RefCell::new(Vec::new());
+            let result = owner.acquire_original_pdf_using(
+                health,
+                deadline,
+                requested,
+                |facts| {
+                    checks.borrow_mut().push(facts.is_some());
+                    Ok(())
+                },
+                |facts, pulse| {
+                    assert_eq!(&*events.borrow(), &["activate", "spawn", "observe"]);
+                    original_pdf::ObservedOriginalPdf::observe_at(
+                        &root,
+                        (unsafe { libc::geteuid() }, None),
+                        true,
+                        facts,
+                        document,
+                        deadline,
+                        pulse,
+                    )
+                },
+                &mut || Ok(()),
+                |pdf, verified, _, pulse| {
+                    assert_eq!(
+                        &*events.borrow(),
+                        &["activate", "spawn", "observe", "capture"]
+                    );
+                    if refusal == Some("after") {
+                        fs::write(&pdf_path, b"changed after capture")?;
+                    }
+                    pdf.verify_fixture_capture(verified, pulse)
+                },
+            );
+            let expected_checks: &[bool] = if refusal == Some("before") {
+                &[false, true]
+            } else {
+                &[false, true, true]
+            };
+            assert_eq!(checks.borrow().as_slice(), expected_checks);
+            if refusal.is_some() {
+                assert!(result.is_err());
+            } else {
+                let (capture, original_page) = result.unwrap();
+                assert_eq!(capture.document(), document);
+                assert_eq!(capture.page(), page);
+                assert_eq!(original_page, 2);
+            }
+            assert!(owner.original_pdf_deadline(requested, requested).is_err());
+            owner.finish(health).unwrap();
+            let expected_events: &[&str] = if refusal == Some("before") {
+                &["activate", "spawn", "observe"]
+            } else {
+                &["activate", "spawn", "observe", "capture"]
+            };
+            assert_eq!(events.borrow().as_slice(), expected_events);
+            drop((workflow, store));
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    type SavedNotice =
+        Rc<RefCell<Option<(crate::conversation::SourceObservation, ConversationId)>>>;
+
+    #[cfg(feature = "installed-resident-output")]
+    #[derive(Clone)]
+    pub(crate) struct FirstAnswerFixture {
+        pub writes: Rc<RefCell<Vec<String>>>,
+        pub saved: Option<Rc<RefCell<Vec<String>>>>,
+        pub notice: Option<SavedNotice>,
+        pub early_draft: Option<&'static str>,
+        pub depart_during_question: bool,
+        pub progress_events: Option<Rc<RefCell<Vec<&'static str>>>>,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[derive(Default)]
+    pub(crate) struct BoundFixtureSession {
+        retained: Option<(
+            Box<dyn SourceSession>,
+            std::path::PathBuf,
+            std::path::PathBuf,
+        )>,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bound_writer_fixture_in_session<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        answer: FirstAnswerFixture,
+        session: &mut BoundFixtureSession,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        bound_writer_fixture_inner(
+            reader,
+            policy,
+            token,
+            document,
+            pages,
+            (true, None),
+            Some(answer),
+            None,
+            Some(session),
+            model,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn bound_writer_fixture<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        navigation: (bool, Option<AfterNavigation>),
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        bound_writer_fixture_using(
+            reader, policy, token, document, pages, navigation, None, model,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bound_writer_fixture_using<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        navigation: (bool, Option<AfterNavigation>),
+        first_answer: Option<FirstAnswerFixture>,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        bound_writer_fixture_inner(
+            reader,
+            policy,
+            token,
+            document,
+            pages,
+            navigation,
+            first_answer,
+            None,
+            None,
+            model,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) enum StockFirstFixture {
+        Blank {
+            observed: Rc<RefCell<Option<crate::conversation::SourceObservation>>>,
+            queued: Rc<FixtureSlot>,
+        },
+        Append {
+            target: ConversationId,
+            confirms_append: bool,
+            deleted_page: Option<ConversationId>,
+        },
+        Native {
+            deleted_page: Option<ConversationId>,
+        },
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stock_first_fixture<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        stock: StockFirstFixture,
+        first_answer: Option<FirstAnswerFixture>,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        bound_writer_fixture_inner(
+            reader,
+            policy,
+            token,
+            document,
+            pages,
+            (true, None),
+            first_answer,
+            Some(stock),
+            None,
+            model,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    fn bound_writer_fixture_inner<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        navigation: (bool, Option<AfterNavigation>),
+        first_answer: Option<FirstAnswerFixture>,
+        stock: Option<StockFirstFixture>,
+        mut retained_session: Option<&mut BoundFixtureSession>,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        use super::super::selected_resident_reader::{
+            bound, finish_selected_request, first, verify_acquisition, verify_prepared_handoff,
+            wait_for_release_using,
+        };
+
+        let (confirm_target, after_navigation) = navigation;
+        let observe_after_navigation = after_navigation.is_some();
+        let store = reader.writer_store().clone();
+        let prior_attempts = super::super::resident_client::attempts(&store)?;
+        let has_prior = prior_attempts.iter().any(|attempt| {
+            attempt
+                .possible_insertion()
+                .is_some_and(|insert| insert.source.page().page.as_bytes() == pages[0].as_bytes())
+        });
+        let retained = retained_session
+            .as_mut()
+            .and_then(|slot| slot.retained.take());
+        let reused = retained.is_some();
+        let previous = if reused {
+            let fixture = first_answer
+                .as_ref()
+                .context("missing reused answer fixture")?;
+            let saved = fixture
+                .saved
+                .as_ref()
+                .context("missing original saved scene")?;
+            Some(saved.borrow().concat())
+        } else {
+            None
+        };
+        let (append, deleted_page) = match &stock {
+            Some(StockFirstFixture::Append {
+                target,
+                confirms_append,
+                deleted_page,
+            }) => (Some((*target, *confirms_append)), *deleted_page),
+            Some(StockFirstFixture::Native { deleted_page }) => (None, *deleted_page),
+            Some(StockFirstFixture::Blank { .. }) | None => (None, None),
+        };
+        let (blank, queued) = match &stock {
+            Some(StockFirstFixture::Blank { observed, queued }) => (Some(observed), Some(queued)),
+            _ => (None, None),
+        };
+        let mode = if append.is_some() {
+            "reconnect-source-handoff-open-first-stock-notebook"
+        } else {
+            match (pages.len(), confirm_target, has_prior) {
+                (1, false, false) => "reconnect-source-handoff-current-applied-indeterminate",
+                (_, true, _) | (_, _, true) => "reconnect-source-handoff-open-first-bound-notebook",
+                (_, false, false) => "reconnect-source-handoff",
+            }
+        };
+        let reopen_policy = policy.fixture_reopener();
+        let notice = first_answer
+            .as_ref()
+            .and_then(|fixture| fixture.notice.as_ref());
+        let early_draft = first_answer
+            .as_ref()
+            .and_then(|fixture| fixture.early_draft);
+        let events = first_answer
+            .as_ref()
+            .and_then(|fixture| fixture.progress_events.clone())
+            .unwrap_or_default();
+        let submit_after_save = events.borrow().contains(&"submit available");
+        let (session, position, observation) = if let Some(retained) = retained {
+            let (_, position, observation) = &retained;
+            std::fs::write(position.with_file_name("returned-to-insertion-source"), [])?;
+            if position.is_file() {
+                std::fs::remove_file(position)?;
+            }
+            std::fs::remove_file(observation)?;
+            retained
+        } else {
+            let native = Fixture::new();
+            native.declare_source(document, pages[0]);
+            native.declare_source_order(pages);
+            let position = native.successor_position();
+            let (observation, _) = native.opened_page_probe();
+            let runtime = native.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
+            let session: Box<dyn SourceSession> = Box::new(OwnedSession {
+                runtime,
+                _fixture: native,
+                events,
+                delivery_fault: false,
+                observe_file_change: after_navigation.map(|callback| {
+                    ObserveFileChange::AfterNavigation {
+                        position: if pages.len() == 1 {
+                            observation.clone()
+                        } else {
+                            position.clone()
+                        },
+                        callback: RefCell::new(Some(callback)),
+                    }
+                }),
+                writer_slot: queued.cloned(),
+                writer_slot_fault: false,
+                refinement_slot: None,
+            });
+            (session, position, observation)
+        };
+        let profile = InstalledReaderSelection::fixture_for_installed_output(
+            &position.with_file_name(if reused {
+                "selected-reused-output-profile"
+            } else {
+                "selected-output-profile"
+            }),
+            &session.identity(),
+        )?;
+        let mut workflow = Workflow::selected_runtime(reader.clone(), false);
+        let (notify, _receiver) = UnixDatagram::pair()?;
+        workflow.enable_service_health(ServiceHealth::fixture(notify))?;
+        workflow.configure_resident_source(profile, store.clone())?;
+        let owner = workflow.resident_source.as_mut().unwrap();
+        if notice.is_some() || blank.is_some() || early_draft.is_some() || submit_after_save {
+            owner.editor.enable_shortcut_fixture();
+        }
+        owner.session = Some(session);
+        owner.reconnect = reused;
+        let mut release = released(Instant::now());
+        if blank.is_some() {
+            release.gesture = ResidentGesture::BlankStart;
+            assert!(owner
+                .regional_writer_for_release(release.gesture)?
+                .is_none());
+        }
+        owner.begin_with_check(release, workflow.service_health.as_mut().unwrap(), || {
+            verify_acquisition(&policy, &reader, &token)
+        })?;
+        workflow.begin_iteration()?;
+        let mut engine = model(observation.clone());
+        let result = (|| {
+            let capture = workflow
+                .resident_source
+                .as_mut()
+                .unwrap()
+                .acquire_with_check(workflow.service_health.as_mut().unwrap(), |_| {
+                    verify_acquisition(&policy, &reader, &token)
+                })
+                .context("acquire the bound sender source")?;
+            if blank.is_some()
+                && super::super::selected_resident_reader::blank_on_current(
+                    &mut workflow,
+                    &policy,
+                    &reader,
+                    &token,
+                    &capture,
+                )?
+            {
+                return Ok(None);
+            }
+            let stock_root = position.with_file_name("shared-stock-scenes");
+            let source = capture.notebook_source().0;
+            let ink = include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
+            let scene = stock_root
+                .join(source.page().document.to_string())
+                .join(format!("{}.rm", source.page().page));
+            if stock.is_some() {
+                super::super::resident_output::development::test_unwritten_notebook_revision(
+                    &stock_root,
+                    source,
+                )?;
+                if let Some(deleted_page) = deleted_page {
+                    let table = stock_root.join(format!("{}.content", source.page().document));
+                    let mut saved: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&table)?)?;
+                    let pages = saved["cPages"]["pages"].as_array_mut().unwrap();
+                    for (index, page) in pages.iter_mut().enumerate() {
+                        page["idx"] = serde_json::json!({"value": format!("{index:02}")});
+                    }
+                    pages.push(serde_json::json!({
+                        "id": deleted_page,
+                        "deleted": { "value": true },
+                        "template": { "value": "Blank" }
+                    }));
+                    std::fs::write(table, serde_json::to_vec(&saved)?)?;
+                }
+                std::fs::write(&scene, ink)?;
+            }
+            let probe = || RecognitionProbe {
+                stock_notebook_page: append.map(|(target, confirmed)| {
+                    let target = Uuid::parse(&target.to_string()).unwrap();
+                    let observed_order = confirmed.then(|| {
+                        let mut order = source.order().to_vec();
+                        order.push(target);
+                        order
+                    });
+                    StockNotebookProbe {
+                        selection: observation.with_file_name("stock-assigned-page"),
+                        target,
+                        observed_order,
+                    }
+                }),
+                ordinary_source_fixture: stock.as_ref().map(|_| stock_root.clone()),
+                successor: Some(SuccessorProbe {
+                    position: position.clone(),
+                    interrupt_restore: false,
+                }),
+                selected_first_answer: first_answer.clone(),
+                selected_previous: previous.clone(),
+                selected_native_fixture: retained_session.is_some() || submit_after_save,
+                ..RecognitionProbe::default()
+            };
+            let opened =
+                match bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
+                    Ok(Some(Box::new(probe())))
+                })
+                .context("open the selected adjacent conversation")?
+                {
+                    Some(bound) => bound,
+                    None => first::open_using(
+                        &mut workflow,
+                        &policy,
+                        &reader,
+                        &token,
+                        &capture,
+                        Box::new(probe()),
+                    )
+                    .context("open the selected first conversation")?,
+                };
+            if stock.is_some() {
+                assert_eq!(std::fs::read(&scene)?.as_slice(), ink);
+            }
+            if let Some((target, _)) = append {
+                let projection = crate::conversation::SelectedDomainProjection::from_snapshot(
+                    &store
+                        .selected_snapshot(reader.scope(), crate::storage::MAX_ITEMS)?
+                        .context("shared first-page snapshot absent")?,
+                )?;
+                let Some((_, Some(crate::conversation::Record::Binding(binding)))) = projection
+                    .head(
+                        Namespace::Conversation,
+                        Ledger::binding_id(document, target),
+                    )
+                else {
+                    anyhow::bail!("stock binding must commit before model work");
+                };
+                assert!(store
+                    .selected_receipt(reader.scope(), binding.receipt.operation)?
+                    .is_some());
+            }
+            if blank.is_some() {
+                opened.start_blank(&mut workflow, &policy, &reader)?;
+                return Ok(None);
+            }
+            let received = opened
+                .receive(
+                    &mut workflow,
+                    policy,
+                    &reader,
+                    &capture,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis()
+                        .try_into()?,
+                    "installed-fixture".into(),
+                    &mut engine,
+                )
+                .context("receive the selected bound submission")?;
+            if let Some((policy, token, _, reading)) = &received {
+                verify_prepared_handoff(&mut workflow, policy, &reader, token, reading.is_some())?;
+            }
+            Ok(received)
+        })();
+        let writer_draft_only = blank.is_none() && matches!(&result, Ok(None));
+        let result = match result {
+            Ok(Some((policy, token, prepared, reading))) => {
+                let mut receiver = Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
+                let result = if let Some(reading) = reading {
+                    receiver.receive_bound_prepared(token, prepared, policy, reading)
+                } else {
+                    receiver.receive_resident_prepared(token, prepared, policy)
+                };
+                workflow = receiver.into_workflow();
+                result.context("complete the selected Reader turn")
+            }
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let finish = finish_selected_request(&mut workflow);
+        if (result.is_ok() || notice.is_some()) && finish.is_ok() && !writer_draft_only {
+            if let Some(fixture) = first_answer
+                .as_ref()
+                .filter(|fixture| !fixture.writes.borrow().is_empty())
+            {
+                if let Some(saved) = &fixture.saved {
+                    let question_only = {
+                        let writes = fixture.writes.borrow();
+                        matches!(writes.as_slice(), [text]
+                            if text.lines().any(|line| line.starts_with("Q: "))
+                                && !text.lines().any(|line| line.starts_with("A: ")))
+                            && saved.borrow().as_slice() == writes.as_slice()
+                    };
+                    let owner = workflow.resident_source.as_ref().unwrap();
+                    if question_only {
+                        assert!(
+                            owner.reader_save.is_none(),
+                            "question claimed an answer save"
+                        );
+                        if let Some(out) = &notice {
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            out.replace(owner.check_deferred_handwritten_notice(
+                                reader.as_ref(),
+                                &saved.borrow().concat(),
+                                reopen_policy(reader.as_ref())?,
+                            )?);
+                        } else {
+                            owner.check_deferred_handwritten_answer(&saved.borrow().concat())?;
+                        }
+                    } else {
+                        assert!(
+                            owner.reader_save.is_some(),
+                            "finalization claimed an unsaved reply"
+                        );
+                        if let Some(draft) = early_draft {
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            owner.check_shared_first_draft(
+                                workflow.service_health.as_mut().unwrap(),
+                                draft,
+                                |text| {
+                                    saved.replace(vec![text]);
+                                },
+                            )?;
+                        } else if submit_after_save {
+                            // Save before the first idle poll can open an early listener.
+                            let save = owner.reader_save.as_ref().unwrap();
+                            assert!(save.question_ink.is_some() && save.released_page.is_some());
+                            saved.replace(vec![fixture.writes.borrow().concat()]);
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+                            assert!(owner.editor.selected_input_fixture().is_some());
+                        } else if notice.is_some() || blank.is_some() {
+                            if let Some(previous) = previous.as_deref() {
+                                saved.replace(vec![shared_source_submission::scene_with_exchange(
+                                    previous,
+                                    &fixture.writes.borrow().concat(),
+                                )]);
+                            } else {
+                                saved.replace(fixture.writes.borrow().clone());
+                            }
+                            assert_eq!(owner.shared_heading_pending(), blank.is_some());
+                            assert!(owner.editor.notice_fixture().is_none());
+                            // OwnedSession models the save, but has no live editor.
+                            // Inspect the verified boundary before a subscription
+                            // attempt would retire it for lack of a connection.
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            if blank.is_some() {
+                                let save = owner.reader_save.as_mut().unwrap();
+                                let offered = save
+                                    .early_subscription()
+                                    .context("heading input not offered")?;
+                                assert!(save.early_subscription().is_none());
+                                assert_eq!(
+                                    offered.before,
+                                    format!("{}\n", crate::conversation_layout::CONVERSATION_TITLE)
+                                );
+                                assert_eq!(offered.after, "\n");
+                            }
+                            owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+                            if let Some(out) = notice {
+                                out.replace(owner.editor.notice_fixture());
+                            }
+                            if let Some(out) = blank {
+                                out.replace(owner.editor.selected_input_fixture());
+                            }
+                        } else {
+                            if let Some(previous) = previous.as_deref() {
+                                workflow
+                                    .resident_source
+                                    .as_mut()
+                                    .unwrap()
+                                    .progress_idle(workflow.service_health.as_mut().unwrap())?;
+                                assert!(
+                                    workflow
+                                        .resident_source
+                                        .as_ref()
+                                        .unwrap()
+                                        .reader_save
+                                        .is_some(),
+                                    "question-only save settled the reused answer"
+                                );
+                                saved.replace(vec![shared_source_submission::scene_with_exchange(
+                                    previous,
+                                    &fixture.writes.borrow().concat(),
+                                )]);
+                            } else if retained_session.is_some() {
+                                saved.replace(vec![fixture.writes.borrow().concat()]);
+                            } else {
+                                saved.replace(fixture.writes.borrow().clone());
+                            }
+                            wait_for_release_using(&mut workflow, |progress| progress())?;
+                        }
+                        assert!(
+                            workflow
+                                .resident_source
+                                .as_ref()
+                                .unwrap()
+                                .reader_save
+                                .is_none(),
+                            "idle save was not consumed"
+                        );
+                    }
+                } else {
+                    assert!(workflow
+                        .resident_source
+                        .as_ref()
+                        .unwrap()
+                        .reader_save
+                        .is_none());
+                }
+            }
+        }
+        if observe_after_navigation {
+            if position.is_file() && !has_prior {
+                assert_eq!(
+                    super::super::resident_client::attempts(&store)?.len(),
+                    prior_attempts.len()
+                );
+            }
+            finish?;
+            return result;
+        }
+        if confirm_target {
+            result.with_context(|| {
+                let stderr = position.with_file_name("run").join("stderr.log");
+                format!(
+                    "bound notebook fixture stderr: {}",
+                    std::fs::read_to_string(stderr).unwrap_or_default()
+                )
+            })?;
+        } else {
+            let error = result.expect_err("unconfirmed selection was accepted");
+            if pages.len() > 1 && !has_prior {
+                ensure!(
+                    format!("{error:#}").contains("resident output source/order changed"),
+                    "{error:#}"
+                );
+            } else {
+                ensure!(format!("{error:#}").contains("insertion"), "{error:#}");
+            }
+        }
+        if pages.len() > 1 && !confirm_target && !has_prior {
+            assert!(position.is_file(), "one swipe should have been dispatched");
+        }
+        if let Some(slot) = queued {
+            finish?;
+            assert!(slot.pending(), "Blank Start consumed the Writer request");
+            if has_prior {
+                // Return from the blank page to its source, now in a two-page notebook.
+                std::fs::remove_file(&position)?;
+                let release = released(Instant::now());
+                let owner = workflow.resident_source.as_mut().unwrap();
+                let pin = owner
+                    .regional_writer_for_release(release.gesture)?
+                    .context("missing queued Writer request after Blank Start")?;
+                let health = workflow.service_health.as_mut().unwrap();
+                owner.begin(release, health)?;
+                let capture = owner.acquire(health)?;
+                assert_eq!(capture.notebook_source().0.order().len(), pages.len());
+                let claim = pin.claim(capture.document(), capture.page())?;
+                assert_eq!(&claim.request, slot.pin.request());
+                claim.consume()?;
+                assert!(owner
+                    .regional_writer_for_release(ResidentGesture::Reader)?
+                    .is_none());
+                finish_selected_request(&mut workflow)?;
+            }
+            return Ok(());
+        }
+        if let Some(slot) = retained_session {
+            let session = workflow
+                .resident_source
+                .as_mut()
+                .unwrap()
+                .session
+                .take()
+                .context("fixture lost its native editor session")?;
+            slot.retained = Some((session, position, observation));
+        }
+        finish
+    }
+
+    /// Actual installed receiver body with a declared protocol peer, live input
+    /// guard/health owner and normal finalization. This is not native authority.
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn fresh_receiver_fixture<E: crate::LLMEngine>(
+        store: Arc<Store>,
+        writer: &crate::conversation::SelectedAdmission,
+        pin: &crate::workflow::resident_supervisor::writer_request::RegionalPin,
+        preferences: crate::storage::sync::selected::RequestPreferences,
+        engine: &mut E,
+    ) -> Result<()> {
+        let events = Rc::new(RefCell::new(vec![]));
+        let backend =
+            super::super::selected_backend::RefusingBackend::with_resident_releases(vec![]);
+        let mut workflow = Workflow::with_device(Box::new(backend), false);
+        let (socket, _receiver) = UnixDatagram::pair()?;
+        workflow.enable_service_health(ServiceHealth::fixture(socket))?;
+        workflow.configure_resident_source(InstalledReaderSelection::fixture(), store)?;
+        workflow.resident_source.as_mut().unwrap().factory = Box::new(OwnedFactory {
+            source: Some((pin.request().document, pin.request().page)),
+            events: events.clone(),
+            mode: "reconnect-source-handoff",
+            delay: Duration::ZERO,
+        });
+        let started = preferences.regional_cutoff(60)? - Duration::from_secs(60);
+        let result = super::super::selected_resident_reader::receive_fresh_request(
+            &mut workflow,
+            writer,
+            released(started),
+            pin,
+            preferences,
+            engine,
+            None,
+            "fixture-model",
+        );
+        assert!(!workflow.runtime_failed());
+        let owner = workflow.resident_source.as_ref().unwrap();
+        assert!(
+            owner.input.is_none() && owner.deadline.is_none(),
+            "normal Workflow finalization retired source/input guard"
+        );
+        assert_eq!(
+            &*events.borrow(),
+            &["activate", "spawn", "observe", "capture"]
+        );
+        assert!(
+            !writer
+                .writer_store()
+                .writer_active
+                .load(std::sync::atomic::Ordering::Acquire),
+            "original Writer owner released only after finalization"
+        );
+        result
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn assert_selected_policy_boundaries(mut verify: impl FnMut(bool) -> Result<()>) {
+        let expected: [&[&str]; 4] = [
+            &[],
+            &[],
+            &["activate", "spawn"],
+            &["activate", "spawn", "observe"],
+        ];
+        for (boundary, events_expected) in expected.into_iter().enumerate() {
+            verify(false).unwrap();
+            let (mut workflow, store, base, events, _notify) =
+                workflow("reconnect-source-handoff", vec![], Duration::ZERO);
+            let owner = workflow.resident_source.as_mut().unwrap();
+            let health = workflow.service_health.as_mut().unwrap();
+            let result = match boundary {
+                0 => owner.activate_at_startup_with_input(
+                    health,
+                    Some(Instant::now() + Duration::from_secs(10)),
+                    || Ok(quiet_guard()),
+                    || verify(true),
+                ),
+                1 => owner.begin_with_check(released(Instant::now()), health, || verify(true)),
+                _ => {
+                    owner
+                        .begin_with_check(released(Instant::now()), health, || verify(false))
+                        .unwrap();
+                    owner
+                        .acquire_with_check(health, |observed| {
+                            verify((boundary == 3) == observed.is_some())
+                        })
+                        .map(|_| ())
+                }
+            };
+            assert!(result.is_err(), "policy boundary {boundary} accepted");
+            assert_eq!(
+                &*events.borrow(),
+                events_expected,
+                "policy boundary {boundary}"
+            );
+            if boundary > 0 {
+                crate::workflow::selected_resident_reader::finish_selected_request(&mut workflow)
+                    .unwrap();
+            }
+            drop((workflow, store));
+            std::fs::remove_dir_all(base).unwrap();
+        }
+        verify(false).unwrap();
     }
     struct Provider {
         calls: Rc<Cell<usize>>,
@@ -1532,6 +6877,105 @@ mod tests {
             })
         }
     }
+    #[cfg(feature = "installed-resident-output")]
+    mod installed_reader_memory;
+    #[cfg(feature = "installed-resident-output")]
+    mod installed_writer_memory;
+    #[cfg(feature = "installed-resident-output")]
+    mod shared_source_submission;
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) use shared_source_submission::{
+        circled_draft_model, current_page_save_model, diagram_draft_model,
+        reviewed_circled_draft_model, RegionShape,
+    };
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn writer_slot_read_failure_preserves_each_enabled_corner_action() {
+        let releases = vec![released(Instant::now()), released(Instant::now())];
+        let mode = "reconnect-source-handoff";
+        let (mut workflow, store, base, events, _notify) = workflow(mode, releases, Duration::ZERO);
+        let fixture = Fixture::new();
+        let runtime = fixture
+            .start_with_store(store.clone(), mode, Duration::from_secs(5))
+            .unwrap();
+        let owner = workflow.resident_source.as_mut().unwrap();
+        owner.selection = InstalledReaderSelection::fixture_with_installed_output();
+        owner.session = Some(Box::new(OwnedSession {
+            runtime,
+            _fixture: fixture,
+            events: events.clone(),
+            delivery_fault: false,
+            observe_file_change: None,
+            refinement_slot: None,
+            writer_slot_fault: true,
+            writer_slot: None,
+        }));
+        for reader_enabled in [false, true] {
+            let config = serde_json::from_value(serde_json::json!({
+                "product_settings": {"reader_enabled": reader_enabled, "writer_enabled": true}
+            }))
+            .unwrap();
+            assert_eq!(
+                workflow.wait_for_idle_batch(None, Some(&config)).unwrap(),
+                reader_enabled
+            );
+        }
+        assert_eq!(
+            &*events.borrow(),
+            &["writer slot unavailable", "writer slot unavailable"]
+        );
+        events.borrow_mut().push("current-target-writer-queued");
+        let source = workflow.acquire_reader_evidence().unwrap();
+        assert!(workflow
+            .selected_resident_conversation(&source, true)
+            .unwrap()
+            .is_none());
+        assert!(events.borrow().contains(&"current-target-writer-queued"));
+        workflow.finish_request().unwrap();
+        drop((source, workflow, store));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn writer_only_can_capture_an_unqueued_corner_then_accepts_blank_start() {
+        let releases = vec![
+            released(Instant::now()),
+            ReleasedReaderInput {
+                gesture: ResidentGesture::BlankStart,
+                ..released(Instant::now())
+            },
+        ];
+        let (mut workflow, store, base, _events, _notify) =
+            workflow("reconnect-source-handoff", releases, Duration::ZERO);
+        workflow.resident_source.as_mut().unwrap().selection =
+            InstalledReaderSelection::fixture_with_installed_output();
+        let config = serde_json::from_value(serde_json::json!({
+            "product_settings": { "reader_enabled": false, "writer_enabled": true }
+        }))
+        .unwrap();
+        assert!(workflow.wait_for_idle_batch(None, Some(&config)).unwrap());
+        let source = workflow.acquire_reader_evidence().unwrap();
+        assert!(workflow
+            .selected_resident_conversation(&source, true)
+            .unwrap()
+            .is_none());
+        workflow.finish_request().unwrap();
+
+        assert!(workflow.wait_for_idle_batch(None, Some(&config)).unwrap());
+        let source = workflow.acquire_reader_evidence().unwrap();
+        assert!(matches!(
+            workflow
+                .selected_resident_conversation(&source, true)
+                .unwrap(),
+            Some(super::super::resident_output::SelectedConversationRequest::BlankStart(None))
+        ));
+        workflow.finish_request().unwrap();
+        drop((source, workflow, store));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn selected_workflow_two_requests_reuse_actual_peer_and_deliver_only_stored_provider_images() {
         let (workflow, store, base, events, _notify) = workflow(
@@ -1610,243 +7054,110 @@ mod tests {
     }
     #[derive(Default)]
     struct RecognitionProbe {
-        conversation: Option<ConversationId>,
-        confirmed_source: bool,
         #[cfg(feature = "installed-resident-output")]
-        opening: Option<ReaderOpeningProbe>,
+        selected_first_answer: Option<FirstAnswerFixture>,
+        #[cfg(feature = "installed-resident-output")]
+        selected_previous: Option<String>,
+        #[cfg(feature = "installed-resident-output")]
+        selected_native_fixture: bool,
+        conversation: Rc<Cell<Option<ConversationId>>>,
+        confirmed_source: bool,
+        refuse_new_reader_text: bool,
+        #[cfg(feature = "installed-resident-output")]
+        refuse_writer_text: bool,
+        successor: Option<SuccessorProbe>,
+        #[cfg(feature = "installed-resident-output")]
+        insertion_source: Option<ConversationId>,
+        #[cfg(feature = "installed-resident-output")]
+        rendered_text: Option<Rc<RefCell<Vec<String>>>>,
+        #[cfg(feature = "installed-resident-output")]
+        rendered_pages: Option<Rc<RefCell<Vec<remarkable_open_sdk::PageKey>>>>,
+        #[cfg(feature = "installed-resident-output")]
+        saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
+        #[cfg(feature = "installed-resident-output")]
+        reader_switch: Option<PathBuf>,
+        #[cfg(feature = "installed-resident-output")]
+        saved_reader_procedure: Option<&'static str>,
+        #[cfg(feature = "installed-resident-output")]
+        native_question_scene: bool,
+        #[cfg(feature = "installed-resident-output")]
+        fail_after_answer_input: bool,
+        #[cfg(feature = "installed-resident-output")]
+        legacy_answer_binding: bool,
+        #[cfg(feature = "installed-resident-output")]
+        stage_early_title: bool,
+        #[cfg(feature = "installed-resident-output")]
+        unavailable_title_watch: Cell<bool>,
+        #[cfg(feature = "installed-resident-output")]
+        fail_title_input: bool,
+        #[cfg(feature = "installed-resident-output")]
+        old_binding_producer: bool,
+        #[cfg(feature = "installed-resident-output")]
+        edit_before_reader_input: bool,
+        #[cfg(feature = "installed-resident-output")]
+        admitted_session: Option<String>,
+        #[cfg(feature = "installed-resident-output")]
+        admitted_profile: Option<String>,
+        #[cfg(feature = "installed-resident-output")]
+        report_binding_session: bool,
+        #[cfg(feature = "installed-resident-output")]
+        book_edit_on_navigation: Option<PathBuf>,
+        #[cfg(feature = "installed-resident-output")]
+        early_source: Option<(ReaderFacts, Rc<RefCell<Option<String>>>)>,
+        #[cfg(feature = "installed-resident-output")]
+        ordinary_source_fixture: Option<PathBuf>,
+        #[cfg(feature = "installed-resident-output")]
+        stock_notebook_page: Option<StockNotebookProbe>,
+        #[cfg(feature = "installed-resident-output")]
+        stock_navigation: Option<Rc<RefCell<Vec<LogicalDirection>>>>,
+        #[cfg(feature = "installed-resident-output")]
+        stock_swipe_events: Option<Events>,
+        #[cfg(feature = "installed-resident-output")]
+        native_insert_with_swipes: bool,
+        #[cfg(feature = "installed-resident-output")]
+        reject_stock_neighbor: bool,
+        #[cfg(feature = "installed-resident-output")]
+        ordinary_neighbor: bool,
+        #[cfg(feature = "installed-resident-output")]
+        stock_content_after_append: Option<(PathBuf, Vec<u8>)>,
+        #[cfg(feature = "installed-resident-output")]
+        unwritten_scene_root: Option<PathBuf>,
+        #[cfg(feature = "installed-resident-output")]
+        first_scene_save: Option<shared_source_submission::FirstSceneSave>,
+        #[cfg(feature = "installed-resident-output")]
+        leave_on_recovery_rejection: Option<(PathBuf, [ConversationId; 2])>,
     }
 
     #[cfg(feature = "installed-resident-output")]
-    struct ReaderOpeningProbe {
-        document: ConversationId,
-        source: ConversationId,
+    struct StockNotebookProbe {
+        selection: PathBuf,
+        target: Uuid,
+        observed_order: Option<Vec<Uuid>>,
+    }
+
+    struct SuccessorProbe {
         position: PathBuf,
-        written: Rc<RefCell<Vec<String>>>,
-        render_uncertain: Rc<Cell<bool>>,
-        native_root: Option<PathBuf>,
-        scene_save: Option<SceneSave>,
+        interrupt_restore: bool,
     }
 
     #[cfg(feature = "installed-resident-output")]
-    #[derive(Clone, Copy, Debug)]
-    enum SceneSave {
-        Absent,
-        BeforeBinding(&'static [u8]),
-        BeforeInput(&'static [u8]),
+    struct RecordedOutput {
+        text: Rc<RefCell<Vec<String>>>,
+        pages: Option<Rc<RefCell<Vec<remarkable_open_sdk::PageKey>>>>,
+        target: remarkable_open_sdk::PageKey,
     }
 
     #[cfg(feature = "installed-resident-output")]
-    impl ReaderOpeningProbe {
-        fn bind(
-            &self,
-            ledger: &Ledger,
-            conversation: ConversationId,
-            target: ConversationId,
-            acquisition: crate::conversation::BindingAcquisition,
-        ) -> Result<()> {
-            let operation = ConversationId::new_v4();
-            let order = vec![self.source, target];
-            let revision = if let Some(root) = &self.native_root {
-                use remarkable_open_sdk::{PageKey, Uuid};
-
-                ensure!(
-                    acquisition.is_inserted(),
-                    "scene fixture requires a newly inserted page"
-                );
-                let facts = ReaderFacts::new(
-                    PageKey {
-                        document: Uuid::parse(&self.document.to_string()).unwrap(),
-                        page: Uuid::parse(&target.to_string()).unwrap(),
-                    },
-                    order
-                        .iter()
-                        .map(|id| Uuid::parse(&id.to_string()).unwrap())
-                        .collect(),
-                )
-                .map_err(|error| anyhow::anyhow!("fixture target facts: {error:?}"))?;
-                std::fs::write(
-                    root.join(format!("{}.content", self.document)),
-                    serde_json::to_vec(&serde_json::json!({
-                        "fileType": "notebook",
-                        "orientation": "portrait",
-                        "zoomMode": "bestFit",
-                        "cPages": { "pages": [
-                            { "id": self.source, "template": { "value": "Blank" } },
-                            { "id": target, "template": { "value": "Blank" } }
-                        ] },
-                    }))?,
-                )?;
-                if let Some(SceneSave::BeforeBinding(bytes)) = self.scene_save {
-                    std::fs::write(
-                        root.join(self.document.to_string())
-                            .join(format!("{target}.rm")),
-                        bytes,
-                    )?;
+    impl ResidentRenderer for RecordedOutput {
+        fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
+            lease.step(|pulse| {
+                pulse()?;
+                self.text.borrow_mut().push(text.to_owned());
+                if let Some(pages) = &self.pages {
+                    pages.borrow_mut().push(self.target);
                 }
-                super::super::resident_output::development::test_opened_target_revision(
-                    root, &facts,
-                )?
-            } else {
-                "modeled-target-revision".into()
-            };
-            let receipt = crate::conversation::BindingReceipt {
-                operation,
-                conversation,
-                request_fingerprint: "modeled-reader-opening".into(),
-                adapter_fingerprint: crate::storage::digest(b"adapter"),
-                source: crate::conversation::SourceObservation {
-                    document: self.document,
-                    page: self.source,
-                    session: "modeled-session".into(),
-                    visit: "modeled-visit".into(),
-                    content_revision: None,
-                    order_revision: None,
-                    capability_revision: crate::storage::digest(b"profile"),
-                    evidence_procedure: "modeled-reader-opening".into(),
-                },
-                intended_target: Some(target),
-                observed_document: self.document,
-                observed_page: target,
-                expected_order: if acquisition.is_inserted() {
-                    vec![self.source]
-                } else {
-                    order.clone()
-                },
-                observed_order: order,
-                persisted_revision: revision,
-                observed_ms: 2,
-                evidence_origin: "installed-native-guarded-v1".into(),
-                acquisition,
-            };
-            ledger.bind(
-                operation,
-                ledger.expected(Namespace::Conversation, conversation)?,
-                ledger.expected(
-                    Namespace::Conversation,
-                    Ledger::binding_id(self.document, target),
-                )?,
-                receipt,
-            )?;
-            Ok(())
-        }
-    }
-
-    #[cfg(feature = "installed-resident-output")]
-    struct ReaderOpeningFixture {
-        workflow: Workflow,
-        store: Arc<Store>,
-        base: PathBuf,
-        events: Events,
-        _notify: UnixDatagram,
-        observed: PathBuf,
-        position: PathBuf,
-        written: Rc<RefCell<Vec<String>>>,
-        render_uncertain: Rc<Cell<bool>>,
-        native_root: Option<PathBuf>,
-        document: ConversationId,
-        source: ConversationId,
-    }
-
-    #[cfg(feature = "installed-resident-output")]
-    const FIRST_SCENE_SOURCE_INK: &[u8] =
-        include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
-
-    #[cfg(feature = "installed-resident-output")]
-    const INDEPENDENT_SCENE_EDIT: &[u8] =
-        include_bytes!("../../tests/fixtures/native-history/applied.rm");
-
-    #[cfg(feature = "installed-resident-output")]
-    use crate::device::native_text::EMPTY_FIRST_SCENE;
-
-    #[cfg(feature = "installed-resident-output")]
-    fn installed_opening_fixture(
-        mode: &'static str,
-        existing: Option<ConversationId>,
-        scene_save: Option<SceneSave>,
-    ) -> ReaderOpeningFixture {
-        let (mut workflow, store, base, events, notify) = workflow(mode, vec![], Duration::ZERO);
-        let fixture = Fixture::new();
-        let document = ConversationId::new_v4();
-        let source = ConversationId::new_v4();
-        let (position, observed) = fixture.reader_opening(document, source, existing);
-        let runtime = fixture
-            .start_with_store(store.clone(), mode, Duration::from_secs(5))
-            .unwrap();
-        let native_root = scene_save.map(|_| {
-            let root = base.join("first-save-notebook");
-            std::fs::create_dir_all(root.join(document.to_string())).unwrap();
-            std::fs::write(
-                root.join(format!("{document}.metadata")),
-                br#"{"type":"DocumentType","deleted":false}"#,
-            )
-            .unwrap();
-            std::fs::write(
-                root.join(document.to_string()).join(format!("{source}.rm")),
-                FIRST_SCENE_SOURCE_INK,
-            )
-            .unwrap();
-            root
-        });
-        let opening = ReaderOpeningProbe {
-            document,
-            source,
-            position: position.clone(),
-            written: Rc::new(RefCell::new(vec![])),
-            render_uncertain: Rc::new(Cell::new(false)),
-            native_root: native_root.clone(),
-            scene_save,
-        };
-        let written = opening.written.clone();
-        let render_uncertain = opening.render_uncertain.clone();
-        if let Some(target) = existing {
-            let ledger = Ledger::new(store.clone());
-            let conversation = ConversationId::new_v4();
-            ledger
-                .create(conversation, ConversationId::new_v4(), 1)
-                .unwrap();
-            opening
-                .bind(
-                    &ledger,
-                    conversation,
-                    target,
-                    crate::conversation::BindingAcquisition::ExistingAdjacent,
-                )
-                .unwrap();
-        }
-        let owner = workflow.resident_source.as_mut().unwrap();
-        owner.selection = InstalledReaderSelection::fixture_for_installed_output(
-            &base.join("installed-output-profile"),
-            runtime.identity(),
-        )
-        .unwrap();
-        owner.session = Some(Box::new(OwnedSession {
-            runtime,
-            _fixture: fixture,
-            events: events.clone(),
-            delivery_fault: false,
-        }));
-        workflow.device = Box::new(
-            super::super::selected_backend::RefusingBackend::with_resident_releases(vec![
-                released(Instant::now()),
-            ])
-            .with_test_output(Box::new(RecognitionProbe {
-                opening: Some(opening),
-                ..RecognitionProbe::default()
-            })),
-        );
-        ReaderOpeningFixture {
-            workflow,
-            store,
-            base,
-            events,
-            _notify: notify,
-            observed,
-            position,
-            written,
-            render_uncertain,
-            native_root,
-            document,
-            source,
+                pulse()
+            })
         }
     }
 
@@ -1894,13 +7205,13 @@ mod tests {
             }
         }
 
-        let ReaderOpeningFixture {
-            workflow,
-            store,
-            base,
-            _notify,
-            ..
-        } = installed_opening_fixture("reconnect-source-handoff-open-first", None, None);
+        let (mut workflow, store, base, _events, _notify) = workflow(
+            "reconnect-source-handoff",
+            vec![released(Instant::now())],
+            Duration::ZERO,
+        );
+        workflow.resident_source.as_mut().unwrap().selection =
+            InstalledReaderSelection::fixture_with_installed_output();
         let batches = Rc::new(RefCell::new(vec![]));
         let calls = Rc::new(Cell::new(0));
         let provider = Provider {
@@ -1961,10 +7272,13 @@ mod tests {
         );
         assert_eq!(question.sources, vec![capture.id]);
         assert_eq!(answer.sources, question.sources);
-        assert_eq!(answer.outcome, Outcome::ReconcileRequired);
+        assert_eq!(answer.outcome, Outcome::Failed);
         let context = ledger
-            .context(
+            .reader_prior_context(
                 capture.conversation,
+                None,
+                None,
+                None,
                 &ContextBudget {
                     max_text_bytes: 16 * 1024,
                     max_turns: 64,
@@ -1979,15 +7293,19 @@ mod tests {
             &mut continuation,
             &context,
             "Why again?",
+            None,
             &crate::config::Personalization::default()
                 .snapshot()
                 .unwrap(),
+            (false, true),
             None,
             &mut || Ok(()),
         )
         .unwrap();
         let (payload, images) = continuation.observed.unwrap();
-        assert_eq!(payload["history"], serde_json::json!([question]));
+        let mut expected_history = serde_json::json!([question]);
+        expected_history[0]["input"] = serde_json::json!("handwriting");
+        assert_eq!(payload["history"], expected_history);
         assert_eq!(images, batches.borrow()[0]);
         let images = payload["historical_images"].as_array().unwrap();
         assert_eq!(images.len(), 4);
@@ -2011,28 +7329,760 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    impl RecognitionProbe {
+        fn selected_fixture_receipt(
+            &self,
+            conversation: ConversationId,
+            operation: ConversationId,
+            source: &ReaderFacts,
+            target: &ReaderFacts,
+            request_fingerprint: String,
+            persisted_revision: String,
+        ) -> Result<crate::conversation::BindingReceipt> {
+            use crate::conversation::{BindingAcquisition, BindingReceipt, SourceObservation};
+            let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
+            let document = stored(target.page().document);
+            let page = stored(target.page().page);
+            Ok(BindingReceipt {
+                operation,
+                conversation,
+                request_fingerprint,
+                adapter_fingerprint: "installed output fixture".into(),
+                source: SourceObservation {
+                    document,
+                    page: stored(source.page().page),
+                    session: self
+                        .admitted_session
+                        .clone()
+                        .context("fixture runtime absent")?,
+                    visit: operation.to_string(),
+                    content_revision: None,
+                    order_revision: None,
+                    capability_revision: self
+                        .admitted_profile
+                        .clone()
+                        .context("fixture profile absent")?,
+                    evidence_procedure: "installed output fixture".into(),
+                },
+                intended_target: Some(page),
+                observed_document: document,
+                observed_page: page,
+                expected_order: source.order().iter().copied().map(stored).collect(),
+                observed_order: target.order().iter().copied().map(stored).collect(),
+                persisted_revision,
+                observed_ms: 1,
+                evidence_origin: "installed-native-guarded-v1".into(),
+                acquisition: BindingAcquisition::Inserted,
+            })
+        }
+
+        fn bind_fixture_page(
+            &self,
+            ledger: &Ledger,
+            conversation: ConversationId,
+            target: &ReaderFacts,
+            attempt: Option<&super::super::resident_client::HistoricalAttempt>,
+            stock_capture: Option<(&[u8], ConversationId)>,
+        ) -> Result<()> {
+            use crate::conversation::{
+                BindingAcquisition, BindingReceipt, ExpectedHeads, SourceObservation,
+            };
+            let (source, _) = self
+                .early_source
+                .as_ref()
+                .context("fixture source absent")?;
+            let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
+            let operation = if let Some((_, operation)) = stock_capture {
+                operation
+            } else {
+                attempt.map_or_else(ConversationId::new_v4, |attempt| {
+                    stored(attempt.request.frame().operation.0)
+                })
+            };
+            let fingerprint = attempt.map_or_else(
+                || "open-before-model-fixture".into(),
+                |attempt| crate::storage::digest(attempt.request.encoded()),
+            );
+            let persisted_revision = if let Some((capture, _)) = stock_capture {
+                let root = self
+                    .ordinary_source_fixture
+                    .as_ref()
+                    .context("fixture notebook absent")?;
+                super::super::resident_output::development::test_live_stock_revision(
+                    root, source, target, capture,
+                )?
+            } else {
+                match &self.unwritten_scene_root {
+                Some(root) if attempt.is_some() => {
+                    super::super::resident_output::development::test_recovered_notebook_revision(
+                        root, target,
+                    )?
+                }
+                Some(root) => {
+                    use super::super::resident_output::development::{
+                        test_observe_notebook_revision, test_unwritten_notebook_revision,
+                    };
+                    let revision = test_unwritten_notebook_revision(root, target)?;
+                    if self.first_scene_save
+                        == Some(shared_source_submission::FirstSceneSave::BeforeBinding)
+                    {
+                        std::fs::write(
+                            root.join(target.page().document.to_string())
+                                .join(format!("{}.rm", target.page().page)),
+                            shared_source_submission::EMPTY_FIRST_SCENE,
+                        )?;
+                        test_observe_notebook_revision(root, target)?
+                    } else {
+                        revision
+                    }
+                }
+                None => "fixture-scene".into(),
+            }
+            };
+            ledger.bind(
+                operation,
+                ledger.expected(Namespace::Conversation, conversation)?,
+                ExpectedHeads::default(),
+                BindingReceipt {
+                    operation,
+                    conversation,
+                    request_fingerprint: fingerprint,
+                    adapter_fingerprint: crate::storage::digest(if self.old_binding_producer {
+                        b"old adapter"
+                    } else {
+                        b"adapter"
+                    }),
+                    source: SourceObservation {
+                        document: stored(source.page().document),
+                        page: stored(source.page().page),
+                        session: self
+                            .admitted_session
+                            .as_deref()
+                            .unwrap_or("prior-tablet-session")
+                            .into(),
+                        visit: operation.to_string(),
+                        content_revision: None,
+                        order_revision: None,
+                        capability_revision: crate::storage::digest(if self.old_binding_producer {
+                            b"old profile"
+                        } else {
+                            b"profile"
+                        }),
+                        evidence_procedure: if self.legacy_answer_binding {
+                            "installed-full-admission-fresh-observe-guarded-v1"
+                        } else {
+                            crate::workflow::resident_output::development::UNIFIED_BINDING_PROCEDURE
+                        }
+                        .into(),
+                    },
+                    intended_target: Some(stored(target.page().page)),
+                    observed_document: stored(target.page().document),
+                    observed_page: stored(target.page().page),
+                    expected_order: source.order().iter().copied().map(stored).collect(),
+                    observed_order: target.order().iter().copied().map(stored).collect(),
+                    persisted_revision,
+                    observed_ms: 3,
+                    evidence_origin: "installed-native-guarded-v1".into(),
+                    acquisition: if self.legacy_answer_binding {
+                        BindingAcquisition::ExistingAdjacent
+                    } else {
+                        BindingAcquisition::Inserted
+                    },
+                },
+            )?;
+            Ok(())
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    struct RecordedFirstAnswer {
+        output: RecordedOutput,
+        lose_ack: bool,
+        scene: Rc<RefCell<Vec<String>>>,
+        depart: Option<std::path::PathBuf>,
+        previous: Option<String>,
+        writer_edit: Option<&'static str>,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    use crate::workflow::resident_output::ReaderSaveObservation;
+
+    #[cfg(feature = "installed-resident-output")]
+    struct ReusedQuestionSave(
+        shared_source_submission::SavedScene,
+        crate::device::stock_reader::Selection,
+    );
+
+    #[cfg(feature = "installed-resident-output")]
+    impl ReaderSaveObservation for ReusedQuestionSave {
+        fn verify_prewrite(&mut self) -> Result<()> {
+            self.0.verify_prewrite()
+        }
+
+        fn confirm_question(
+            &mut self,
+            expected: &str,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            self.0.confirm_question(expected, deadline, progress)
+        }
+
+        fn observe(
+            &mut self,
+            expected: &str,
+        ) -> Result<Option<crate::conversation::SourceObservation>> {
+            let Some(mut observation) = self.0.observe(expected)? else {
+                return Ok(None);
+            };
+            let saved = self.0.scene.borrow();
+            let text = saved
+                .last()
+                .context("fixture reused question scene absent")?;
+            let bytes = crate::workflow::orchestrator::stock_reader::staged_question_scene(text);
+            observation.content_revision = Some(crate::storage::digest(&bytes));
+            Ok(Some(observation))
+        }
+
+        fn observe_released(
+            &mut self,
+            expected: &str,
+            shared_answer: bool,
+        ) -> Result<Option<(crate::workflow::resident_output::ReaderReplySave, bool)>> {
+            if !shared_answer {
+                return self.0.observe_released(expected, false);
+            }
+            self.0
+                .observe_released(expected, true)?
+                .map(|(reply, here)| reply.on_reused_page(&self.1).map(|saved| (saved, here)))
+                .transpose()
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    impl ResidentRenderer for RecordedFirstAnswer {
+        fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
+            self.output.render(text, lease)?;
+            ensure!(!self.lose_ack, "fixture lost first output acknowledgment");
+            Ok(())
+        }
+
+        fn render_output(
+            &mut self,
+            text: ResidentOutputText<'_>,
+            lease: &mut DevelopmentTargetLease<'_>,
+        ) -> Result<Option<String>> {
+            let typed = super::super::resident_output::development::test_keyboard_text(
+                text,
+                self.previous.is_none(),
+            )
+            .context("selected fixture text does not fit")?;
+            if matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
+                if let Some(switch) = self.depart.take() {
+                    lease.step(|_| {
+                        std::fs::write(
+                            switch,
+                            serde_json::to_vec(&[
+                                ConversationId::new_v4(),
+                                ConversationId::new_v4(),
+                            ])?,
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                self.output.render(&typed, lease)?;
+                if let Some(previous) = &self.previous {
+                    self.scene
+                        .replace(vec![shared_source_submission::scene_with_exchange(
+                            previous, &typed,
+                        )]);
+                } else {
+                    self.scene.borrow_mut().push(typed.clone());
+                }
+            } else {
+                self.render(&typed, lease)?;
+                lease.after_text_release(Ok(()))?;
+                if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
+                    let saved = match self.writer_edit {
+                        Some(edit) => typed.replacen("\n\n", &format!("\n{edit}\n"), 1),
+                        None => typed.clone(),
+                    };
+                    self.scene.borrow_mut().push(saved);
+                }
+            }
+            Ok(Some(typed))
+        }
+
+        fn render_reader_tail(
+            &mut self,
+            text: &str,
+            lease: &mut DevelopmentTargetLease<'_>,
+        ) -> Result<Option<String>> {
+            self.render(text, lease)?;
+            lease.after_text_release(Ok(()))?;
+            Ok(Some(text.to_owned()))
+        }
+    }
+
     impl ResidentOutputBackend for RecognitionProbe {
+        fn needs_rendered_capture(&self) -> bool {
+            false
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn prepare_selected_first_answer(
+            &mut self,
+            runtime: &RuntimeIdentity,
+            target: &ReaderFacts,
+            binding: &crate::conversation::BindingReceipt,
+            text: ResidentOutputText<'_>,
+        ) -> Result<Option<crate::workflow::resident_output::SelectedFirstRenderer>> {
+            let Some(fixture) = &self.selected_first_answer else {
+                return Ok(None);
+            };
+            assert!(
+                fixture.writes.borrow().is_empty(),
+                "first selected answer already dispatched"
+            );
+            assert_eq!(
+                binding.observed_page.as_bytes(),
+                target.page().page.as_bytes()
+            );
+            let scene = fixture.saved.clone().unwrap_or_default();
+            Ok(Some(
+                crate::workflow::resident_output::SelectedFirstRenderer {
+                    renderer: Box::new(RecordedFirstAnswer {
+                        output: RecordedOutput {
+                            text: fixture.writes.clone(),
+                            pages: None,
+                            target: target.page(),
+                        },
+                        // A clarification can have a notice watcher without an answer.
+                        lose_ack: fixture.saved.is_none()
+                            && !matches!(text, ResidentOutputText::Plain(_)),
+                        scene: scene.clone(),
+                        previous: None,
+                        writer_edit: fixture.early_draft,
+                        depart: fixture.depart_during_question.then(|| {
+                            self.successor
+                                .as_ref()
+                                .unwrap()
+                                .position
+                                .with_file_name("source-switch")
+                        }),
+                    }),
+                    watch: Box::new(shared_source_submission::SavedScene {
+                        switch: None,
+                        scene,
+                        native_scene: fixture.notice.is_some(),
+                        immediate_writes: true,
+                        previous: String::new(),
+                        session: runtime_session(runtime),
+                        document: binding.observed_document,
+                        page: binding.observed_page,
+                        evidence_procedure: if fixture.notice.is_some()
+                            || matches!(text, ResidentOutputText::Plain(""))
+                        {
+                            crate::conversation::INSTALLED_SUBMITTED_READBACK
+                        } else if fixture.early_draft.is_some() || self.selected_native_fixture {
+                            crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
+                        } else {
+                            "installed-quiet-fresh-scene-exact-readback-v1"
+                        },
+                    }),
+                },
+            ))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn prepare_selected_reused_question(
+            &mut self,
+            runtime: &RuntimeIdentity,
+            target: &ReaderFacts,
+            binding: &crate::conversation::SelectedBindingCandidate,
+            reader: &crate::conversation::SelectedAdmission,
+        ) -> Result<Option<crate::workflow::resident_output::SelectedReusedRenderer>> {
+            use crate::workflow::{
+                orchestrator::stock_reader::staged_question_scene,
+                resident_output::{SelectedFirstRenderer, SelectedReusedRenderer},
+            };
+
+            let (Some(fixture), Some(previous)) =
+                (&self.selected_first_answer, &self.selected_previous)
+            else {
+                return Ok(None);
+            };
+            let scene = fixture
+                .saved
+                .clone()
+                .context("missing reused save fixture")?;
+            let receipt = binding.receipt();
+            let opened = crate::device::stock_reader::Selection {
+                facts: target.clone(),
+                session: format!("{}:{}", runtime.pid, runtime.start_ticks),
+                visit: "fixture-open-page-visit".into(),
+                template: "Blank".into(),
+                pdf: None,
+            };
+            let bytes = staged_question_scene(previous);
+            let revision = crate::storage::digest(&bytes);
+            let native = crate::conversation::SourceObservation {
+                document: receipt.observed_document,
+                page: receipt.observed_page,
+                session: runtime_session(runtime),
+                visit: opened.visit.clone(),
+                content_revision: Some(revision.clone()),
+                order_revision: None,
+                capability_revision: runtime_fingerprint(&runtime.profile_sha256),
+                evidence_procedure: "installed-saved-draft-v1".into(),
+            };
+            let (before, after) = crate::workflow::orchestrator::stock_reader::StockTypedBaseline::shared_handwritten_boundary(
+                reader, binding, &native, &opened.order(), &bytes,
+            )?.context("Fixture previous reply is no longer current")?;
+            assert_eq!(before + &after, *previous);
+            let admission = SelectedFirstOutputTarget::for_reused_native_fixture(
+                binding, &opened, &revision, &native,
+            )?;
+            Ok(Some(SelectedReusedRenderer {
+                output: SelectedFirstRenderer {
+                    renderer: Box::new(RecordedFirstAnswer {
+                        output: RecordedOutput {
+                            text: fixture.writes.clone(),
+                            pages: None,
+                            target: target.page(),
+                        },
+                        lose_ack: false,
+                        scene: scene.clone(),
+                        depart: None,
+                        previous: Some(previous.clone()),
+                        writer_edit: None,
+                    }),
+                    watch: Box::new(ReusedQuestionSave(
+                        shared_source_submission::SavedScene {
+                            switch: None,
+                            scene,
+                            native_scene: false,
+                            immediate_writes: false,
+                            previous: previous.clone(),
+                            session: runtime_session(runtime),
+                            document: receipt.observed_document,
+                            page: receipt.observed_page,
+                            evidence_procedure: crate::conversation::INSTALLED_SUBMITTED_READBACK,
+                        },
+                        opened,
+                    )),
+                },
+                admission,
+            }))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn admit_selected_first_source(
+            &mut self,
+            source: &ReaderFacts,
+            capture: &HistoricalCapture,
+        ) -> Result<()> {
+            assert_eq!(source, capture.before());
+            if self.stock_notebook_page.is_some() {
+                self.early_source = Some((source.clone(), Rc::new(RefCell::new(None))));
+            }
+            Ok(())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn selected_first_page_receipt(
+            &self,
+            attempt: &super::super::resident_client::HistoricalAttempt,
+            target: &ReaderFacts,
+            _recovered_png: Option<&[u8]>,
+        ) -> Result<crate::conversation::BindingReceipt> {
+            let frame = attempt.request.frame();
+            let insertion = attempt
+                .possible_insertion()
+                .context("fixture insertion absent")?;
+            assert!(
+                matches!(&attempt.reply, Some(Reply::InsertionObserved { target: observed, after_order })
+                if *observed == target.page() && after_order == target.order())
+            );
+            self.selected_fixture_receipt(
+                attempt.conversation,
+                ConversationId::from_bytes(*frame.operation.0.as_bytes()),
+                &insertion.source,
+                target,
+                crate::storage::digest(attempt.request.encoded()),
+                "fixture blank scene".into(),
+            )
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn selected_stock_first_page_receipt(
+            &self,
+            conversation: ConversationId,
+            target: &ReaderFacts,
+            png: &[u8],
+            operation: ConversationId,
+        ) -> Result<crate::conversation::BindingReceipt> {
+            let (source, _) = self
+                .early_source
+                .as_ref()
+                .context("fixture source absent")?;
+            let revision = super::super::resident_output::development::test_live_stock_revision(
+                self.ordinary_source_fixture
+                    .as_deref()
+                    .context("stock scenes absent")?,
+                source,
+                target,
+                png,
+            )?;
+            self.selected_fixture_receipt(
+                conversation,
+                operation,
+                source,
+                target,
+                crate::storage::digest(png),
+                revision,
+            )
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn saved_neighbor_is_ordinary(&self, facts: &ReaderFacts) -> Result<bool> {
+            use super::super::resident_output::development::NativeOutputBackend;
+            use std::os::unix::fs::MetadataExt;
+            let Some(root) = self.ordinary_source_fixture.as_ref() else {
+                return Ok(false);
+            };
+            let owner = std::fs::metadata(root)?;
+            NativeOutputBackend::saved_notebook_neighbor(root, (owner.uid(), owner.gid()), facts)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn selected_neighbor_is_ordinary(
+            &self,
+            facts: &ReaderFacts,
+            capture: &HistoricalCapture,
+        ) -> Result<bool> {
+            assert_eq!(facts, capture.before());
+            Ok(true)
+        }
+        #[cfg(feature = "installed-resident-output")]
+        fn can_stage_title(&self, _: &ReaderFacts) -> bool {
+            self.stage_early_title
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn watch_reader_save(
+            &self,
+            runtime: &RuntimeIdentity,
+            facts: &ReaderFacts,
+            binding: &HistoricalPageAssociation,
+        ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
+        {
+            if self.unavailable_title_watch.replace(false) {
+                return Ok(None);
+            }
+            let Some(scene) = &self.saved_reader_scene else {
+                return Ok(None);
+            };
+            use shared_source_submission::{FirstSceneSave, EMPTY_FIRST_SCENE};
+            if let (
+                Some(root),
+                Some(save @ (FirstSceneSave::BeforeBinding | FirstSceneSave::BeforeInput)),
+            ) = (&self.unwritten_scene_root, self.first_scene_save)
+            {
+                if save == FirstSceneSave::BeforeInput {
+                    std::fs::write(
+                        root.join(facts.page().document.to_string())
+                            .join(format!("{}.rm", facts.page().page)),
+                        EMPTY_FIRST_SCENE,
+                    )?;
+                }
+                super::super::resident_output::development::test_first_notebook_save_baseline(
+                    root,
+                    facts,
+                    &binding.receipt().persisted_revision,
+                )?;
+            }
+            let previous = scene.borrow().last().cloned().unwrap_or_default();
+            let target = facts.page();
+            let session = runtime_session(runtime);
+            let session = if self.report_binding_session {
+                let earlier = &binding.receipt().source.session;
+                assert_ne!(&session, earlier);
+                earlier.clone()
+            } else {
+                session
+            };
+            Ok(Some(Box::new(shared_source_submission::SavedScene {
+                switch: self.reader_switch.clone(),
+                native_scene: self.native_question_scene,
+                scene: scene.clone(),
+                immediate_writes: self
+                    .rendered_text
+                    .as_ref()
+                    .is_some_and(|writes| Rc::ptr_eq(writes, scene)),
+                previous,
+                session,
+                document: ConversationId::from_bytes(*target.document.as_bytes()),
+                page: ConversationId::from_bytes(*target.page.as_bytes()),
+                evidence_procedure: self
+                    .saved_reader_procedure
+                    .unwrap_or("fixture-quiet-fresh-scene"),
+            })))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn watch_reused_reader_save(
+            &self,
+            runtime: &RuntimeIdentity,
+            facts: &ReaderFacts,
+            binding: &HistoricalPageAssociation,
+        ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
+        {
+            self.watch_reader_save(runtime, facts, binding)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn opens_submission_page(&self) -> bool {
+            self.early_source.is_some()
+        }
+
         #[cfg(feature = "installed-resident-output")]
         fn bind_opened_page(
             &mut self,
             ledger: &Ledger,
             conversation: ConversationId,
             target: &ReaderFacts,
+            stock_capture: Option<(&[u8], ConversationId)>,
         ) -> Result<()> {
-            self.opening.as_ref().context("no modeled opening")?.bind(
-                ledger,
-                conversation,
-                ConversationId::from_bytes(*target.page().page.as_bytes()),
-                crate::conversation::BindingAcquisition::Inserted,
-            )
+            self.bind_fixture_page(ledger, conversation, target, None, stock_capture)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn bind_recovered_opened_page(
+            &mut self,
+            ledger: &Ledger,
+            attempt: &super::super::resident_client::HistoricalAttempt,
+            target: &ReaderFacts,
+            _: &[u8],
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            progress()?;
+            let result =
+                self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt), None);
+            if let Some((signal, destination)) =
+                self.leave_on_recovery_rejection.as_ref().filter(|_| {
+                    result.as_ref().is_err_and(|error| {
+                        error.is::<crate::device::native_text::PageContainsContent>()
+                    })
+                })
+            {
+                std::fs::write(signal, serde_json::to_vec(destination)?)?;
+            }
+            result
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn require_recovered_opened_revision(
+            &self,
+            facts: &ReaderFacts,
+            revision: &str,
+        ) -> Result<()> {
+            use super::super::resident_output::development::test_recovered_notebook_revision;
+            let root = self
+                .unwritten_scene_root
+                .as_ref()
+                .context("fixture notebook absent")?;
+            ensure!(
+                test_recovered_notebook_revision(root, facts)? == revision,
+                "fixture scene changed"
+            );
+            Ok(())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn observes_unwritten_scene(&self, facts: &ReaderFacts) -> Result<bool> {
+            let Some(root) = &self.unwritten_scene_root else {
+                return Ok(false);
+            };
+            use super::super::resident_output::development::{
+                test_observe_notebook_revision, UNWRITTEN_SCENE,
+            };
+            Ok(test_observe_notebook_revision(root, facts)? == UNWRITTEN_SCENE)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn resume_blank_notebook(&mut self, facts: &ReaderFacts, bound: &str) -> Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+
+            let Some(root) = &self.unwritten_scene_root else {
+                return Ok(false);
+            };
+            let meta = std::fs::metadata(root)?;
+            let revision = super::super::resident_output::development::NativeOutputBackend::resumable_blank_revision(
+                root, facts, (meta.uid(), meta.gid()), bound,
+            )?;
+            Ok(revision.is_some())
+        }
+
+        fn supports_page_text(&self, text: ResidentOutputText<'_>, new_page: bool) -> Result<bool> {
+            #[cfg(feature = "installed-resident-output")]
+            if matches!(
+                text,
+                ResidentOutputText::Plain(_) | ResidentOutputText::WriterSourceDraft(_)
+            ) {
+                return Ok(!self.refuse_writer_text
+                    && crate::workflow::resident_output::development::fits_test_keyboard(
+                        text, new_page,
+                    ));
+            }
+            #[cfg(feature = "installed-resident-output")]
+            if self.early_source.is_some() {
+                return Ok(true);
+            }
+            assert!(
+                new_page
+                    && matches!(
+                        text,
+                        ResidentOutputText::Reader { .. }
+                            | ResidentOutputText::ReaderQuestion { .. }
+                    )
+            );
+            Ok(!self.refuse_new_reader_text)
+        }
+        #[cfg(feature = "installed-resident-output")]
+        fn supports_bound_reader_text(
+            &self,
+            binding: &crate::conversation::BindingReceipt,
+            text: ResidentOutputText<'_>,
+            new_page: bool,
+        ) -> Result<bool> {
+            use crate::workflow::resident_output::development::{
+                fits_test_bound_keyboard, fits_test_keyboard,
+            };
+            let fits = fits_test_bound_keyboard(binding, text, new_page);
+            if self.legacy_answer_binding {
+                assert!(fits_test_keyboard(text, new_page));
+                if matches!(text, ResidentOutputText::Plain(_)) {
+                    assert!(fits, "the short notice must fit the original binding");
+                } else {
+                    assert!(!fits, "the legacy markers must exceed the writer limit");
+                }
+            }
+            Ok(fits)
         }
 
         fn admit(
             &mut self,
-            _: &RuntimeIdentity,
+            _runtime: &RuntimeIdentity,
             _: Option<&HistoricalPageAssociation>,
             _: Instant,
         ) -> Result<()> {
+            #[cfg(feature = "installed-resident-output")]
+            {
+                self.admitted_session = Some(runtime_session(_runtime));
+                self.admitted_profile = Some(runtime_fingerprint(&_runtime.profile_sha256));
+            }
             Ok(())
         }
 
@@ -2042,36 +8092,75 @@ mod tests {
             conversation: ConversationId,
             _: &RuntimeIdentity,
             _facts: &ReaderFacts,
-            _: &HistoricalCapture,
-            _: bool,
+            _pixels: Option<&HistoricalCapture>,
+            _blank_start_source: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
         ) -> Result<PageUse> {
             #[cfg(feature = "installed-resident-output")]
-            if let Some(opening) = &self.opening {
-                assert!(
-                    _ledger
-                        .store()
-                        .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)?
-                        .is_empty(),
-                    "provider images were prepared before opening"
-                );
-                let page = ConversationId::from_bytes(*_facts.page().page.as_bytes());
-                if page == opening.source {
-                    return Ok(PageUse::ConfirmedNonBuddy);
+            if let Some((source, captured)) = &self.early_source {
+                self.conversation.set(Some(conversation));
+                let ordinary = || {
+                    use super::super::resident_output::development::test_recognizes_ordinary_page;
+                    if let Some(root) = &self.ordinary_source_fixture {
+                        if !test_recognizes_ordinary_page(
+                            root,
+                            _facts,
+                            _pixels.expect("ordinary recognition needs the page image"),
+                            _blank_start_source,
+                        )
+                        .unwrap_or(false)
+                        {
+                            return PageUse::Unresolved;
+                        }
+                    }
+                    PageUse::ConfirmedNonBuddy
+                };
+                if source == _facts
+                    || (self.unwritten_scene_root.is_some() && source.page() == _facts.page())
+                {
+                    *captured.borrow_mut() = Some(crate::storage::digest(
+                        _pixels.context("source image missing")?.png(),
+                    ));
+                    return Ok(ordinary());
                 }
-                return Ok(
-                    if matches!(
-                    _ledger.inspect_page_association(conversation, opening.document, page)?,
-                    crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(_)
-                ) {
-                        PageUse::RelevantBuddy
-                    } else {
+                if self.reject_stock_neighbor {
+                    return Ok(PageUse::Unresolved);
+                }
+                if (_pixels.is_none() || self.stock_navigation.is_some() || self.ordinary_neighbor)
+                    && !matches!(
+                        _ledger.inspect_page_association(
+                            conversation,
+                            ConversationId::from_bytes(*_facts.page().document.as_bytes()),
+                            ConversationId::from_bytes(*_facts.page().page.as_bytes()),
+                        )?,
+                        crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(_)
+                    )
+                {
+                    return Ok(if _pixels.is_none() {
                         PageUse::Unresolved
-                    },
-                );
+                    } else if self.native_insert_with_swipes {
+                        ordinary()
+                    } else {
+                        PageUse::ConfirmedNonBuddy
+                    });
+                }
+                return Ok(PageUse::RelevantBuddy);
             }
-            assert!(self.conversation.replace(conversation).is_none());
+            let previous = self.conversation.replace(Some(conversation));
+            assert!(
+                previous.is_none() || (self.successor.is_some() && previous == Some(conversation))
+            );
+            #[cfg(feature = "installed-resident-output")]
+            if self.insertion_source.is_none()
+                && self.rendered_text.is_some()
+                && self
+                    .successor
+                    .as_ref()
+                    .is_none_or(|probe| probe.position.exists())
+            {
+                return Ok(PageUse::RelevantBuddy);
+            }
             Ok(if self.confirmed_source {
                 PageUse::ConfirmedNonBuddy
             } else {
@@ -2079,98 +8168,164 @@ mod tests {
             })
         }
 
-        fn navigate(
+        #[cfg(feature = "installed-resident-output")]
+        fn uses_stock_notebook_navigation(&self) -> Result<bool> {
+            Ok(self.stock_notebook_page.is_some() || self.stock_navigation.is_some())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn requires_stock_append(&self) -> Result<bool> {
+            Ok(self.stock_notebook_page.is_some()
+                || (self.stock_navigation.is_some() && !self.native_insert_with_swipes))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn confirms_notebook_page_deleted(
+            &self,
+            source: &ReaderFacts,
+            target: ConversationId,
+        ) -> Result<bool> {
+            let root = self
+                .ordinary_source_fixture
+                .as_ref()
+                .context("fixture notebook absent")?;
+            let saved = std::fs::read(root.join(format!("{}.content", source.page().document)))?;
+            super::super::resident_output::development::NativeOutputBackend::notebook_page_deleted(
+                &saved, source, target,
+            )
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn append_stock_notebook(
             &mut self,
-            _input: RequestInput,
-            _direction: LogicalDirection,
+            input: RequestInput,
+            source: StockAppendSource<'_>,
+            data: &std::path::Path,
             _: &RuntimeIdentity,
             _: Instant,
-            _progress: &mut dyn FnMut() -> Result<()>,
-        ) -> Result<RequestInput> {
-            #[cfg(feature = "installed-resident-output")]
-            if let Some(opening) = &self.opening {
-                assert_eq!(_direction, LogicalDirection::Next);
-                assert!(!opening.position.exists());
-                std::fs::write(&opening.position, [])?;
-                _progress()?;
-                return Ok(_input);
+            observation: &mut dyn super::super::resident_output::StockNotebookObservation,
+        ) -> Result<(RequestInput, Uuid, ConversationId)> {
+            observation.progress()?;
+            let probe = self.stock_notebook_page.as_ref().unwrap();
+            assert_eq!(source.facts, &self.early_source.as_ref().unwrap().0);
+            let operation = crate::device::stock_notebook::fixture_dispatch_claim(data, source)?;
+            if let Some(order) = &probe.observed_order {
+                if let Some((path, content)) = &self.stock_content_after_append {
+                    std::fs::write(path, content)?;
+                }
+                std::fs::write(
+                    &probe.selection,
+                    serde_json::to_vec(&(
+                        probe.target.to_string(),
+                        order.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    ))?,
+                )?;
             }
-            panic!("unexpected navigation");
+            Ok((input, probe.target, operation))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn navigate_stock_adjacent(
+            &mut self,
+            input: RequestInput,
+            source: &ReaderFacts,
+            direction: LogicalDirection,
+            runtime: &RuntimeIdentity,
+            end: Instant,
+            observation: &mut dyn super::super::resident_output::StockNotebookObservation,
+        ) -> Result<RequestInput> {
+            self.stock_navigation
+                .as_ref()
+                .context("unexpected stock swipe")?
+                .borrow_mut()
+                .push(direction);
+            if let Some(events) = &self.stock_swipe_events {
+                events.borrow_mut().push("stock swipe");
+            }
+            let input = self.navigate(input, direction, runtime, end, &mut || {
+                observation.progress()
+            })?;
+            let probe = self
+                .successor
+                .as_ref()
+                .context("stock navigation fixture absent")?;
+            std::fs::write(
+                probe.position.with_file_name("stock-selection-lag"),
+                source.page().page.to_string(),
+            )?;
+            Ok(input)
+        }
+
+        fn navigate(
+            &mut self,
+            input: RequestInput,
+            direction: LogicalDirection,
+            _: &RuntimeIdentity,
+            _: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<RequestInput> {
+            let probe = self.successor.as_ref().expect("unexpected navigation");
+            progress()?;
+            match direction {
+                LogicalDirection::Next => {
+                    assert!(!probe.position.exists());
+                    std::fs::write(&probe.position, [])?;
+                    #[cfg(feature = "installed-resident-output")]
+                    if let Some(book) = &self.book_edit_on_navigation {
+                        use std::io::Write;
+                        std::fs::OpenOptions::new()
+                            .append(true)
+                            .open(book)?
+                            .write_all(b"fixture book changed during navigation")?;
+                    }
+                }
+                LogicalDirection::Previous => {
+                    assert!(probe.position.exists());
+                    anyhow::ensure!(!probe.interrupt_restore, "fixture navigation interrupted");
+                    std::fs::remove_file(&probe.position)?;
+                }
+            }
+            progress()?;
+            Ok(input)
         }
 
         fn renderer(
             &mut self,
-            _: &Ledger,
-            _: ConversationId,
+            _ledger: &Ledger,
+            _conversation: ConversationId,
             _: &RuntimeIdentity,
             _target: &ReaderFacts,
-            _new_page: bool,
+            _newly_created: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
         ) -> Result<Box<dyn ResidentRenderer + '_>> {
             #[cfg(feature = "installed-resident-output")]
-            if let Some(opening) = &self.opening {
-                struct RecordAnswer {
-                    writes: Rc<RefCell<Vec<String>>>,
-                    uncertain: Rc<Cell<bool>>,
-                    new_page: bool,
-                    first_scene: Option<(PathBuf, ReaderFacts, bool)>,
+            if let Some(preview) = &self.rendered_text {
+                if let Some(source) = self.insertion_source {
+                    assert!(_newly_created);
+                    assert_ne!(_target.page().page.as_bytes(), source.as_bytes());
                 }
-                impl ResidentRenderer for RecordAnswer {
-                    fn render_output(
-                        &mut self,
-                        text: super::super::resident_output::ResidentOutputText<'_>,
-                        lease: &mut DevelopmentTargetLease<'_>,
-                    ) -> Result<()> {
-                        let text = super::super::resident_output::development::test_keyboard_text(
-                            self.new_page,
-                            text,
-                        )?;
-                        self.render(&text, lease)
+                let output = RecordedOutput {
+                    text: preview.clone(),
+                    pages: self.rendered_pages.clone(),
+                    target: _target.page(),
+                };
+                if let Some(scene) = &self.saved_reader_scene {
+                    if std::mem::take(&mut self.edit_before_reader_input) {
+                        scene.borrow_mut().push("Change during the request".into());
                     }
-
-                    fn render(
-                        &mut self,
-                        text: &str,
-                        lease: &mut DevelopmentTargetLease<'_>,
-                    ) -> Result<()> {
-                        lease.step(|_| {
-                            if let Some((root, target, saved_at_binding)) = &self.first_scene {
-                                super::super::resident_output::development::test_require_blank_scene(
-                                    root, target, *saved_at_binding,
-                                )?;
-                            }
-                            self.writes.borrow_mut().push(text.to_owned());
-                            ensure!(
-                                !self.uncertain.get(),
-                                "modeled output acknowledgement missing"
-                            );
-                            Ok(())
-                        })
-                    }
+                    return Ok(Box::new(shared_source_submission::SavedSceneOutput {
+                        output,
+                        newly_created: _newly_created,
+                        ledger: Ledger::new(_ledger.store().clone()),
+                        conversation: _conversation,
+                        fail_after_answer_input: self.fail_after_answer_input,
+                        fail_title_input: self.fail_title_input,
+                        edit_at_release: self.saved_reader_procedure
+                            == Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
+                    }));
                 }
-                if let Some(SceneSave::BeforeInput(bytes)) = opening.scene_save {
-                    let root = opening
-                        .native_root
-                        .as_ref()
-                        .context("no notebook scene fixture")?;
-                    let page = _target.page();
-                    std::fs::write(
-                        root.join(page.document.to_string())
-                            .join(format!("{}.rm", page.page)),
-                        bytes,
-                    )?;
-                }
-                return Ok(Box::new(RecordAnswer {
-                    writes: opening.written.clone(),
-                    uncertain: opening.render_uncertain.clone(),
-                    new_page: _new_page,
-                    first_scene: opening.native_root.clone().map(|root| {
-                        let saved_at_binding =
-                            matches!(opening.scene_save, Some(SceneSave::BeforeBinding(_)));
-                        (root, _target.clone(), saved_at_binding)
-                    }),
-                }));
+                return Ok(Box::new(output));
             }
             panic!("unexpected renderer request");
         }
@@ -2178,620 +8333,93 @@ mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     #[test]
-    fn stable_installed_reader_opens_the_bound_page_before_provider() {
-        struct PageFirst {
-            provider: Provider,
-            observed: PathBuf,
-            expected: Option<ConversationId>,
-            events: Events,
-        }
-        impl crate::LLMEngine for PageFirst {
-            fn add_text_content(&mut self, text: &str) {
-                self.provider.add_text_content(text);
-            }
-            fn add_image_content(&mut self, image: &str) {
-                self.provider.add_image_content(image);
-            }
-            fn clear_content(&mut self) {
-                self.provider.clear_content();
-            }
-            fn execute(&mut self) -> Result<String> {
-                let observed =
-                    ConversationId::parse_str(&std::fs::read_to_string(&self.observed)?)?;
-                assert!(self.expected.is_none_or(|page| page == observed));
-                let first_call = self.provider.calls.get() == 0;
-                if first_call {
-                    let captures = self
-                        .events
-                        .borrow()
-                        .iter()
-                        .filter(|&&event| event == "capture")
-                        .count();
-                    assert_eq!(captures, 1 + usize::from(self.expected.is_some()));
-                }
-                let mut reply = self.provider.execute()?;
-                if first_call {
-                    reply.push_str("\r\n\r\nA second paragraph.\rA third.");
-                }
-                Ok(reply)
-            }
-        }
-
-        use SceneSave::{Absent, BeforeBinding, BeforeInput};
-
-        for (case, existing, scene_save, expected_calls, refusal) in [
-            ("no scene", None, Some(Absent), 2, None),
-            (
-                "empty scene before input",
-                None,
-                Some(BeforeInput(EMPTY_FIRST_SCENE)),
-                2,
-                None,
-            ),
-            (
-                "empty scene before binding",
-                None,
-                Some(BeforeBinding(EMPTY_FIRST_SCENE)),
-                2,
-                None,
-            ),
-            (
-                "ink before binding",
-                None,
-                Some(BeforeBinding(FIRST_SCENE_SOURCE_INK)),
-                0,
-                Some("contains content"),
-            ),
-            (
-                "text before binding",
-                None,
-                Some(BeforeBinding(INDEPENDENT_SCENE_EDIT)),
-                0,
-                Some("contains content"),
-            ),
-            (
-                "ink before input",
-                None,
-                Some(BeforeInput(FIRST_SCENE_SOURCE_INK)),
-                2,
-                Some("contains content"),
-            ),
-            (
-                "text before input",
-                None,
-                Some(BeforeInput(INDEPENDENT_SCENE_EDIT)),
-                2,
-                Some("contains content"),
-            ),
-            (
-                "existing neighbor",
-                Some(ConversationId::new_v4()),
-                None,
-                2,
-                None,
-            ),
-            (
-                "rejected insertion",
-                None,
-                None,
-                0,
-                Some("InsertionRefused"),
-            ),
-        ] {
-            let mode = if refusal == Some("InsertionRefused") {
-                "reconnect-source-handoff-current-rejected"
-            } else {
-                "reconnect-source-handoff-open-first"
-            };
-            let ReaderOpeningFixture {
-                workflow,
-                store,
-                base,
-                events,
-                observed,
-                written,
-                _notify,
-                native_root,
-                document,
-                source,
-                ..
-            } = installed_opening_fixture(mode, existing, scene_save);
-            let calls = Rc::new(Cell::new(0));
-            let model = PageFirst {
-                provider: Provider {
-                    calls: calls.clone(),
-                    batches: Rc::new(RefCell::new(vec![])),
-                    images: vec![],
-                    payload_delay: Duration::ZERO,
-                    kill_pid: None,
-                    selection_subject: Some("24 / 6"),
-                },
-                observed: observed.clone(),
-                expected: existing,
-                events: events.clone(),
-            };
-            let ledger = Ledger::new(store.clone());
-            let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
-            let result = reader.run_iteration();
-            assert_eq!(calls.get(), expected_calls, "{case}: {result:?}");
-            assert_eq!(
-                events
-                    .borrow()
-                    .iter()
-                    .filter(|&&event| event == "insert")
-                    .count(),
-                usize::from(existing.is_none()),
-                "{case}"
-            );
-            match refusal {
-                Some(reason) => {
-                    let error = result.expect_err("the page or operation must be refused");
-                    assert!(format!("{error:#}").contains(reason), "{case}: {error:#}");
-                    assert!(written.borrow().is_empty(), "{case}");
-                }
-                None => {
-                    result.unwrap();
-                    let text = written.borrow();
-                    assert_eq!(text.len(), 1, "{case}");
-                    assert!(
-                        text[0].contains("why?")
-                            && text[0].contains(
-                                "A: Because the model fixture says so.\n\nA second paragraph.\nA third."
-                            ),
-                        "{case}: {:?}",
-                        text[0]
-                    );
-                }
-            }
-
-            let captures = store
-                .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
-                .unwrap();
-            if expected_calls == 0 {
-                assert!(captures.is_empty(), "{case}");
-            } else {
-                let [entry] = captures.as_slice() else {
-                    panic!("{case}: expected exactly one prepared source capture");
-                };
-                let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
-                    panic!("{case}: wrong prepared source kind");
-                };
-                if refusal.is_none() {
-                    let records = ledger.inspect(capture.conversation, false).unwrap();
-                    assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
-                        if turn.role == crate::conversation::Role::Assistant
-                            && turn.text.as_deref() == Some(
-                                "Because the model fixture says so.\r\n\r\nA second paragraph.\rA third."
-                            )
-                    )), "{case}: original provider paragraphs were not retained");
-                }
-                let target =
-                    ConversationId::parse_str(&std::fs::read_to_string(&observed).unwrap())
-                        .unwrap();
-                assert_ne!(capture.before.page, target);
-                assert!(matches!(
-                    ledger
-                        .inspect_page_association(
-                            capture.conversation,
-                            capture.before.document,
-                            target
-                        )
-                        .unwrap(),
-                    crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(
-                        _
-                    )
-                ));
-            }
-            if let Some(root) = native_root {
-                let target =
-                    ConversationId::parse_str(&std::fs::read_to_string(&observed).unwrap())
-                        .unwrap();
-                let document_dir = root.join(document.to_string());
-                assert_eq!(
-                    std::fs::read(document_dir.join(format!("{source}.rm"))).unwrap(),
-                    FIRST_SCENE_SOURCE_INK,
-                    "{case}"
-                );
-                let target_scene = document_dir.join(format!("{target}.rm"));
-                match scene_save.unwrap() {
-                    BeforeBinding(bytes) | BeforeInput(bytes) => {
-                        assert_eq!(std::fs::read(target_scene).unwrap(), bytes, "{case}");
-                    }
-                    Absent => assert!(!target_scene.exists(), "{case}"),
-                }
-                if expected_calls == 0 {
-                    let bindings = store
-                        .snapshot_heads_matching(&[Namespace::Conversation], 10, |entry| {
-                            entry.record_id == Ledger::binding_id(document, target)
-                        })
-                        .unwrap();
-                    assert!(bindings.is_empty(), "{case}");
-                }
-            } else if expected_calls == 0 {
-                assert!(!observed.exists(), "{case}");
-            }
-            drop(reader);
-            drop(ledger);
-            drop(store);
-            std::fs::remove_dir_all(base).unwrap();
-        }
-    }
-
-    #[cfg(feature = "installed-resident-output")]
-    #[test]
-    fn installed_reader_orphan_cleanup_checks_the_exact_prior_submission_and_live_tombstone() {
-        use crate::conversation::AttemptReason;
-        use crate::conversation_maintenance::tests::{
-            assert_installed_orphan_cleanup, InstalledCleanupCase,
+    fn writer_places_an_exact_fit_on_a_relevant_page_and_reports_refusal_before_insertion() {
+        use crate::workflow::{
+            resident_output::{
+                development::fits_test_keyboard, format_exchange, ResidentOutputText,
+            },
+            selected_backend::RefusingBackend,
         };
 
-        for uncertain in [false, true] {
-            let ReaderOpeningFixture {
-                workflow,
-                store,
-                base,
-                observed,
-                _notify,
-                render_uncertain,
-                ..
-            } = installed_opening_fixture("reconnect-source-handoff-open-first", None, None);
-            render_uncertain.set(uncertain);
-            let calls = Rc::new(Cell::new(0));
-            let mut reader = Orchestrator::new(
-                workflow,
-                Provider {
-                    calls: calls.clone(),
-                    batches: Rc::new(RefCell::new(vec![])),
-                    images: vec![],
-                    payload_delay: Duration::ZERO,
-                    kill_pid: None,
-                    selection_subject: Some("24 / 6"),
-                },
-                Ledger::new(store.clone()),
-            );
-            let result = reader.run_iteration();
-            assert_eq!(result.is_err(), uncertain, "{result:?}");
-            assert_eq!(calls.get(), 2);
-            let target =
-                ConversationId::parse_str(&std::fs::read_to_string(observed).unwrap()).unwrap();
-            let captures = store
-                .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
-                .unwrap();
-            let [entry] = captures.as_slice() else {
-                panic!("expected one original Reader capture");
-            };
-            let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
-                panic!("expected installed Reader capture");
-            };
-            let ledger = Ledger::new(store.clone());
-            let records = ledger.inspect(capture.conversation, false).unwrap();
-            let (reason, case) = if uncertain {
-                (
-                    AttemptReason::DeviceUncertain,
-                    InstalledCleanupCase::DeviceUncertain,
-                )
-            } else {
-                (
-                    AttemptReason::SubmittedUnverified,
-                    InstalledCleanupCase::SubmittedUnverified,
-                )
-            };
-            assert!(records
-                .iter()
-                .any(|record| matches!(record, Record::OutcomeFact(fact)
-                if fact.outcome == Outcome::ReconcileRequired && fact.reason == reason)));
-            assert!(records
-                .iter()
-                .any(|record| matches!(record, Record::Turn(turn)
-                if turn.outcome == Outcome::ReconcileRequired
-                    && turn.text.as_deref() == Some("Because the model fixture says so."))));
-            let paths = store.paths.clone();
-            drop((reader, ledger, store));
-            assert_installed_orphan_cleanup(
-                paths,
-                capture.conversation,
-                capture.before.document,
-                capture.before.page,
-                target,
-                case,
-            )
-            .unwrap();
-            std::fs::remove_dir_all(base).unwrap();
-        }
-    }
-
-    #[cfg(feature = "installed-resident-output")]
-    #[test]
-    fn stable_installed_reader_retains_and_displays_one_fixed_failure_reply() {
-        use crate::conversation::{AttemptReason, ContextBudget, Role};
-        use crate::workflow::exchange_history::{project, PageOwner};
-        use std::collections::VecDeque;
-
-        const PROPOSAL: &str = "QUESTION: why?\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n---\nANSWER: draft that must not be displayed";
-        const PROVIDER_DETAIL: &str = "private provider response detail";
-
-        struct ScriptedFailure {
-            replies: VecDeque<Option<String>>,
-            observed: PathBuf,
-            return_to_source: Option<PathBuf>,
-            calls: Rc<Cell<usize>>,
-        }
-        impl crate::LLMEngine for ScriptedFailure {
-            fn add_text_content(&mut self, _: &str) {}
-            fn add_image_content(&mut self, _: &str) {}
-            fn clear_content(&mut self) {}
-            fn execute(&mut self) -> Result<String> {
-                assert!(
-                    self.observed.is_file(),
-                    "provider called before page opening"
-                );
-                self.calls.set(self.calls.get() + 1);
-                if let Some(path) = self.return_to_source.take() {
-                    std::fs::remove_file(path)?;
-                }
-                self.replies
-                    .pop_front()
-                    .expect("unexpected additional provider call")
-                    .context(PROVIDER_DETAIL)
-            }
-        }
-
-        let long_proposal = PROPOSAL.replace("draft that must not be displayed", &"a".repeat(550));
-        let unsupported_proposal =
-            PROPOSAL.replace("draft that must not be displayed", "An octopus: \u{1f419}");
-        for (replies, reason, question, reused, moved, uncertain, returns_error) in [
-            (
-                vec![Some("NONE")],
-                AttemptReason::NoSelection,
-                None,
-                false,
-                false,
-                false,
-                false,
-            ),
-            (
-                vec![Some(PROPOSAL), Some("TRANSCRIPTION: a different question?")],
-                AttemptReason::TranscriptionDisagreement,
-                None,
-                false,
-                false,
-                false,
-                false,
-            ),
-            (
-                vec![Some(PROPOSAL), None],
-                AttemptReason::ProviderFailure,
-                None,
-                true,
-                false,
-                false,
-                false,
-            ),
-            (
-                vec![None],
-                AttemptReason::ProviderFailure,
-                None,
-                false,
-                false,
-                false,
-                true,
-            ),
-            (
-                vec![Some(PROPOSAL), Some("TRANSCRIPTION: why?"), None],
-                AttemptReason::ProviderFailure,
-                Some("why?"),
-                false,
-                false,
-                false,
-                true,
-            ),
-            (
-                vec![None],
-                AttemptReason::ProviderFailure,
-                None,
-                false,
-                true,
-                false,
-                true,
-            ),
-            (
-                vec![Some("NONE")],
-                AttemptReason::NoSelection,
-                None,
-                false,
-                false,
-                true,
-                false,
-            ),
-            (
-                vec![Some(long_proposal.as_str()), Some("TRANSCRIPTION: why?")],
-                AttemptReason::NativeOutputUnavailable,
-                Some("why?"),
-                false,
-                false,
-                false,
-                false,
-            ),
-            (
-                vec![
-                    Some(unsupported_proposal.as_str()),
-                    Some("TRANSCRIPTION: why?"),
-                ],
-                AttemptReason::NativeOutputUnavailable,
-                Some("why?"),
-                true,
-                false,
-                true,
-                false,
-            ),
+        let question = "Make a note from this page.";
+        let answer = format!(
+            "Note\n\n{}",
+            "a".repeat(512 - format_exchange(question, "Note\n\n").len())
+        );
+        assert!(fits_test_keyboard(ResidentOutputText::Plain(&answer), true));
+        let draft = format_exchange(question, &answer);
+        assert_eq!(draft.len(), 512);
+        for role in [
+            PageUse::RelevantBuddy,
+            PageUse::ConfirmedNonBuddy,
+            PageUse::Unresolved,
         ] {
-            let existing = reused.then(ConversationId::new_v4);
-            let ReaderOpeningFixture {
-                workflow,
-                store,
-                base,
-                events,
-                observed,
-                position,
-                written,
-                render_uncertain,
-                _notify,
-                ..
-            } = installed_opening_fixture("reconnect-source-handoff-open-first", existing, None);
-            render_uncertain.set(uncertain);
-            let calls = Rc::new(Cell::new(0));
-            let expected_calls = replies.len();
-            let retained_answer = (reason == AttemptReason::NativeOutputUnavailable)
-                .then(|| replies[0].unwrap().split_once("ANSWER: ").unwrap().1);
-            let mut reader = Orchestrator::new(
-                workflow,
-                ScriptedFailure {
-                    replies: replies
-                        .into_iter()
-                        .map(|reply| reply.map(str::to_owned))
-                        .collect(),
-                    observed: observed.clone(),
-                    return_to_source: moved.then_some(position),
-                    calls: calls.clone(),
-                },
-                Ledger::new(store.clone()),
+            let (mut workflow, store, base, events, _notify) = workflow(
+                "reconnect-source-handoff-current-rejected",
+                vec![],
+                Duration::ZERO,
             );
-            if question.is_some() && reason == AttemptReason::ProviderFailure {
-                reader.set_personalization(
-                    crate::config::Personalization {
-                        enabled: true,
-                        text: "Use ordinary wording.".into(),
-                        ..Default::default()
-                    }
-                    .snapshot()
-                    .unwrap(),
-                );
-            }
-            let result = reader.run_iteration();
-            assert_eq!(result.is_err(), returns_error, "{result:?}");
-            assert_eq!(calls.get(), expected_calls);
-            assert_eq!(
-                events
-                    .borrow()
-                    .iter()
-                    .filter(|&&event| event == "insert")
-                    .count(),
-                usize::from(!reused)
-            );
-            let target =
-                ConversationId::parse_str(&std::fs::read_to_string(observed).unwrap()).unwrap();
-            let paths = store.paths.clone();
-            drop(reader);
-            drop(store);
-
-            let ledger = Ledger::new(Arc::new(Store::open(paths).unwrap()));
-            let captures = ledger
-                .store()
-                .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
-                .unwrap();
-            let [entry] = captures.as_slice() else {
-                panic!("expected retained source");
-            };
-            let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
-                panic!("expected Reader capture");
-            };
-            let records = ledger.inspect(capture.conversation, false).unwrap();
-            let turns: Vec<_> = records
-                .iter()
-                .filter_map(|record| match record {
-                    Record::Turn(turn) => Some(turn),
-                    _ => None,
-                })
-                .collect();
-            let (user, reply, failed_turn) = match (turns.as_slice(), retained_answer) {
-                ([user, reply], None) => {
-                    assert_eq!(user.outcome, Outcome::Failed);
-                    (*user, *reply, user.id)
-                }
-                ([user, draft, reply], Some(answer)) => {
-                    assert_eq!(user.outcome, Outcome::Interpreted);
-                    assert_eq!(draft.role, Role::Assistant);
-                    assert_eq!(draft.outcome, Outcome::Failed);
-                    assert_eq!(draft.text.as_deref(), Some(answer));
-                    assert_eq!(draft.exchange, user.exchange);
-                    assert!(!records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
-                        if fact.turn == draft.id && matches!(fact.reason, AttemptReason::OutputPending | AttemptReason::DeviceUncertain | AttemptReason::SubmittedUnverified))));
-                    (*user, *reply, draft.id)
-                }
-                _ => panic!("unexpected exchange for {reason:?}"),
-            };
-            assert_eq!(user.role, Role::User);
-            assert_eq!(user.text.as_deref(), question);
-            assert!(records
-                .iter()
-                .any(|record| matches!(record, Record::OutcomeFact(fact)
-                if fact.turn == failed_turn && fact.reason == reason)));
-            assert_eq!(reply.exchange, user.exchange);
-            assert!(crate::conversation_feedback::is_opened_reply(reply));
-            let message = crate::conversation_feedback::opened_reader_message(&reason);
-            assert_eq!(reply.text.as_deref(), Some(message));
-            let projection = project(
-                &ledger,
-                capture.conversation,
-                &PageOwner {
-                    document: capture.before.document,
-                    page: target,
-                    visit: "test-reopen".into(),
-                    session: "test-reopen".into(),
-                },
-                "",
+            let owner = workflow.resident_source.as_mut().unwrap();
+            let health = workflow.service_health.as_mut().unwrap();
+            owner.begin(released(Instant::now()), health).unwrap();
+            owner.acquire(health).unwrap();
+            owner.deliver(health).unwrap();
+            let runtime = owner.session.as_ref().unwrap().identity();
+            owner.selection = InstalledReaderSelection::fixture_for_output(
+                &base.join("output-profile"),
+                &runtime,
             )
             .unwrap();
-            assert_eq!(projection.exchanges.len(), 1);
-            assert_eq!(
-                projection.exchanges[0].turns[0].text,
-                question.unwrap_or_default()
-            );
-            assert_eq!(projection.exchanges[0].turns[1].text, message);
-            let context = ledger
-                .context(
-                    capture.conversation,
-                    &ContextBudget {
-                        max_text_bytes: 1024,
-                        max_turns: 16,
-                        provider_token_limit: Some(1024),
-                    },
-                    |_| Ok(0),
-                )
+            let ledger = Ledger::new(store.clone());
+            let conversation = ConversationId::new_v4();
+            ledger
+                .create(conversation, ConversationId::new_v4(), 1)
                 .unwrap();
-            let expected_context: Vec<_> = retained_answer.map(|_| user.id).into_iter().collect();
-            assert_eq!(
-                context.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(),
-                expected_context
+            let written = Rc::new(RefCell::new(Vec::new()));
+            let probe = RecognitionProbe {
+                confirmed_source: role == PageUse::ConfirmedNonBuddy,
+                rendered_text: (role == PageUse::RelevantBuddy).then(|| written.clone()),
+                ..RecognitionProbe::default()
+            };
+            workflow.device = Box::new(
+                RefusingBackend::with_resident_releases(vec![]).with_test_output(Box::new(probe)),
             );
-            if moved {
-                assert!(
-                    written.borrow().is_empty(),
-                    "a different foreground page was written"
-                );
-            } else {
-                let expected =
-                    crate::workflow::resident_output::format_reader_feedback(question, message);
-                let heading = if reused {
-                    String::new()
-                } else {
-                    format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
-                };
-                assert_eq!(&*written.borrow(), &[format!("{heading}{expected}")]);
+
+            let result = workflow.place_resident_writer_draft(
+                &ledger,
+                conversation,
+                ResidentOutputText::Plain(&draft),
+                None,
+                &ledger
+                    .expected(crate::storage::Namespace::Conversation, conversation)
+                    .unwrap(),
+            );
+            match role {
+                PageUse::RelevantBuddy => {
+                    result.unwrap();
+                    assert_eq!(written.borrow().as_slice(), std::slice::from_ref(&draft));
+                    assert_ne!(
+                        events.borrow().last(),
+                        Some(&"capture"),
+                        "a backend without diagnostics must not capture the submitted draft"
+                    );
+                }
+                PageUse::ConfirmedNonBuddy => {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "Writer draft saved. Page output is unavailable."
+                    );
+                }
+                _ => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("placement is unresolved")),
             }
-            let paths = ledger.store().paths.clone();
+            assert!(!events.borrow().contains(&"insert"));
+            assert!(resident_client::attempts(&store).unwrap().is_empty());
+            drop(workflow);
             drop(ledger);
-            if reason == AttemptReason::ProviderFailure && question.is_some() && !moved {
-                crate::conversation_maintenance::tests::assert_installed_orphan_cleanup(
-                    paths,
-                    capture.conversation,
-                    capture.before.document,
-                    capture.before.page,
-                    target,
-                    crate::conversation_maintenance::tests::InstalledCleanupCase::Settled,
-                )
-                .unwrap();
-            }
+            drop(store);
             std::fs::remove_dir_all(base).unwrap();
         }
     }
@@ -2802,23 +8430,47 @@ mod tests {
         use crate::workflow::selected_backend::RefusingBackend;
         use remarkable_open_sdk::native_adapter::Rejection;
 
-        for (mode, reply, outcome, reason) in [
+        for (mode, reply, outcome, reason, successor) in [
             (
                 "reconnect-source-handoff-current-rejected",
-                Reply::Rejected(Rejection::ExecutorBeforeMutation),
+                Some(Reply::Rejected(Rejection::ExecutorBeforeMutation)),
                 Outcome::Failed,
                 AttemptReason::NoSuccessor,
+                None,
             ),
             (
                 "reconnect-source-handoff-current-indeterminate",
-                Reply::Indeterminate,
+                Some(Reply::Indeterminate),
                 Outcome::ReconcileRequired,
                 AttemptReason::DeviceUncertain,
+                None,
+            ),
+            (
+                "reconnect-source-handoff-current-rejected",
+                None,
+                Outcome::Failed,
+                AttemptReason::NativeOutputUnavailable,
+                None,
+            ),
+            (
+                "reconnect-source-handoff-text-refusal",
+                None,
+                Outcome::Failed,
+                AttemptReason::NativeOutputUnavailable,
+                Some(false),
+            ),
+            (
+                "reconnect-source-handoff-text-refusal",
+                None,
+                Outcome::ReconcileRequired,
+                AttemptReason::DeviceUncertain,
+                Some(true),
             ),
         ] {
             let (mut workflow, store, base, events, _notify) =
                 workflow(mode, vec![], Duration::ZERO);
             let fixture = Fixture::new();
+            let position = fixture.successor_position();
             let runtime = fixture
                 .start_with_store(store.clone(), mode, Duration::from_secs(5))
                 .unwrap();
@@ -2833,11 +8485,24 @@ mod tests {
                 _fixture: fixture,
                 events: events.clone(),
                 delivery_fault: false,
+                observe_file_change: None,
+                #[cfg(feature = "installed-resident-output")]
+                writer_slot_fault: false,
+                #[cfg(feature = "installed-resident-output")]
+                refinement_slot: None,
+                #[cfg(feature = "installed-resident-output")]
+                writer_slot: None,
             }));
             let source = RecognitionProbe {
                 confirmed_source: true,
+                refuse_new_reader_text: reply.is_none(),
+                successor: successor.map(|interrupt_restore| SuccessorProbe {
+                    position: position.clone(),
+                    interrupt_restore,
+                }),
                 ..RecognitionProbe::default()
             };
+            let conversation = source.conversation.clone();
             workflow.device = Box::new(
                 RefusingBackend::with_resident_releases(vec![released(Instant::now())])
                     .with_test_output(Box::new(source)),
@@ -2854,7 +8519,12 @@ mod tests {
             let ledger = Ledger::new(store.clone());
             let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
             let result = reader.run_iteration();
-            if reply == Reply::Indeterminate {
+            if successor == Some(true) {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("navigation interrupted"));
+            } else if reply == Some(Reply::Indeterminate) {
                 assert!(result.unwrap_err().to_string().contains("Indeterminate"));
             } else {
                 result.unwrap();
@@ -2862,12 +8532,30 @@ mod tests {
             assert_eq!(calls.get(), 2);
             assert_eq!(
                 events.borrow().iter().filter(|e| **e == "insert").count(),
-                1
+                usize::from(reply.is_some())
             );
             let attempts = resident_client::attempts(&store).unwrap();
-            assert_eq!(attempts.len(), 1);
-            assert_eq!(attempts[0].reply.as_ref(), Some(&reply));
-            let records = ledger.inspect(attempts[0].conversation, false).unwrap();
+            let conversation = conversation.get().unwrap();
+            if let Some(reply) = reply {
+                assert_eq!(attempts.len(), 1);
+                assert_eq!(attempts[0].conversation, conversation);
+                assert_eq!(attempts[0].reply.as_ref(), Some(&reply));
+            } else {
+                assert!(attempts.is_empty());
+                assert!(!store
+                    .paths
+                    .data
+                    .join("native-insertion-attempts-v1.json")
+                    .exists());
+            }
+            let records = ledger.inspect(conversation, false).unwrap();
+            if let Some(interrupted) = successor {
+                assert_eq!(position.exists(), interrupted);
+                assert!(records.iter().any(|record| matches!(
+                    record,
+                    Record::OutcomeFact(fact) if fact.reason == AttemptReason::OutputPending
+                )));
+            }
             let answer = records
                 .iter()
                 .find_map(|record| match record {
@@ -3015,7 +8703,7 @@ mod tests {
                     question: "What is the answer to this?",
                     answer: "4",
                     center: crate::analysis::SelectionCenter::from_pixels(0.0, 0.0, 1, 1).unwrap(),
-                    subject: None,
+                    about: None,
                 }
             };
 
@@ -3034,13 +8722,15 @@ mod tests {
                 )
                 .unwrap();
 
+            // Acquisition retired its socket, so output must reconnect before
+            // observing the unchanged source on the same owned peer.
             if case == Prior::ExactEarlierBoot {
                 assert_eq!(outcome, ResidentOutputOutcome::InsertionRefused);
                 assert_eq!(
                     &*events.borrow(),
                     &["reconnect", "observe", "capture", "observe", "insert"]
                 );
-                assert_eq!(backend.conversation, Some(next));
+                assert_eq!(backend.conversation.get(), Some(next));
                 assert_eq!(effects, 1);
                 let old: serde_json::Value =
                     serde_json::from_slice(&original_journal.unwrap()).unwrap();
@@ -3067,11 +8757,11 @@ mod tests {
                 assert_eq!(effects, 0, "{case:?}");
                 if let Some(bytes) = original_journal {
                     assert_eq!(&*events.borrow(), &["reconnect", "observe"], "{case:?}");
-                    assert_eq!(backend.conversation, None);
+                    assert_eq!(backend.conversation.get(), None);
                     assert_eq!(std::fs::read(&journal).unwrap(), bytes);
                 } else {
                     assert_eq!(&*events.borrow(), &["reconnect", "observe", "capture"]);
-                    assert_eq!(backend.conversation, Some(next));
+                    assert_eq!(backend.conversation.get(), Some(next));
                     assert!(!journal.exists());
                 }
             }
@@ -3087,6 +8777,7 @@ mod tests {
     #[cfg(feature = "installed-resident-output")]
     #[test]
     fn reader_checks_original_insert_loss_before_paying_for_a_different_notebook() {
+        use crate::conversation::AttemptReason;
         use remarkable_open_sdk::{native_adapter::Rejection, PageKey};
 
         for (mode, prior_reply, blocked) in [
@@ -3162,6 +8853,13 @@ mod tests {
                 _fixture: fixture,
                 events: events.clone(),
                 delivery_fault: false,
+                observe_file_change: None,
+                #[cfg(feature = "installed-resident-output")]
+                writer_slot_fault: false,
+                #[cfg(feature = "installed-resident-output")]
+                refinement_slot: None,
+                #[cfg(feature = "installed-resident-output")]
+                writer_slot: None,
             }));
             owner.reconnect = true;
             let calls = Rc::new(Cell::new(0));
@@ -3173,6 +8871,7 @@ mod tests {
                 kill_pid: None,
                 selection_subject: None,
             };
+            let ledger = Ledger::new(store.clone());
             let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
             let result = reader.run_iteration();
             if blocked {
@@ -3182,21 +8881,35 @@ mod tests {
                     .contains(&original.0.to_string()));
                 assert_eq!(calls.get(), 0);
             } else {
-                assert!(result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("installed Reader output absent"));
-                assert_eq!(calls.get(), 0);
+                result.unwrap();
+                assert_eq!(calls.get(), 1);
             }
             assert_eq!(&*events.borrow(), &["reconnect", "observe", "capture"]);
             assert_eq!(std::fs::read(&journal).unwrap(), bytes);
             let entries = store
                 .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
                 .unwrap();
-            assert!(
-                entries.is_empty(),
-                "refused opening staged provider evidence"
+            assert_eq!(entries.len(), 1);
+            let Record::ResidentCapture(capture) =
+                serde_json::from_value(entries[0].payload.clone()).unwrap()
+            else {
+                panic!("expected the second notebook capture");
+            };
+            assert_ne!(
+                capture.before.document.as_bytes(),
+                source.document.as_bytes()
             );
+            assert_ne!(capture.conversation, prior);
+            let turns = ledger.inspect(capture.conversation, false).unwrap();
+            let reason = if blocked {
+                AttemptReason::NativeOutputUnavailable
+            } else {
+                AttemptReason::NoSelection
+            };
+            assert!(turns.iter().any(|r| matches!(r, Record::OutcomeFact(f) if f.outcome == Outcome::Failed && f.reason == reason)));
+            assert!(!turns.iter().any(
+                |r| matches!(r, Record::Turn(t) if t.role == crate::conversation::Role::Assistant)
+            ));
             if blocked {
                 let saved_heads = || {
                     store
@@ -3229,6 +8942,7 @@ mod tests {
                 );
             }
             drop(reader);
+            drop(ledger);
             drop(store);
             std::fs::remove_dir_all(base).unwrap();
         }
@@ -3379,14 +9093,14 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
-    fn selected_workflow_canceled_request_then_new_release_reconnects_same_child_without_reactivation(
-    ) {
+    fn selected_service_finalization_allows_new_release_after_clean_cancellation() {
         use crate::device::interaction::Interaction;
         let mut polls = (0..5).map(|_| Ok(vec![])).collect::<Vec<_>>();
         polls.push(Ok(vec![Interaction::Invalidated]));
         polls.extend((0..4096).map(|_| Ok(vec![])));
         let first = ReleasedReaderInput {
             released_at: Instant::now(),
+            released_boot_second: Some(120),
             gesture: ResidentGesture::Reader,
             input: RequestInput::scripted(polls),
         };
@@ -3408,7 +9122,7 @@ mod tests {
         assert!(workflow.acquire_reader_evidence().is_err());
         assert!(workflow.input_failed());
         assert!(!workflow.runtime_failed());
-        assert!(workflow.finish_request().is_err());
+        crate::workflow::selected_resident_reader::finish_selected_request(&mut workflow).unwrap();
         workflow.wait_for_reader().unwrap();
         let acquisition = workflow.acquire_reader_evidence().unwrap();
         let ledger = Ledger::new(store.clone());
@@ -3417,7 +9131,7 @@ mod tests {
         let images = attempt.images(&ledger).unwrap();
         assert_eq!(images.len(), 4);
         workflow.deliver_reader_acquisition().unwrap();
-        workflow.finish_request().unwrap();
+        crate::workflow::selected_resident_reader::finish_selected_request(&mut workflow).unwrap();
         assert_eq!(
             workflow
                 .resident_source
@@ -3448,6 +9162,28 @@ mod tests {
         drop(ledger);
         drop(workflow);
         drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn selected_service_finalization_stops_when_input_is_lost_during_cleanup() {
+        let (mut workflow, store, base, _, _notify) = workflow(
+            "reconnect-source-handoff",
+            vec![released(Instant::now())],
+            Duration::ZERO,
+        );
+        workflow.wait_for_reader().unwrap();
+        assert!(!workflow.runtime_failed());
+        workflow.resident_source.as_mut().unwrap().input = Some(RequestInput::scripted(vec![Err(
+            anyhow::anyhow!("fixture input lost"),
+        )]));
+        let error =
+            crate::workflow::selected_resident_reader::finish_selected_request(&mut workflow)
+                .unwrap_err();
+        assert!(!error.is::<FinalizedCancellation>());
+        assert!(workflow.runtime_failed());
+        assert!(workflow.resident_source.as_ref().unwrap().input.is_none());
+        drop((workflow, store));
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]

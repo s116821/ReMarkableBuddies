@@ -4,7 +4,8 @@ pub(crate) mod images;
 pub mod memory;
 use super::{
     resolution::{self, SourceDirective},
-    ContextBudget, ContextRefusal, Ledger, Mode, Outcome, Record, Role, Turn, TurnRange,
+    unconfirmed_reader_turns, BindingReceipt, ContextBudget, ContextPurpose, ContextRefusal,
+    ContextView, Ledger, Mode, Outcome, Record, Role, Turn, TurnRange,
 };
 use crate::{
     retrieval::{IndexKey, Provider, Retrieved},
@@ -13,7 +14,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::{self, Write},
 };
@@ -32,8 +33,11 @@ pub(crate) struct ModelHistoryTurn<'a> {
     sequence: u64,
     role: &'a Role,
     mode: &'a Mode,
+    #[serde(serialize_with = "serialize_model_outcome")]
     outcome: &'a Outcome,
     text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<&'static str>,
     sources: &'a [Uuid],
     correction_of: Option<Uuid>,
     created_ms: u64,
@@ -41,7 +45,24 @@ pub(crate) struct ModelHistoryTurn<'a> {
     completion: (),
 }
 
+fn serialize_model_outcome<S: serde::Serializer>(
+    outcome: &Outcome,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match outcome {
+        Outcome::AwaitingPage { .. } => serializer.serialize_str("awaiting-page"),
+        _ => outcome.serialize(serializer),
+    }
+}
+
 pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
+    model_history_with_input(turns, &BTreeSet::new())
+}
+
+pub(crate) fn model_history_with_input<'a>(
+    turns: &'a [Turn],
+    handwritten: &BTreeSet<Uuid>,
+) -> Vec<ModelHistoryTurn<'a>> {
     turns
         .iter()
         .map(|turn| ModelHistoryTurn {
@@ -53,6 +74,7 @@ pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
             mode: &turn.mode,
             outcome: &turn.outcome,
             text: turn.text.as_deref(),
+            input: handwritten.contains(&turn.id).then_some("handwriting"),
             sources: &turn.sources,
             correction_of: turn.correction_of,
             created_ms: turn.created_ms,
@@ -63,10 +85,32 @@ pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
         .collect()
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl ContextView {
+    pub(crate) fn reader_history_prompt(&self) -> Result<Option<String>> {
+        if self.turns.is_empty() {
+            return Ok(None);
+        }
+        let transcript =
+            serde_json::to_string(&model_history_with_input(&self.turns, &self.handwritten))?;
+        ensure!(
+            transcript.len() <= 64 * 1024,
+            "Reader transcript exceeds bound"
+        );
+        Ok(Some(format!(
+            "Previous turns are conversation context only. Use the current request and source as authority. A history turn marked as handwriting is a transcription. Give an explicit user correction priority over an earlier reply or transcription. A generated, awaiting-page, or reconcile-required Reader reply has unconfirmed delivery. Use its text without assuming it was shown.\nPRIOR_CONVERSATION: {transcript}"
+        )))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum RequestSource {
     /// Explicit caller declaration, not an inferred blank-page observation.
     NoDocument,
+    CapturedPage {
+        origin_turn: Uuid,
+        source_record: Uuid,
+    },
     Original {
         origin_turn: Uuid,
         source_record: Uuid,
@@ -89,11 +133,51 @@ pub struct ReceivingBudget {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum SourceAssociation {
     NoDocument,
+    CapturedPage {
+        origin_turn: Uuid,
+        source_record: Box<Record>,
+    },
     Original {
         origin_turn: Uuid,
         source_record: Box<Record>,
         expected: IndexKey,
     },
+}
+
+impl SourceAssociation {
+    pub(super) fn source_record(&self) -> Option<&Record> {
+        match self {
+            Self::NoDocument => None,
+            Self::CapturedPage { source_record, .. } | Self::Original { source_record, .. } => {
+                Some(source_record)
+            }
+        }
+    }
+
+    pub(super) fn request_source(&self) -> Result<RequestSource> {
+        let record_id = |record: &Record| -> Result<Uuid> {
+            source_id(record).ok_or_else(|| ReceivingRefusal::OriginalUnavailable.into())
+        };
+        Ok(match self {
+            Self::NoDocument => RequestSource::NoDocument,
+            Self::CapturedPage {
+                origin_turn,
+                source_record,
+            } => RequestSource::CapturedPage {
+                origin_turn: *origin_turn,
+                source_record: record_id(source_record)?,
+            },
+            Self::Original {
+                origin_turn,
+                source_record,
+                expected,
+            } => RequestSource::Original {
+                origin_turn: *origin_turn,
+                source_record: record_id(source_record)?,
+                expected: expected.clone(),
+            },
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,6 +220,12 @@ impl fmt::Display for ReceivingRefusal {
 }
 impl std::error::Error for ReceivingRefusal {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowupMedia {
+    All,
+    BoundPage,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Frame {
@@ -156,13 +246,205 @@ pub(super) fn recorded_source(json: &str) -> Result<SourceAssociation> {
     Ok(serde_json::from_str::<Frame>(json)?.source)
 }
 
-#[derive(Debug)]
 pub struct FrozenRequestContext {
     frame: Frame,
+    media_view: Option<ContextView>,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) handwritten: BTreeSet<Uuid>,
     encoded: String,
     tokens: usize,
 }
+
+/// Derive origins from the already admitted snapshot, independently of the
+/// images selected for this particular model call.
+pub(crate) fn handwritten_inputs(turns: &[Turn], records: &[Record]) -> BTreeSet<Uuid> {
+    let capture = input_capture(records);
+    turns
+        .iter()
+        .filter_map(|turn| capture(turn).map(|_| turn.id))
+        .collect()
+}
+
+/// A displayed note and its source instruction have different text. Confirm
+/// only the original request, paired with its actual retained editor image.
+pub(crate) fn original_handwriting<'a>(
+    question: &Turn,
+    records: impl IntoIterator<Item = &'a Record>,
+) -> Result<&'a super::ResidentCaptureHistory> {
+    match input_capture(records)(question) {
+        Some(Record::ResidentCapture(capture)) => Ok(capture),
+        _ => anyhow::bail!("Original handwritten request unavailable"),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn correction_stage(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Reader => "reader-handwriting-correction",
+        Mode::Writer => "writer-handwriting-correction",
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn corrected_request(
+    question: &Turn,
+    message: &Turn,
+    misread: &str,
+    intended: &str,
+) -> Result<String> {
+    use anyhow::Context;
+    super::SubmittedUser::require_reader(message)?;
+    ensure!(
+        question.role == Role::User
+            && question.outcome == Outcome::Interpreted
+            && question.conversation == message.conversation
+            && question.sequence < message.sequence,
+        "Not an earlier request in this conversation"
+    );
+    let text = message.text.as_deref().context("Missing clarification")?;
+    ensure!(
+        !misread.trim().is_empty()
+            && !intended.trim().is_empty()
+            && misread != intended
+            && text.contains(intended),
+        "Missing corrected wording in the submitted message"
+    );
+    let transcription = question.text.as_deref().context("Missing transcription")?;
+    let start = transcription
+        .find(misread)
+        .context("Original words absent")?;
+    ensure!(
+        transcription.rfind(misread) == Some(start),
+        "Ambiguous correction"
+    );
+    Ok(transcription.replacen(misread, intended, 1))
+}
+
+fn input_capture<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+) -> impl Fn(&Turn) -> Option<&'a Record> {
+    let mut sources = BTreeMap::new();
+    let mut prepared = BTreeMap::new();
+    for record in records {
+        let id = match record {
+            Record::Turn(t)
+                if t.role == Role::User
+                    && t.mode == Mode::Writer
+                    && t.outcome == Outcome::Prepared
+                    && t.text.is_none() =>
+            {
+                prepared.insert(t.id, t);
+                continue;
+            }
+            Record::ResidentCapture(c) => c.id,
+            Record::Source(s) => s.id,
+            Record::NormalizedText(s) => s.id,
+            Record::ArchivedNormalizedSource(s) => s.id,
+            _ => continue,
+        };
+        sources.insert(id, record);
+    }
+    move |turn| {
+        if turn.role != Role::User || turn.outcome != Outcome::Interpreted {
+            return None;
+        }
+        let source = *sources.get(turn.sources.first()?)?;
+        let owns_ink = match turn.mode {
+            Mode::Reader => match source {
+                Record::ResidentCapture(c) => c.owns_reader_question(turn),
+                Record::Source(image) => {
+                    turn.id != crate::writer::stage(turn.exchange, "composer-user")
+                        && turn.sources == [image.id]
+                        && turn.text.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        && stock_question_image(image, turn)
+                }
+                _ => false,
+            },
+            Mode::Writer => return handwritten_writer(turn, source, &sources, &prepared),
+        };
+        owns_ink.then_some(source)
+    }
+}
+
+fn handwritten_writer<'a>(
+    turn: &Turn,
+    source: &'a Record,
+    sources: &BTreeMap<Uuid, &'a Record>,
+    prepared: &BTreeMap<Uuid, &Turn>,
+) -> Option<&'a Record> {
+    let stage = |name| crate::writer::stage(turn.exchange, name);
+    let user = stage("user");
+    let owner = stage("source-capture");
+    if (turn.id != user && turn.id != owner)
+        || turn.text.as_deref().is_none_or(|s| s.trim().is_empty())
+        || turn.correction_of.is_some()
+    {
+        return None;
+    }
+
+    let capture = |record: &Record| match record {
+        Record::ResidentCapture(c) if c.conversation == turn.conversation => {
+            Some((c.id, c.turn, c.before.document))
+        }
+        Record::Source(s)
+            if s.conversation == turn.conversation
+                && s.purpose == "writer-saved-source"
+                && s.ordinal == 0
+                && s.parent.is_none()
+                && s.crop.is_none()
+                && s.observation.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
+                && s.observation.capability_revision == super::settlement::STOCK_READER_ORIGIN =>
+        {
+            Some((s.id, s.turn, s.observation.document))
+        }
+        _ => None,
+    };
+    let ordinary = stage("source-evidence");
+    if let Some((id, original, _)) = capture(source) {
+        return (original == turn.id
+            && (id == ordinary || (original == user && id == stage("fresh-capture"))))
+        .then_some(source);
+    }
+
+    // Ordinary page and notebook drafts store the capture on a separate
+    // preparation turn. The interpreted request owns the normalized source.
+    if turn.id != user || turn.sources.len() != 1 {
+        return None;
+    }
+    let document = match source {
+        Record::NormalizedText(s) if s.turn == user && s.conversation == turn.conversation => {
+            s.document.document
+        }
+        Record::ArchivedNormalizedSource(s)
+            if s.turn == user && s.conversation == turn.conversation =>
+        {
+            s.document
+        }
+        _ => return None,
+    };
+    let t = prepared.get(&owner)?;
+    let image = *sources.get(&ordinary)?;
+    (t.exchange == turn.exchange
+        && t.conversation == turn.conversation
+        && t.sources == [ordinary]
+        && capture(image) == Some((ordinary, owner, document)))
+    .then_some(image)
+}
+
+impl fmt::Debug for FrozenRequestContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrozenRequestContext")
+            .field("frame", &self.frame)
+            .field("tokens", &self.tokens)
+            .finish_non_exhaustive()
+    }
+}
 impl FrozenRequestContext {
+    pub(crate) fn media_view(&self) -> Result<&ContextView> {
+        self.media_view
+            .as_ref()
+            .ok_or_else(|| ReceivingRefusal::InvalidHistory.into())
+    }
     pub fn request(&self) -> &Turn {
         &self.frame.request
     }
@@ -237,6 +519,7 @@ pub(super) fn validate_historical(
     request_turn: Uuid,
     budget: &ReceivingBudget,
     records: &[Record],
+    binding: Option<&BindingReceipt>,
 ) -> Result<Vec<Media>> {
     validate_budget(budget)?;
     let mut frame: Frame = serde_json::from_str(json)?;
@@ -273,28 +556,48 @@ pub(super) fn validate_historical(
             ReceivingRefusal::InvalidSelection
         );
     }
-    let choice = match &frame.source {
-        SourceAssociation::NoDocument => RequestSource::NoDocument,
-        SourceAssociation::Original {
-            origin_turn,
-            source_record,
-            expected,
-        } => RequestSource::Original {
-            origin_turn: *origin_turn,
-            source_record: source_id(source_record).ok_or(ReceivingRefusal::OriginalUnavailable)?,
-            expected: expected.clone(),
-        },
-    };
+    let allow_notebook = matches!(
+        &frame.source,
+        SourceAssociation::Original { source_record, .. }
+            if matches!(source_record.as_ref(), Record::ArchivedNormalizedSource(_))
+    );
+    let choice = frame.source.request_source()?;
     ensure!(
-        original(records, request, choice, budget.max_encoded_bytes)? == frame.source,
+        original(
+            records,
+            request,
+            choice,
+            budget.max_encoded_bytes,
+            allow_notebook
+        )? == frame.source,
         ReceivingRefusal::AssociationMismatch
     );
-    let mut view = Ledger::context_records(
+    if let Some(binding) = binding {
+        ensure!(
+            matches!(&frame.source, SourceAssociation::CapturedPage { origin_turn, source_record }
+            if *origin_turn == request_turn && match source_record.as_ref() {
+                Record::ResidentCapture(capture) =>
+                    capture.correspondence.expected.document == binding.source.document
+                        && capture.correspondence.expected.page == binding.source.page
+                        && binding.observed_document == binding.source.document
+                        && binding.observed_page != binding.source.page,
+                Record::Source(image) => stock_captured_page_matches(image, request, binding),
+                _ => false,
+            }),
+            ReceivingRefusal::AssociationMismatch
+        );
+    }
+    let pending = binding.map(|binding| unconfirmed_reader_turns(records, binding));
+    let purpose = binding.map_or(ContextPurpose::Model, |binding| {
+        ContextPurpose::BoundReader(binding, pending.as_ref(), None)
+    });
+    let mut view = Ledger::context_records_for(
         records.to_vec(),
         frame.selection,
         &budget.context,
         None,
         |m| !frame.missing_media.contains(m),
+        purpose,
     )?;
     ensure!(
         view.turns.last() == Some(request),
@@ -311,7 +614,7 @@ pub(super) fn validate_historical(
         .chain(std::iter::once(request))
         .flat_map(|t| t.sources.iter().copied())
         .collect::<BTreeSet<_>>();
-    if let SourceAssociation::Original { source_record, .. } = &frame.source {
+    if let Some(source_record) = frame.source.source_record() {
         source_ids.insert(source_id(source_record).ok_or(ReceivingRefusal::OriginalUnavailable)?);
     }
     let supplied = records
@@ -328,6 +631,7 @@ pub(super) fn validate_historical(
             Record::LegacyCapture(s) => (s.conversation, s.turn),
             Record::DevelopmentCapture(s) => (s.conversation, s.turn),
             Record::ResidentCapture(s) => (s.conversation, s.turn),
+            Record::ArchivedNormalizedSource(s) => (s.conversation, s.turn),
             _ => unreachable!(),
         };
         ensure!(owner == conversation && records.iter().any(|r| matches!(r, Record::Turn(t) if t.id == turn && t.sources.contains(&source_id(record).unwrap()))), "foreign historical source");
@@ -337,7 +641,7 @@ pub(super) fn validate_historical(
             }
         }
     }
-    if let SourceAssociation::Original { source_record, .. } = &frame.source {
+    if let Some(source_record) = frame.source.source_record() {
         for m in source_media(source_record)? {
             if frame.missing_media.contains(&m) && !view.missing_media.contains(&m) {
                 view.missing_media.push(m);
@@ -351,8 +655,15 @@ pub(super) fn validate_historical(
     let retrieval = frame.retrieval.take();
     let base = encoded(&frame, budget.max_encoded_bytes)?;
     match (&frame.source, retrieval) {
-        (SourceAssociation::NoDocument, None) => {}
-        (SourceAssociation::Original { expected, .. }, Some(result)) => {
+        (SourceAssociation::NoDocument | SourceAssociation::CapturedPage { .. }, None) => {}
+        (
+            SourceAssociation::Original {
+                expected,
+                source_record,
+                ..
+            },
+            Some(result),
+        ) => {
             let text = request
                 .text
                 .as_deref()
@@ -373,6 +684,7 @@ pub(super) fn validate_historical(
                 .min(budget.max_passage_bytes);
             ensure!(room >= 512, ReceivingRefusal::EncodedLimit);
             validate_retrieval(&result, expected, budget.max_passages, room)?;
+            validate_notebook_locators(source_record, &result)?;
         }
         _ => return Err(ReceivingRefusal::InvalidRetrieval.into()),
     }
@@ -408,7 +720,7 @@ fn validate_key(key: &IndexKey) -> Result<()> {
 }
 pub(super) fn source_id(record: &Record) -> Option<Uuid> {
     match record {
-        Record::ArchivedNormalizedSource(_) => None, // Host archive, not native source admission.
+        Record::ArchivedNormalizedSource(source) => Some(source.id),
         Record::Source(source) => Some(source.id),
         Record::Capture(source) => Some(source.id),
         Record::LegacyCapture(source) => Some(source.id),
@@ -419,7 +731,7 @@ pub(super) fn source_id(record: &Record) -> Option<Uuid> {
 }
 pub(super) fn source_media(record: &Record) -> Result<Vec<Media>> {
     match record {
-        Record::ArchivedNormalizedSource(_) => Err(ReceivingRefusal::OriginalUnavailable.into()),
+        Record::ArchivedNormalizedSource(source) => Ok(vec![source.media.clone()]),
         Record::Source(source) => Ok(std::iter::once(source.image.clone())
             .chain(source.parent.clone())
             .collect()),
@@ -430,21 +742,76 @@ pub(super) fn source_media(record: &Record) -> Result<Vec<Media>> {
         _ => Err(ReceivingRefusal::OriginalUnavailable.into()),
     }
 }
+pub(super) fn stock_captured_page_matches(
+    image: &super::ImageUse,
+    request: &Turn,
+    binding: &BindingReceipt,
+) -> bool {
+    let origin = super::settlement::STOCK_READER_ORIGIN;
+    let observation = &image.observation;
+    stock_question_image(image, request)
+        && binding.conversation == request.conversation
+        && binding.evidence_origin == origin
+        && binding.source.evidence_procedure == origin
+        && binding.source.capability_revision == origin
+        && binding.acquisition.is_inserted()
+        && observation.document == binding.source.document
+        && observation.page == binding.source.page
+        && binding.observed_document == observation.document
+        && binding.observed_page != observation.page
+}
+
+fn stock_question_image(image: &super::ImageUse, request: &Turn) -> bool {
+    let origin = super::settlement::STOCK_READER_ORIGIN;
+    let observation = &image.observation;
+    request.mode == Mode::Reader
+        && request.role == Role::User
+        && request.sources.contains(&image.id)
+        && image.turn == request.id
+        && image.conversation == request.conversation
+        && observation.evidence_procedure == origin
+        && observation.capability_revision == origin
+        && observation
+            .content_revision
+            .as_deref()
+            .is_some_and(valid_digest)
+        && observation
+            .order_revision
+            .as_deref()
+            .is_some_and(valid_digest)
+        && image.purpose == "reader-saved-source"
+        && image.ordinal == 0
+        && image.parent.is_none()
+        && image.parent_dimensions.is_none()
+        && image.crop.is_none()
+        && image.target.is_none()
+        && image.width == 1404
+        && image.height == 1872
+        && image.image.media_type == "image/png"
+}
+
 pub(super) fn original(
     records: &[Record],
     request: &Turn,
     choice: RequestSource,
     cap: usize,
+    allow_notebook: bool,
 ) -> Result<SourceAssociation> {
-    let RequestSource::Original {
-        origin_turn,
-        source_record,
-        expected,
-    } = choice
-    else {
-        return Ok(SourceAssociation::NoDocument);
+    let (origin_turn, source_record, expected) = match choice {
+        RequestSource::NoDocument => return Ok(SourceAssociation::NoDocument),
+        RequestSource::CapturedPage {
+            origin_turn,
+            source_record,
+        } => (origin_turn, source_record, None),
+        RequestSource::Original {
+            origin_turn,
+            source_record,
+            expected,
+        } => {
+            validate_key(&expected)?;
+            (origin_turn, source_record, Some(expected))
+        }
     };
-    validate_key(&expected)?;
     let origin = records
         .iter()
         .find_map(|record| match record {
@@ -463,6 +830,38 @@ pub(super) fn original(
         .iter()
         .find(|record| source_id(record) == Some(source_record))
         .ok_or(ReceivingRefusal::OriginalUnavailable)?;
+    let Some(expected) = expected else {
+        match record {
+            Record::ResidentCapture(capture) => {
+                capture.validate()?;
+                ensure!(
+                    capture.conversation == request.conversation && capture.turn == origin.id,
+                    ReceivingRefusal::AssociationMismatch
+                );
+            }
+            Record::Source(image) => {
+                let bound = records.iter().find_map(|record| match record {
+                    Record::Root(root) if root.id == request.conversation => root.binding,
+                    _ => None,
+                });
+                ensure!(
+                    records.iter().any(|record| matches!(record,
+                        Record::Binding(binding) if Some(binding.id) == bound
+                        && binding.id == Ledger::binding_id(binding.receipt.observed_document, binding.receipt.observed_page)
+                        && binding.conversation == request.conversation
+                        && stock_captured_page_matches(image, request, &binding.receipt)
+                    )),
+                    ReceivingRefusal::AssociationMismatch
+                );
+            }
+            _ => return Err(ReceivingRefusal::OriginalUnavailable.into()),
+        }
+        encoded(record, cap)?;
+        return Ok(SourceAssociation::CapturedPage {
+            origin_turn,
+            source_record: Box::new(record.clone()),
+        });
+    };
     let (conversation, turn, document) = match record {
         Record::Source(source) => (
             source.conversation,
@@ -476,6 +875,16 @@ pub(super) fn original(
         ),
         Record::ResidentCapture(source) => {
             (source.conversation, source.turn, source.before.document)
+        }
+        Record::ArchivedNormalizedSource(source) if allow_notebook => {
+            source.validate()?;
+            ensure!(
+                source.format == crate::retrieval::SourceFormat::Notebook
+                    && source.selection == super::TextScope::SuppliedNotebook
+                    && notebook_key_matches(source, &expected),
+                ReceivingRefusal::AssociationMismatch
+            );
+            (source.conversation, source.turn, source.document)
         }
         Record::DevelopmentCapture(source) => {
             let label = &source.expected_binding.document_id;
@@ -499,6 +908,30 @@ pub(super) fn original(
         source_record: Box::new(record.clone()),
         expected,
     })
+}
+
+fn validate_notebook_locators(source: &Record, result: &Retrieved) -> Result<()> {
+    if matches!(source, Record::ArchivedNormalizedSource(_)) {
+        ensure!(
+            result
+                .passages
+                .iter()
+                .all(|passage| passage.page.is_some() && passage.section.is_none()),
+            ReceivingRefusal::InvalidRetrieval
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn notebook_key_matches(
+    source: &super::ArchivedNormalizedSource,
+    key: &IndexKey,
+) -> bool {
+    key.document == source.document
+        && key.format == source.format
+        && key.source_sha256 == source.source_sha256
+        && key.extractor_revision == source.extractor_revision
+        && key.normalized_sha256 == source.units_sha256
 }
 
 pub(super) fn validate_retrieval(
@@ -597,7 +1030,14 @@ impl Ledger {
         let records = self
             .inspect(conversation, false)
             .map_err(|_| ReceivingRefusal::InvalidHistory)?;
-        let source = resolution::for_frame(&records, conversation, request_turn, directive)?;
+        let source = resolution::for_frame(
+            &records,
+            conversation,
+            request_turn,
+            directive,
+            false,
+            false,
+        )?;
         self.assemble_request_context(
             conversation,
             request_turn,
@@ -620,6 +1060,264 @@ impl Ledger {
         retrieval: Option<&dyn Provider>,
         token_count: impl Fn(&str) -> Result<usize>,
         records: Vec<Record>,
+    ) -> Result<FrozenRequestContext> {
+        self.assemble_ordinary_request_context(
+            conversation,
+            request_turn,
+            selection,
+            source,
+            budget,
+            retrieval,
+            token_count,
+            records,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn assemble_ordinary_request_context(
+        &self,
+        conversation: Uuid,
+        request_turn: Uuid,
+        selection: Option<TurnRange>,
+        source: RequestSource,
+        budget: ReceivingBudget,
+        retrieval: Option<&dyn Provider>,
+        token_count: impl Fn(&str) -> Result<usize>,
+        records: Vec<Record>,
+        followup_media: Option<FollowupMedia>,
+        verified_notebook: Option<&Media>,
+        binding: Option<&BindingReceipt>,
+    ) -> Result<FrozenRequestContext> {
+        let bound_page = followup_media == Some(FollowupMedia::BoundPage);
+        let bound_media = if bound_page {
+            match &source {
+                RequestSource::NoDocument => Vec::new(),
+                RequestSource::CapturedPage { source_record, .. } => {
+                    let record = records
+                        .iter()
+                        .find(|record| source_id(record) == Some(*source_record))
+                        .ok_or(ReceivingRefusal::OriginalUnavailable)?;
+                    source_media(record)?
+                }
+                RequestSource::Original { .. } => {
+                    return Err(ReceivingRefusal::AssociationMismatch.into());
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let mut context = Self::assemble_request_data(
+            conversation,
+            request_turn,
+            selection,
+            source,
+            budget,
+            retrieval,
+            token_count,
+            records,
+            "ordinary-historical",
+            followup_media == Some(FollowupMedia::All),
+            verified_notebook.is_some(),
+            binding,
+            None,
+            |media| {
+                // Keep the existing historical frame for replay. Its
+                // missing-media list records failures only within the
+                // media this answer actually needs to open.
+                (bound_page && !bound_media.contains(media))
+                    || verified_notebook == Some(media)
+                    || self
+                        .store
+                        .open_object(&ObjectRef {
+                            sha256: media.sha256.clone(),
+                            bytes: media.bytes,
+                        })
+                        .is_ok()
+            },
+        )?;
+        if let Some(view) = context.media_view.as_mut() {
+            // The target uses are frozen with the frame. Resolve only their
+            // exact historical objects, as the ordinary image path does.
+            self.complete_target_view(view)?;
+        }
+        Ok(context)
+    }
+
+    /// Only the live Attempt can construct this admitted data view. It carries
+    /// no authority to submit a model request or publish a result.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn selected_researched_context(
+        admitted: &crate::workflow::ResearchContext,
+        budget: ReceivingBudget,
+        retrieval: &dyn Provider,
+        token_count: impl Fn(&str) -> Result<usize>,
+    ) -> Result<FrozenRequestContext> {
+        Self::assemble_request_data(
+            admitted.conversation(),
+            admitted.request_turn(),
+            None,
+            RequestSource::Original {
+                origin_turn: admitted.request_turn(),
+                source_record: admitted.capture(),
+                expected: admitted.index_key().clone(),
+            },
+            budget,
+            Some(retrieval),
+            token_count,
+            admitted.records().to_vec(),
+            "selected-historical",
+            false,
+            false,
+            None,
+            None,
+            |media| admitted.media_available(media),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn stock_research_range(
+        records: &[Record],
+        binding: &BindingReceipt,
+        request: &Turn,
+        budget: &ContextBudget,
+    ) -> Result<TurnRange> {
+        Self::bound_reader_range(records, binding, request, budget, None)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn bound_reader_range(
+        records: &[Record],
+        binding: &BindingReceipt,
+        request: &Turn,
+        budget: &ContextBudget,
+        reviewed_draft: Option<&Turn>,
+    ) -> Result<TurnRange> {
+        use anyhow::Context;
+
+        let pending = unconfirmed_reader_turns(records, binding);
+        let purpose = ContextPurpose::BoundReader(binding, Some(&pending), reviewed_draft);
+        let turns = Self::recent_context_turns(records, purpose, budget, |turns| {
+            Ok(turns
+                .iter()
+                .filter_map(|turn| turn.text.as_deref())
+                .map(str::len)
+                .sum())
+        })?;
+        ensure!(
+            turns.last() == Some(request),
+            "Stock Reader research turn changed"
+        );
+        Ok(TurnRange {
+            start: turns
+                .first()
+                .context("Stock Reader research history absent")?
+                .sequence,
+            end_exclusive: request
+                .sequence
+                .checked_add(1)
+                .context("Stock Reader history overflow")?,
+        })
+    }
+
+    /// The selected stock source is a saved page capture. This supplies no
+    /// document index and does not give the frozen data view dispatch authority.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn selected_stock_research_context(
+        request: &Turn,
+        capture: Uuid,
+        binding: &BindingReceipt,
+        records: Vec<Record>,
+        media: &[crate::storage::ObjectRef],
+    ) -> Result<FrozenRequestContext> {
+        Self::selected_bound_reader_context(
+            request,
+            RequestSource::CapturedPage {
+                origin_turn: request.id,
+                source_record: capture,
+            },
+            binding,
+            records,
+            media,
+            None,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn selected_bound_reader_context(
+        request: &Turn,
+        source: RequestSource,
+        binding: &BindingReceipt,
+        records: Vec<Record>,
+        media: &[crate::storage::ObjectRef],
+        reviewed_draft: Option<&Turn>,
+    ) -> Result<FrozenRequestContext> {
+        let context = ContextBudget {
+            max_text_bytes: 24 * 1024,
+            max_turns: 7,
+            provider_token_limit: Some(96 * 1024),
+        };
+        if let Some(draft) = reviewed_draft {
+            ensure!(
+                draft.conversation == binding.conversation
+                    && draft.conversation == request.conversation
+                    && draft.sequence < request.sequence
+                    && draft.role == Role::Assistant
+                    && draft.mode == Mode::Writer
+                    && draft.outcome == Outcome::Generated
+                    && records
+                        .iter()
+                        .any(|record| matches!(record, Record::Turn(turn) if turn == draft)),
+                ReceivingRefusal::InvalidHistory
+            );
+        }
+        let range = Self::bound_reader_range(&records, binding, request, &context, reviewed_draft)?;
+        Self::assemble_request_data(
+            request.conversation,
+            request.id,
+            Some(range),
+            source,
+            ReceivingBudget {
+                context,
+                max_encoded_bytes: 96 * 1024,
+                max_passage_bytes: 16 * 1024,
+                max_passages: 8,
+                neighbors: false,
+            },
+            None,
+            |text| Ok(text.len()),
+            records,
+            "selected-historical",
+            false,
+            false,
+            Some(binding),
+            reviewed_draft,
+            |reference| {
+                media.iter().any(|object| {
+                    object.sha256 == reference.sha256 && object.bytes == reference.bytes
+                })
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_request_data(
+        conversation: Uuid,
+        request_turn: Uuid,
+        selection: Option<TurnRange>,
+        source: RequestSource,
+        budget: ReceivingBudget,
+        retrieval: Option<&dyn Provider>,
+        token_count: impl Fn(&str) -> Result<usize>,
+        records: Vec<Record>,
+        scope: &str,
+        keep_media: bool,
+        allow_notebook: bool,
+        binding: Option<&BindingReceipt>,
+        reviewed_draft: Option<&Turn>,
+        media_available: impl Fn(&Media) -> bool,
     ) -> Result<FrozenRequestContext> {
         let token_limit = validate_budget(&budget)?;
         let request = records
@@ -648,7 +1346,13 @@ impl Ledger {
                 ReceivingRefusal::InvalidSelection
             );
         }
-        let association = original(&records, request, source, budget.max_encoded_bytes)?;
+        let association = original(
+            &records,
+            request,
+            source,
+            budget.max_encoded_bytes,
+            allow_notebook,
+        )?;
         if matches!(association, SourceAssociation::Original { .. }) {
             let text = request
                 .text
@@ -666,59 +1370,77 @@ impl Ledger {
             ensure!(retrieval.is_some(), ReceivingRefusal::RetrievalUnavailable);
         }
         let request = request.clone();
-        let through = records
+        let through: Vec<_> = records
             .into_iter()
             .filter(
                 |record| !matches!(record, Record::Turn(turn) if turn.sequence > request.sequence),
             )
             .collect();
-        let mut view = Self::context_from_records(
+        let pending = binding.map(|binding| unconfirmed_reader_turns(&through, binding));
+        let purpose = binding.map_or(ContextPurpose::Model, |binding| {
+            ContextPurpose::BoundReader(binding, pending.as_ref(), reviewed_draft)
+        });
+        let mut view = Self::context_records_for(
             through,
             selection,
             &budget.context,
-            |turns| count(&encoded(turns, budget.max_encoded_bytes)?, &token_count),
-            |media| {
-                self.store
-                    .open_object(&ObjectRef {
-                        sha256: media.sha256.clone(),
-                        bytes: media.bytes,
-                    })
-                    .is_ok()
-            },
+            Some(&|turns| count(&encoded(turns, budget.max_encoded_bytes)?, &token_count)),
+            &media_available,
+            purpose,
         )?;
         ensure!(
             view.turns.last().is_some_and(|turn| turn == &request),
             ReceivingRefusal::InvalidHistory
         );
         view.turns.pop();
-        if let SourceAssociation::Original { source_record, .. } = &association {
-            for media in source_media(source_record)? {
-                if self
-                    .store
-                    .open_object(&ObjectRef {
-                        sha256: media.sha256.clone(),
-                        bytes: media.bytes,
-                    })
-                    .is_err()
-                    && !view.missing_media.contains(&media)
+        if let Some(source_record) = association.source_record() {
+            if let Record::ArchivedNormalizedSource(archive) = source_record {
+                if !view
+                    .archived_sources
+                    .iter()
+                    .any(|source| source.id == archive.id)
                 {
+                    view.archived_sources.push((**archive).clone());
+                }
+            }
+            for media in source_media(source_record)? {
+                if !media_available(&media) && !view.missing_media.contains(&media) {
                     view.missing_media.push(media);
                 }
             }
         }
+        // Preserve origins from the pinned history before moving its turns
+        // into the frame and discarding the independent media view.
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let handwritten = binding
+            .map(|_| std::mem::take(&mut view.handwritten))
+            .unwrap_or_default();
         let mut frame = Frame {
             schema: 1,
-            scope: "ordinary-historical".into(),
+            scope: scope.into(),
             conversation,
             request,
-            history: view.turns,
+            history: if keep_media {
+                view.turns.clone()
+            } else {
+                std::mem::take(&mut view.turns)
+            },
             selection,
             source: association,
             retrieval: None,
-            missing_media: view.missing_media,
+            missing_media: if keep_media {
+                view.missing_media.clone()
+            } else {
+                std::mem::take(&mut view.missing_media)
+            },
         };
         let base = encoded(&frame, budget.max_encoded_bytes)?;
-        let serialized = if let SourceAssociation::Original { expected, .. } = &frame.source {
+        let serialized = if let SourceAssociation::Original {
+            expected,
+            source_record,
+            ..
+        } = &frame.source
+        {
             let room = budget
                 .max_encoded_bytes
                 .checked_sub(base.len())
@@ -741,6 +1463,7 @@ impl Ledger {
                 )
                 .map_err(|_| ReceivingRefusal::RetrievalUnavailable)?;
             validate_retrieval(&result, expected, budget.max_passages, room)?;
+            validate_notebook_locators(source_record, &result)?;
             frame.retrieval = Some(result);
             encoded(&frame, budget.max_encoded_bytes)?
         } else {
@@ -756,6 +1479,9 @@ impl Ledger {
         );
         Ok(FrozenRequestContext {
             frame,
+            media_view: keep_media.then_some(view),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            handwritten,
             encoded: serialized,
             tokens,
         })

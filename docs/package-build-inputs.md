@@ -9,7 +9,7 @@ not select execution.
 For a separately approved operation, select the exact reviewed producer workflow
 commit, published stable Buddy tag and full release commit. The workflow uses
 normal full standalone Linux checkouts for producer, release source and the
-independent SDK v0.2.0 proof. Checkout does not create safe-directory exceptions
+independent SDK release proof. Checkout does not create safe-directory exceptions
 or persist credentials. It reuses the maintained pinned Cross, stable toolchain
 and immutable images. Strict host/container ownership, normal Git configuration,
 raw source inventory, SDK/Cargo, compiler, executed-binary and pre/post checks
@@ -21,13 +21,28 @@ The build-only entry is `cicd/release/apk_build_inputs.py`. It requires explicit
 and external to all three checkouts. It builds ARMv7 resident then ordinary
 AArch64, using the existing producer rather than a new compiler wrapper.
 
+Select the SDK consumed by the Buddy release with the workflow's `sdk_tag`
+choice or the producer's `--sdk-tag`. Both default to `v0.2.0`.
+
+| OpenSDK | RM2 firmware | Archive required for packaging |
+| --- | --- | --- |
+| `v0.2.0` | 3.28.0.172 | [Original resident bundle](../cicd/deploy/rm2-resident/policy.json) |
+| `v0.22.0` | 3.29.2.1 | [Qt editor bundle](../cicd/deploy/rm2-resident/qt-editor-policy.json) |
+
+Both architectures must resolve the same [reviewed commit](../cicd/release/apk_contract.py)
+in Cargo and the independent SDK checkout. Only ARMv7 carries the RM2 editor.
+The ARMv7 ABI check still uses the 3.28.0.172 baseline. Passing it does not
+establish runtime compatibility on 3.29.2.1.
+
 For an RM2 firmware change, start with the [SDK firmware qualification guide](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#qualify-the-next-firmware-update).
-The [resident policy](../cicd/deploy/rm2-resident/policy.json) supplies the exact
+The selected policy supplies the exact
 firmware version for the recovery profile and APK dependency, and the SDK bundle
 digest for both payload verification and package metadata. Payload assembly also
 checks that the SDK and recovery policy identify the same stock UI build. Change
 these values after qualifying the matching SDK adapter. Keep the earlier release available
-for tablets on its firmware.
+for tablets on its firmware. The `PACKAGED_OUTPUT` definition lists the approved
+firmware, native profile, and adapter together for installed output.
+[Output approval](../src/workflow/resident_supervisor/recovery.rs)
 
 For a source release that supports tablet-owned Drive consent, the optional
 `google_desktop_client_id` workflow input supplies the approved public Google
@@ -105,7 +120,13 @@ python -B cicd/release/apk_package_inputs.py --build-inputs INPUTS --expected-re
 The external receipt digest binds accepted provenance; adjacent files cannot
 establish it. Both original producer and packaging executor must be clean full
 canonical checkouts. They remain distinct and the original inputs are read-only.
-Actual source/tag/raw-file/license identity must still match accepted evidence.
+Keep the original release and SDK checkouts in place. Recreating them on
+another machine from a hosted artifact cannot reproduce the recorded paths
+and filesystem identities. The retained ARMv7 record selects the bundle.
+For a direct build with `apk_builder.py`, pass `--sdk-tag v0.22.0`,
+`--sdk-tag-source SDK_RELEASE_SOURCE` and `--rm2-native-bundle QT_ARCHIVE`
+for the Qt editor. Both paths compare the staged profile and plugin hashes
+with those compiled into Buddy from the selected release.
 The consumer compares every field and type in the complete historical and newly
 observed independent SDK proofs. Equal proofs are recorded as
 `historical-proof-equal`. Exactly a Git-directory ctime-only difference may be
@@ -171,3 +192,149 @@ Unknown/symlink/nonordinary or inaccessible staging refuses; admission never
 chmods. Restrictive umask staging may therefore refuse before container launch.
 Existing source/input/SDK proof, signing disposal, SPKI channel, root/root payload
 inventory, read-only observer mounts and cleanup/resource bounds remain required.
+## RM2 stock Reader preview on firmware 3.29.2.1
+
+Use the application pipeline's retained `candidate-<sha>-<attempt>` artifact from the revision
+that implements `--stock-notebook-reader`. From a checkout of that revision on
+the Linux signing host, stage the ARMv7 executable, service unit, license and
+build provenance. The service uses the existing Reader environment file.
+
+```sh
+sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir"
+```
+
+On the preview signer, use its enrolled key and trusted public key directory.
+Set `version` to the next available APK preview version for this build and run
+in a fresh output directory. Use root ownership in the packaging environment.
+
+```sh
+set -eu
+package="remarkable-buddies-${version}.armv7.apk"
+source_sha=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sha"])' \
+    "$new_payload_dir/usr/share/remarkable-buddies/provenance.json")
+apk mkpkg --compat 3.0.0_pre3 --no-xattrs --compression none --files "$new_payload_dir" \
+    --info name:remarkable-buddies --info "version:$version" --info arch:armv7 \
+    --info 'depends:remarkable-os=3.29.2.1-r0 rm2' --info license:GPL-3.0-only \
+    --info "repo-commit:$source_sha" \
+    --info 'description:Buddy stock notebook Reader preview' \
+    --sign-key "$signing_key" --output "$package"
+apk --keys-dir "$trusted_keys" mkndx --compression none --hash sha256 --pkgname-spec '${name}-${version}.${arch}.apk' \
+    --sign-key "$signing_key" --output buddy-index.adb "$package"
+apk --keys-dir "$trusted_keys" verify "$package" buddy-index.adb
+```
+
+The signed preview and index are local delivery artifacts. The existing release
+workflow owns Git tags and published releases.
+
+### RM2 Qt editor development preview on firmware 3.29.2.1
+
+Use the retained ARMv7 candidate from the reviewed Buddy revision that supports
+the Qt editor companion. Stage it with the approved OpenSDK Qt editor archive
+on the same preview signing host:
+
+```sh
+sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
+    --qt-editor-bundle "$sdk_bundle"
+```
+
+Use the OpenSDK revision pinned in [Cargo.toml](../Cargo.toml). Staging checks
+the candidate against the current Buddy revision and the archive against
+`sdk_bundle_sha256` in the [Qt editor policy](../cicd/deploy/rm2-resident/qt-editor-policy.json).
+Submit corrections as new messages in the composer. Editing a displayed
+question does not submit it or teach Buddy a handwriting example.
+If focus changes before Buddy can clear a saved local draft, enter a different
+question in the composer and submit it. Repeating the unchanged text sends
+nothing. An attempted edit with an unknown result still needs reconciliation.
+The editor uses the QML library
+facade to look up the open document on 3.29. If the first observation fails, check
+the `Buddy editor refused` line in `stderr.log`. A `library-facade` refusal
+means the editor could not verify the facade or its readiness. The request
+has not yet reached page insertion or model delivery.
+
+The ordinary local Reader can finish a saved reply on a fresh visit to its
+original conversation. The plugin checks the selected page and full editor
+contents, then inserts the answer immediately after the saved question without
+taking focus. The local operation journal contains that text and the surrounding
+conversation. Keep this file private. Only the subsequent saved page can
+confirm delivery. A refusal leaves the reply pending, and a lost acknowledgement
+requires reconciliation. Reopening never sends a new model request.
+
+After the ordinary service confirms a local reply, a four-finger Undo can
+remove the newest complete exchange on that visit. A two-finger Redo restores
+it. The editor checks the selected page and full text, and Buddy checks the
+saved result. A restart or page change grants no undo authority. No history
+gesture sends a prompt or retracts an exported note.
+
+#### Return shortcut
+
+For a keyboard trial in the RM2 Qt editor preview, set
+`REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in the service environment.
+Leave it unset for ordinary line breaks. See the [tablet instructions](../README.md#continuing-a-conversation-in-the-combined-preview).
+
+While waiting for input, the editor can show **Type below · Return to send**
+beside the title. This requires an empty, writable input and room on the line.
+The hint disappears on interaction or departure. It adds no saved text.
+While waiting for an answer, Buddy requests **Working…** instead.
+
+In local and shared notebooks, Buddy can accept the first draft after it verifies
+the saved Blank Start heading. Repeating the gesture opens the linked page
+without writing another heading. Opening the page sends nothing to the model.
+Buddy can also queue a follow-up while a handwritten
+answer is saving. Buddy processes that submission only when the saved page
+and text match the expected conversation. A verified failure notice can also
+allow a new question.
+
+On return or service restart, Buddy checks the saved conversation before
+listening again. Shared notebooks require the same running tablet editor
+and matching saved content from this tablet.
+
+For a physical key with a native scan code, the editor sends the unchanged
+draft on release. Committed newline
+input and shortcuts without a scan code do not need a physical release.
+A save or page turn alone never sends a question.
+The physical keyboard events and the stock editor field still need confirmation
+on the device. The stable package qualification workflow continues to require
+its separately approved SDK release.
+
+#### Staging the Qt editor bundle
+
+To reproduce the archive, use the [OpenSDK v0.22.0 build script](https://github.com/s116821/ReMarkableOpenSDK/blob/v0.22.0/native/qt_editor/build.sh)
+from a clean checkout of commit `9a35714643850ab2cfdc5991552ec5f5be304a6e`
+with the RM2 Qt 6.10.3 toolchain (ARM hard-float GCC 13.4.0).
+
+```sh
+QT_PROBE_SDK_ENV="$sdk_environment_file" BUDDY_EDITOR_OUTPUT="$new_output_directory" \
+    sh native/qt_editor/build.sh
+sha256sum "$new_output_directory/remarkable-open-sdk-rm2-3.29.2.1-qt-editor.tar.gz"
+```
+
+Compare the digest with the [Qt editor policy](../cicd/deploy/rm2-resident/qt-editor-policy.json).
+Investigate a mismatch before packaging. Only when adopting a reviewed new
+editor build, update `sdk_bundle_sha256` from its exact compressed archive.
+In the same change, copy the reviewed `profile.json` and
+`generic/libbuddyeditor.so` hashes from the SDK’s `SHA256SUMS` into
+[qt-editor-profile.sha256](../cicd/deploy/rm2-resident/qt-editor-profile.sha256)
+and [qt-editor-plugin.sha256](../cicd/deploy/rm2-resident/qt-editor-plugin.sha256).
+The supervisor compiles these two values into Buddy. Staging checks the same
+values against the archive before it creates a payload. A mismatch identifies
+the file to check before signing or installation.
+
+Staging checks the exact SDK file inventory, bundled checksums and Qt 6.10.3 editor
+profile. It includes the installed Reader supervisor, its independent recovery
+service, the version-6 recovery profile and the plugin under
+`qt-plugins/generic/libbuddyeditor.so` in Buddy's library directory. The
+recovery profile binds the application, plugin and native profile to the
+3.29.2.1 editor and kernel.
+
+The RM2 3.29.2.1 service group hierarchy uses the cgroup2 mount at
+`/sys/fs/cgroup`. Firmware 3.28.0.172 used `/sys/fs/cgroup/unified`.
+When qualifying another firmware, check the cgroup2 mount in
+`/proc/self/mountinfo` and the editor and sync service memberships in
+`/proc/<pid>/cgroup`. Startup and recovery must use the same mount selected
+by the firmware profile.
+
+Use the existing enrolled preview signer and the same firmware and model
+dependency shown above. Set the description to `Buddy Qt editor development
+preview` and select a fresh preview version. Verify the signed package and
+index with the enrolled public keys. The explicit flag selects this companion
+only for the local development preview.

@@ -31,6 +31,7 @@ pub enum Namespace {
     SubjectMemory,
     Handwriting,
     UnassociatedFeedback,
+    PortableConfiguration,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -97,6 +98,31 @@ impl Envelope {
                             Some("notebook-plan" | "notebook-stage")
                         ),
                         _ => false,
+                    })
+                || (self.domain_schema_version == 4
+                    && self.kind == Kind::Value
+                    && match self.namespace {
+                        Namespace::Source => matches!(
+                            self.payload["record_kind"].as_str(),
+                            Some("source-target" | "region-source")
+                        ),
+                        Namespace::Conversation => matches!(
+                            self.payload["record_kind"].as_str(),
+                            Some("target-use" | "target-state")
+                        ),
+                        _ => false,
+                    })
+                || (self.domain_schema_version == 5
+                    && self.namespace == Namespace::Conversation
+                    && self.kind == Kind::Value
+                    && self.parents.is_empty()
+                    && self.payload["record_kind"] == "receipt"
+                    && match self.media_descriptors.as_slice() {
+                        [] => true,
+                        [overview] =>
+                            self.payload["record"]["marked_question"]["overview"]
+                                == serde_json::to_value(overview)?,
+                        _ => false,
                     }),
             "unsupported domain schema version for namespace"
         );
@@ -119,6 +145,14 @@ impl Envelope {
             self.media_descriptors.len() <= MAX_ITEMS,
             "too many media descriptors"
         );
+        if self.namespace == Namespace::PortableConfiguration {
+            ensure!(
+                self.domain_schema_version == 1
+                    && self.kind == Kind::Value
+                    && self.media_descriptors.is_empty(),
+                "unsupported portable configuration envelope"
+            );
+        }
         let mut seen = BTreeSet::new();
         for media in &self.media_descriptors {
             media.validate()?;

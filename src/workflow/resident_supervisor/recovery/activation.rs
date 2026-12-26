@@ -1,6 +1,8 @@
 //! Installed service handoff. The product caller still owns qualified source
 //! admission/reacquisition. No native page or mutation capability is fabricated.
 use super::*;
+#[cfg(feature = "installed-resident-output")]
+use crate::workflow::resident_runtime::ConnectionCheck;
 use crate::{
     device::request_input::RequestInput,
     storage::Store,
@@ -102,6 +104,8 @@ pub struct InstalledReaderSelection {
         feature = "development-input-diagnostics"
     ))]
     installed_output: bool,
+    #[cfg(feature = "installed-resident-output")]
+    editor_profile: bool,
 }
 
 #[cfg(test)]
@@ -139,6 +143,9 @@ impl FixtureRecoveryProfile {
 ))]
 pub struct InstalledOutput {
     profile: Pinned,
+    firmware: String,
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) supports_insert_after: bool,
     digest: [u8; 32],
     native_profile: [u8; 32],
     adapter: [u8; 32],
@@ -150,6 +157,23 @@ pub struct InstalledOutput {
     feature = "development-input-diagnostics"
 ))]
 impl InstalledOutput {
+    fn expected_firmware(profile: &Profile) -> Result<String> {
+        ensure!(
+            profile.installed_output_definition(),
+            "installed output selection changed"
+        );
+        Ok(profile.firmware.clone())
+    }
+
+    fn platform_matches(firmware: &str, model: crate::device::DeviceModel, release: &str) -> bool {
+        model == crate::device::DeviceModel::Remarkable2
+            && firmware_version(release).is_ok_and(|observed| observed == firmware)
+    }
+
+    pub(crate) fn admits_platform(&self, model: crate::device::DeviceModel, release: &str) -> bool {
+        Self::platform_matches(&self.firmware, model, release)
+    }
+
     pub(crate) fn current(&self) -> Result<()> {
         self.profile.current()
     }
@@ -169,10 +193,15 @@ impl InstalledReaderSelection {
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
     ))]
-    pub(crate) fn has_installed_output(&self) -> bool {
+    /// A validated installation with the shared conversation page and Writer receiver.
+    pub fn has_installed_output(&self) -> bool {
         self.installed_output
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn has_installed_editor(&self) -> bool {
+        self.has_installed_output() && self.editor_profile
+    }
     pub fn load(deadline: Instant) -> Result<Option<Self>> {
         let Some(path) = profile_path()? else {
             return Ok(None);
@@ -204,6 +233,8 @@ impl InstalledReaderSelection {
                 feature = "development-input-diagnostics"
             ))]
             installed_output: profile.installed_output_definition(),
+            #[cfg(feature = "installed-resident-output")]
+            editor_profile: profile.vendor() == CompanionIdentity::QtEditorPreview,
         })
     }
     pub(super) fn require_digest(&self, digest: [u8; 32]) -> Result<()> {
@@ -213,14 +244,17 @@ impl InstalledReaderSelection {
         );
         Ok(())
     }
-    fn validate_native(installation: &Installation, deadline: Instant) -> Result<()> {
+    fn check_source_mode(profile: &Profile) -> Result<()> {
         ensure!(
-            ((installation.profile.version == 3
-                && installation.profile.source_mode.as_deref() == Some("resident-source-v1"))
-                || installation.profile.development_definition()
-                || installation.profile.installed_output_definition()),
+            (profile.version == 3 && profile.source_mode.as_deref() == Some("resident-source-v1"))
+                || profile.development_definition()
+                || profile.installed_output_definition(),
             "Installed resident source mode unsupported"
         );
+        Ok(())
+    }
+    fn validate_native(installation: &Installation, deadline: Instant) -> Result<()> {
+        Self::check_source_mode(&installation.profile)?;
         Pinned::verified(
             installation.profile.layout().native_profile,
             installation.profile.native_profile_sha256,
@@ -243,10 +277,7 @@ impl InstalledReaderSelection {
         }
         let installation = Installation::load(deadline)?;
         self.require_digest(installation.digest)?;
-        ensure!(
-            installation.profile.installed_output_definition(),
-            "installed output selection changed"
-        );
+        let firmware = InstalledOutput::expected_firmware(&installation.profile)?;
         Self::validate_native(&installation, deadline)?;
         let profile = Pinned::verified(
             installation.profile.layout().recovery,
@@ -255,6 +286,9 @@ impl InstalledReaderSelection {
         )?;
         Ok(Some(InstalledOutput {
             profile,
+            firmware,
+            #[cfg(feature = "installed-resident-output")]
+            supports_insert_after: installation.profile.output_policy().supports_insert_after,
             digest: self.digest,
             native_profile: installation.profile.native_profile_sha256,
             adapter: installation.profile.adapter_sha256,
@@ -302,6 +336,8 @@ impl InstalledReaderSelection {
                 feature = "development-input-diagnostics"
             ))]
             installed_output: false,
+            #[cfg(feature = "installed-resident-output")]
+            editor_profile: false,
         }
     }
 
@@ -373,6 +409,33 @@ struct Pending {
 }
 
 impl Session {
+    /// Activation hashes and retains every installation file, including the
+    /// native profile and adapter. Check those same descriptors and their
+    /// protected paths before output without rereading the entire installation.
+    pub(crate) fn check_output_selection(
+        &self,
+        selection: &InstalledReaderSelection,
+        deadline: Instant,
+    ) -> Result<()> {
+        check_deadline(deadline)?;
+        let installed = &self.pending.installation;
+        selection.require_digest(installed.digest)?;
+        InstalledReaderSelection::check_source_mode(&installed.profile)?;
+        installed.profile.check_platform()?;
+        installed.current(deadline)
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn writer_at_release(
+        &self,
+        released_boot_second: u64,
+    ) -> Result<super::super::writer_request::WriterAtRelease> {
+        super::super::writer_request::at_release(&self.pending.lease, released_boot_second)
+    }
+
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
@@ -381,9 +444,47 @@ impl Session {
         &self,
         document: crate::storage::Uuid,
         page: crate::storage::Uuid,
+        selected: Option<&super::super::writer_request::GenerationPin>,
+    ) -> Result<Option<super::super::writer_request::InstalledRequest>> {
+        self.pending.lease.current()?;
+        super::super::writer_request::take(
+            self.pending.lease.record().activation(),
+            document,
+            page,
+            selected,
+        )
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn writer_request_for_page(
+        &self,
+        document: crate::storage::Uuid,
+        page: crate::storage::Uuid,
+        selected: super::super::writer_request::SelectedRefinement,
+        action: super::super::writer_request::SlotAction,
     ) -> Result<Option<crate::writer::Request>> {
         self.pending.lease.current()?;
-        super::super::writer_request::take(self.pending.lease.record().activation(), document, page)
+        super::super::writer_request::request_for_page(
+            self.pending.lease.record().activation(),
+            document,
+            page,
+            selected,
+            action,
+        )
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn peek_regional_writer(
+        &self,
+    ) -> Result<Option<super::super::writer_request::RegionalPin>> {
+        self.pending.lease.current()?;
+        super::super::writer_request::peek(self.pending.lease.record().activation())
     }
 
     /// Only the installed first-gesture caller may compose this with live source
@@ -500,7 +601,9 @@ impl Session {
             deadline,
         )?);
         let buddy = service::observe(BUDDY, deadline)?;
-        let group = GroupBaseline::capture(Path::new(MOUNT), BUDDY)?;
+        let mount = installation.profile.vendor().mount();
+        let group = GroupBaseline::capture(mount, BUDDY)
+            .with_context(|| format!("capture Buddy service group under {}", mount.display()))?;
         buddy_state(&buddy, &group, &installation.profile)?;
         verify_process(
             group.parent(),
@@ -521,8 +624,8 @@ impl Session {
             stock_state(&stock)? == StockState::Ready,
             "stock must already be running"
         );
-        let stock_group =
-            GroupBaseline::capture_process(Path::new(MOUNT), STOCK, stock.main_pid())?;
+        let stock_group = GroupBaseline::capture_process(mount, STOCK, stock.main_pid())
+            .context("capture stock editor service group")?;
         verify_process(
             stock_group.parent(),
             STOCK_EXE,
@@ -534,15 +637,16 @@ impl Session {
             stock == service::observe(STOCK, deadline)?,
             "stock changed during admission"
         );
+        let vendor_id = installation.profile.vendor();
         let companion_record = installation
             .profile
             .companion
             .as_ref()
-            .map(|_| service::vendor::OriginalCompanion::inspect(deadline))
+            .map(|_| service::vendor::OriginalCompanion::inspect(vendor_id, deadline))
             .transpose()?;
         let vendor = companion_record
             .as_deref()
-            .map(|record| service::vendor::OriginalCompanion::load(record, deadline))
+            .map(|record| service::vendor::OriginalCompanion::load(vendor_id, record, deadline))
             .transpose()?;
         let record = LeaseRecord::new(
             group,
@@ -577,7 +681,7 @@ impl Session {
         let mut protected_progress = || progress(ActivationPhase::Protected);
         let progress: &mut dyn FnMut() -> Result<()> = &mut protected_progress;
         let exit = health.exit_on_drop()?;
-        let lease = publish_installed_at(record, &runtime_directory)?;
+        let lease = publish_installed_at(record, &runtime_directory, mount)?;
         let pending = Pending {
             exit,
             installation,
@@ -621,7 +725,7 @@ impl Session {
             companion: pending
                 .vendor
                 .as_ref()
-                .map(|_| CompanionProfile::rm2_3_28_0_172()),
+                .map(|_| CompanionProfile::for_vendor(profile.vendor())),
             profile: Artifact {
                 path: profile.layout().native_profile.into(),
                 sha256: profile.native_profile_sha256,
@@ -683,7 +787,7 @@ impl Session {
     pub(crate) fn source_pulse(&mut self, health: &mut ServiceHealth) -> Result<()> {
         let result = self
             .pending
-            .pulse(self.runtime.identity(), health)
+            .pulse(Some(self.runtime.identity()), health)
             .and_then(|()| self.runtime.pulse());
         if result.is_err() {
             self.pending.exit.fail();
@@ -776,6 +880,143 @@ impl Session {
     pub(in crate::workflow) fn source_runtime(&self) -> &ResidentRuntime {
         &self.runtime
     }
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn draft_ready(&mut self) -> Result<bool> {
+        self.runtime.draft_ready()
+    }
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn retire_draft(&mut self) {
+        self.runtime.retire_draft();
+    }
+
+    /// Only a transient visual on the already admitted Reader peer. Reuse
+    /// the running request's ownership and input checks without launching a
+    /// fresh service inspection or creating a connection to display a label.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn offer_reader_progress(
+        &mut self,
+        health: &mut ServiceHealth,
+        input: &mut RequestInput,
+        operation: OperationId,
+        page: remarkable_open_sdk::PageKey,
+        deadline: Instant,
+    ) -> Result<()> {
+        let Self { pending, runtime } = self;
+        let identity = runtime.identity().clone();
+        let mut pulse = || {
+            check_deadline(deadline)?;
+            input.require_quiet()?;
+            pending.pulse(Some(&identity), health)
+        };
+        runtime.with_connection(deadline, &mut pulse, |client, progress| {
+            client.show_pending(operation, page, deadline, progress)
+        })
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn with_editor<T>(
+        &mut self,
+        health: &mut ServiceHealth,
+        start: bool,
+        action: impl FnOnce(
+            &mut crate::workflow::resident_client::ResidentConnection,
+            Instant,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.editor_exchange(health, start, ConnectionCheck::Session, None, action)
+    }
+
+    /// Subscribing cannot acknowledge or clear a draft. Only the socket
+    /// callbacks use pulses. Reconnect and both sides of the send stay full.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn start_wait_for_draft(
+        &mut self,
+        health: &mut ServiceHealth,
+        operation: OperationId,
+        binding: remarkable_open_sdk::native_adapter::DraftBinding,
+        show_progress: bool,
+        active_until: Option<Instant>,
+    ) -> Result<()> {
+        self.editor_exchange(
+            health,
+            true,
+            ConnectionCheck::Poll,
+            active_until,
+            |client, deadline, progress| {
+                client.start_wait_for_draft_with_feedback(
+                    operation,
+                    binding,
+                    show_progress,
+                    deadline,
+                    progress,
+                )
+            },
+        )
+    }
+
+    /// Receiving an offer copies text from the existing subscription. It
+    /// cannot accept or clear the draft. Those edits still use with_editor.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn finish_wait_for_draft(
+        &mut self,
+        health: &mut ServiceHealth,
+        active_until: Option<Instant>,
+    ) -> Result<Option<Reply>> {
+        self.editor_exchange(
+            health,
+            false,
+            ConnectionCheck::Poll,
+            active_until,
+            |client, deadline, progress| client.finish_wait_for_draft(deadline, progress),
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn editor_exchange<T>(
+        &mut self,
+        health: &mut ServiceHealth,
+        start: bool,
+        during: ConnectionCheck,
+        active_until: Option<Instant>,
+        action: impl FnOnce(
+            &mut crate::workflow::resident_client::ResidentConnection,
+            Instant,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let Self { pending, runtime } = self;
+        let identity = runtime.identity().clone();
+        // The ordinary editor can wait between requests. During generation,
+        // a subscription shares the running request's progress budget.
+        let deadline = active_until.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
+        let _timing = crate::measurement::Span::new("resident.editor_exchange");
+        let mut check = |step| {
+            check_deadline(deadline)?;
+            pending.installation.require_selected_profile()?;
+            match step {
+                // Use the same independent service samples as page reads. Each
+                // editor check still brackets ownership with two fresh batches.
+                ConnectionCheck::Session => {
+                    pending.source_boundary(Some(&identity), health, deadline, &mut || {
+                        pending.installation.require_selected_profile()
+                    })?;
+                    pending.installation.require_selected_profile()?;
+                }
+                // Socket progress must not recursively query the service manager.
+                ConnectionCheck::Poll => pending.pulse(Some(&identity), health)?,
+            }
+            check_deadline(deadline)
+        };
+        check(ConnectionCheck::Session)?;
+        if start {
+            runtime.reconnect_with_checks(deadline, &mut check)?;
+        }
+        runtime.with_connection_checks(deadline, &mut check, during, |connection, progress| {
+            action(connection, deadline, progress)
+        })
+    }
+
     pub(crate) fn finish_source_request(&mut self) {
         self.runtime.retire_connection();
     }
@@ -869,7 +1110,7 @@ struct ActivationAdmission<'a> {
 impl crate::workflow::resident_runtime::ReadOnlyAdmission for ActivationAdmission<'_> {
     fn pulse(&mut self, deadline: Instant) -> Result<()> {
         check_deadline(deadline)?;
-        self.pending.activation_pulse(self.health)?;
+        self.pending.pulse(None, self.health)?;
         (self.progress)()?;
         check_deadline(deadline)
     }
@@ -888,7 +1129,7 @@ struct SourceAdmission<'a> {
 impl crate::workflow::resident_runtime::ReadOnlyAdmission for SourceAdmission<'_> {
     fn pulse(&mut self, deadline: Instant) -> Result<()> {
         resident_request::admission(deadline, &mut || self.input.poll(), &mut || {
-            self.pending.pulse(&self.identity, self.health)
+            self.pending.pulse(Some(&self.identity), self.health)
         })
     }
     fn boundary(&mut self, deadline: Instant) -> Result<()> {
@@ -899,46 +1140,87 @@ impl crate::workflow::resident_runtime::ReadOnlyAdmission for SourceAdmission<'_
         deadline: Instant,
         runtime_pulse: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        self.pulse(deadline)?;
+        // source_boundary already checks the lease, artifacts and processes
+        // at both edges. Keep the input checks outside that same bracket.
+        let mut input =
+            || resident_request::admission(deadline, &mut || self.input.poll(), &mut || Ok(()));
+        input()?;
         self.pending
             .source_boundary(Some(&self.identity), self.health, deadline, &mut || {
                 runtime_pulse()?;
-                resident_request::admission(deadline, &mut || self.input.poll(), &mut || Ok(()))
+                input()
             })
             .map_err(resident_request::authority_error)?;
-        self.pulse(deadline)
+        input()
     }
 }
 
 impl Pending {
-    fn pulse(&self, identity: &RuntimeIdentity, health: &mut ServiceHealth) -> Result<()> {
-        self.activation_pulse(health)?;
-        let child = GroupBaseline::capture_process(Path::new(MOUNT), BUDDY, identity.pid)?;
-        let parent = self.lease.record().group();
-        ensure!(
-            child.context == parent.context
-                && child.group == parent.group
-                && child.parent.start_ticks == identity.start_ticks,
-            "resident child left admitted Buddy group"
-        );
-        Ok(())
+    fn pulse(&self, identity: Option<&RuntimeIdentity>, health: &mut ServiceHealth) -> Result<()> {
+        self.pulse_groups(identity, health).map(|_| ())
     }
-    fn activation_pulse(&self, health: &mut ServiceHealth) -> Result<()> {
+
+    fn pulse_groups(
+        &self,
+        identity: Option<&RuntimeIdentity>,
+        health: &mut ServiceHealth,
+    ) -> Result<(GroupObservation, Option<GroupObservation>)> {
         self.exit.check(health)?;
         for artifact in &self.installation.artifacts {
             artifact.current()?;
         }
         self.lease.current()?;
-        self.lease.record().group().current_caller()?;
+        let owner = self.lease.record().group();
         ensure!(
-            self.stock_group.observe()? != GroupObservation::Populated,
+            owner.unit() == BUDDY
+                && owner.mount_path == self.installation.profile.vendor().mount()
+                && owner.parent.pid == std::process::id(),
+            "lease caller mismatch"
+        );
+        let child = identity.map(|id| ProcessIdentity {
+            pid: id.pid,
+            start_ticks: id.start_ticks,
+        });
+        // check_member reads the full process identity, including start ticks,
+        // on both sides of the population check for the caller and the child.
+        owner.check_member(&owner.parent)?;
+        let membership = child.as_ref().map(|p| owner.check_member(p)).transpose()?;
+        let (buddy, stock, companion) = if let Some(vendor) = &self.vendor {
+            vendor.pins_current()?;
+            let [buddy, stock, companion] = GroupBaseline::observe_groups(
+                [owner, &self.stock_group, vendor.group()],
+                super::super::GroupContext::read,
+            )?;
+            ensure!(
+                companion != GroupObservation::Populated,
+                "original companion group returned"
+            );
+            (buddy, stock, Some(companion))
+        } else {
+            let [buddy, stock] = GroupBaseline::observe_groups(
+                [owner, &self.stock_group],
+                super::super::GroupContext::read,
+            )?;
+            (buddy, stock, None)
+        };
+        ensure!(
+            buddy == GroupObservation::Populated,
+            "caller no longer owns populated group"
+        );
+        ensure!(
+            stock != GroupObservation::Populated,
             "original stock group returned"
         );
-        if let Some(vendor) = &self.vendor {
-            vendor.pulse_stopped()?;
+        owner.check_member(&owner.parent)?;
+        if let Some(child) = child {
+            ensure!(
+                Some(owner.check_member(&child)?) == membership,
+                "resident child membership changed"
+            );
         }
-        Ok(())
+        Ok((stock, companion))
     }
+
     fn source_boundary(
         &self,
         identity: Option<&RuntimeIdentity>,
@@ -946,33 +1228,28 @@ impl Pending {
         deadline: Instant,
         pulse: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        if let Some(identity) = identity {
-            self.pulse(identity, health)?;
-        } else {
-            self.activation_pulse(health)?;
-        }
+        self.pulse(identity, health)?;
         let mut units = vec![BUDDY, HELPER, STOCK];
         if self.vendor.is_some() {
             units.push("rm-sync.service");
         }
-        let mut checked = || {
-            if let Some(identity) = identity {
-                self.pulse(identity, health)?;
-            } else {
-                self.activation_pulse(health)?;
-            }
-            pulse()?;
-            check_deadline(deadline)
+        // The live session already checks ownership before, between and after
+        // the two batches. Still poll input at every edge, including before
+        // validating the batch. Activation and every bus wait check both.
+        let sample = |health: &mut ServiceHealth, pulse: &mut dyn FnMut() -> Result<()>| {
+            service::observe_phased(&units, deadline, &mut |point| {
+                if point.needs_owner_check(identity.is_some()) {
+                    self.pulse(identity, health)?;
+                }
+                pulse()?;
+                check_deadline(deadline)
+            })
         };
-        let first = service::observe_many(&units, deadline, &mut checked)?;
-        checked()?;
-        let stock_group = self.stock_group.observe()?;
-        let vendor_group = self
-            .vendor
-            .as_ref()
-            .map(|v| v.stopped_group())
-            .transpose()?;
-        let last = service::observe_many(&units, deadline, &mut checked)?;
+        let first = sample(health, pulse)?;
+        let (stock_group, vendor_group) = self.pulse_groups(identity, health)?;
+        pulse()?;
+        check_deadline(deadline)?;
+        let last = sample(health, pulse)?;
         for sample in [&first, &last] {
             let buddy = sample.get(BUDDY)?;
             buddy_state(
@@ -1008,11 +1285,7 @@ impl Pending {
                 "original companion returned"
             );
         }
-        if let Some(identity) = identity {
-            self.pulse(identity, health)?;
-        } else {
-            self.activation_pulse(health)?;
-        }
+        self.pulse(identity, health)?;
         check_deadline(deadline)
     }
     fn session_current(
@@ -1027,7 +1300,11 @@ impl Pending {
             self.stock_stopped(deadline)?,
             "stock is competing with resident runtime"
         );
-        let child = GroupBaseline::capture_process(Path::new(MOUNT), BUDDY, identity.pid)?;
+        let child = GroupBaseline::capture_process(
+            self.installation.profile.vendor().mount(),
+            BUDDY,
+            identity.pid,
+        )?;
         let parent = self.lease.record().group();
         ensure!(
             child.context == parent.context
@@ -1117,7 +1394,7 @@ impl Pending {
 
 fn buddy_state(s: &service::Snapshot, group: &GroupBaseline, profile: &Profile) -> Result<()> {
     ensure!(
-        group.unit == BUDDY && group.mount_path == Path::new(MOUNT),
+        group.unit == BUDDY && group.mount_path == profile.vendor().mount(),
         "Buddy group context mismatch"
     );
     match_policy(&s.policy(), &profile.buddy_policy)?;

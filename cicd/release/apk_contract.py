@@ -14,6 +14,8 @@ PREFIX='remarkable-buddies:'
 RM2_FEATURE='installed-resident-output'
 RM2_PROFILE='rm2-resident-test-key'
 RM2_SDK_SHA='a0c6480be6785480c2e0da76a3c06697a18efae4'
+RM2_QT_TAG='v0.22.0'
+RM2_SDK_RELEASES={'v0.2.0':RM2_SDK_SHA, RM2_QT_TAG:'9a35714643850ab2cfdc5991552ec5f5be304a6e'}
 RM2_BINARY='home/root/.local/lib/remarkable-buddies/reader-buddy'
 RM1_PROFILE='rm1-maintenance-test-key'
 RM1_FIRMWARE='3.29.1.0'
@@ -44,8 +46,17 @@ def rm2_tools():
         return release.parent / 'deploy' / 'rm2-resident'
     return release / 'rm2-resident'
 
-def rm2_policy():
-    policy = json.loads((rm2_tools() / 'policy.json').read_bytes())
+def approved_rm2_sdk(sdk):
+    if sdk is None:
+        return False
+    if sdk['ref_kind'] == 'commit-pinned':
+        return sdk['tag'] is None and sdk['sha'] == RM2_SDK_SHA
+    return sdk['ref_kind'] == 'tagged-git' and RM2_SDK_RELEASES.get(sdk['tag']) == sdk['sha']
+
+def rm2_policy(sdk_tag):
+    require(sdk_tag is None or sdk_tag in RM2_SDK_RELEASES, 'unapproved resident SDK tag')
+    name = 'qt-editor-policy.json' if sdk_tag == RM2_QT_TAG else 'policy.json'
+    policy = json.loads((rm2_tools() / name).read_bytes())
     firmware = policy['firmware']
     require(isinstance(firmware, str) and re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', firmware),
             'exact RM2 firmware version')
@@ -95,7 +106,7 @@ def validate_build(value):
  maintenance=build['profile']==RM1_PROFILE
  require(resident==(RM2_FEATURE in cargo['features']),'resident Cargo feature/profile')
  if resident:
-  require(arch=='armv7' and sdk is not None and sdk['sha']==RM2_SDK_SHA,'resident SDK/target')
+  require(arch=='armv7' and approved_rm2_sdk(sdk),'resident SDK/target')
   require(build['argv'][-2:]==['--features',RM2_FEATURE],'resident build feature argument')
  elif maintenance:
   require(arch=='armv7' and DRIVE_CLIENT_ID_ENV in environment,'RM1 ARMv7 build with public Drive client ID required')
@@ -126,7 +137,7 @@ def parse_build(raw):
 def dependencies(value):
  # Vellum's firmware package uses an APK revision, unlike the firmware tag.
  profile=value['build']['profile']
- if profile==RM2_PROFILE:return [f"remarkable-os={rm2_policy()['firmware']}-r0",'rm2']
+ if profile==RM2_PROFILE:return [f"remarkable-os={rm2_policy(value['sdk']['tag'])['firmware']}-r0",'rm2']
  if profile==RM1_PROFILE:return [f'remarkable-os={RM1_FIRMWARE}-r0','rm1']
  return []
 
@@ -146,7 +157,7 @@ def tags(value,pkgrel):
   fields.update({'sdk-repo':sdk['repository'],'sdk-sha':sdk['sha']})
   if sdk['ref_kind']=='tagged-git': fields['sdk-tag']=sdk['tag']
  if value['build']['profile']==RM2_PROFILE:
-  policy=rm2_policy()
+  policy=rm2_policy(sdk['tag'])
   fields.update({'device':'rm2','firmware':policy['firmware'],'sdk-bundle-sha256':policy['sdk_bundle_sha256']})
  if value['build']['profile']==RM1_PROFILE:
   fields.update({'device':'rm1','firmware':RM1_FIRMWARE})

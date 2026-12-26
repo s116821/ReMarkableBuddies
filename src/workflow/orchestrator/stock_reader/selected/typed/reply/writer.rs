@@ -1,0 +1,291 @@
+//! Turn the already displayed question into a Writer exchange.
+use super::*;
+use crate::conversation::SelectedWriterPublication;
+
+impl SharedStockReader {
+    pub(super) fn writer_route(&self, refine: bool, enabled: bool) -> Route {
+        use crate::conversation_feedback::{disabled_buddy_reply, MISSING_DRAFT};
+        if !enabled {
+            Route::Notice(disabled_buddy_reply(&Mode::Writer))
+        } else if refine && !self.submitted.draft().is_some_and(|draft| draft.can_refine) {
+            Route::Notice(MISSING_DRAFT)
+        } else {
+            Route::Writer(if refine {
+                TypedNote::Refine
+            } else {
+                TypedNote::Conversation
+            })
+        }
+    }
+}
+
+impl SharedEditor<'_> {
+    pub(super) fn write_note(
+        &self,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        scope: &SharedStockReader,
+        question: page::Question<'_>,
+        token: &SelectionToken,
+        (request, note): (&SelectedReaderRequest, TypedNote),
+    ) -> Result<EditorReply> {
+        // Start Writer with an empty request after routing.
+        input.require_quiet()?;
+        question.require_native_current(self.identity)?;
+        let (mut writer, model) = scope.engine_with_profile()?;
+        let memory = stock_memory(&scope.reader, &scope.policy)?;
+        // Recognition commits a receipt before the draft. A failure notice
+        // must use that exact successor, never the latest arbitrary selection.
+        let mut notice = token.clone();
+        let mut interrupted = false;
+        let result = crate::writer::selected::run_typed(
+            &scope.reader,
+            &scope.policy,
+            &scope.binding,
+            &mut notice,
+            &scope.submitted,
+            request,
+            note,
+            &model,
+            &mut writer,
+            memory.as_deref(),
+            &mut || {
+                interrupted |= workflow
+                    .check_request_progress()
+                    .and_then(|()| input.poll())
+                    .is_err();
+                interrupted
+            },
+        );
+        use crate::writer::Status;
+        let refused = match &result {
+            Ok(report) => {
+                report.publication.is_none()
+                    && matches!(report.report.status, Status::Busy | Status::Refused)
+            }
+            Err(_) => note == TypedNote::Marked,
+        };
+        if refused && !interrupted {
+            workflow.check_request_progress()?;
+            input.require_quiet()?;
+            return Ok(displayed(question.finish_notice(
+                scope,
+                workflow,
+                input,
+                &notice,
+                (
+                    scope.user_revision(),
+                    crate::conversation_feedback::draft_failure_message(),
+                ),
+                self.identity,
+            )));
+        }
+        let Some(SelectedWriterPublication::Published {
+            publication,
+            acknowledgment,
+        }) = result?.publication
+        else {
+            anyhow::bail!("Typed Writer has no fresh publication")
+        };
+        ensure!(
+            !publication.replayed,
+            "A historical Writer result cannot type again"
+        );
+        let about = match note {
+            TypedNote::Marked => Some(
+                request
+                    .typed_mark()
+                    .context("Typed Writer selection missing")?
+                    .target
+                    .candidate
+                    .about()?,
+            ),
+            TypedNote::Refine => scope
+                .submitted
+                .draft()
+                .and_then(|draft| draft.about.clone()),
+            TypedNote::Conversation => None,
+        };
+        match acknowledgment.written.outcome {
+            Outcome::Generated => Ok(displayed(question.finish_writer(
+                scope,
+                workflow,
+                input,
+                &publication.token,
+                (&acknowledgment, about.as_deref()),
+                self.identity,
+            ))),
+            Outcome::Failed => Ok(displayed(question.finish_notice(
+                scope,
+                workflow,
+                input,
+                &publication.token,
+                (
+                    acknowledgment.turn.revision_id,
+                    crate::conversation_feedback::draft_failure_message(),
+                ),
+                self.identity,
+            ))),
+            _ => Ok(EditorReply {
+                delivery: Ok(TypedReplyDelivery::AwaitingPage),
+                next: None,
+            }),
+        }
+    }
+}
+
+// The test owns the page observations. Use the installed question claim,
+// composer route and selected Writer handoff with the same retained input.
+#[cfg(test)]
+impl SharedStockReader {
+    pub(crate) fn claimed_editor_question(
+        reader: &SelectedAdmission,
+        policy: ReaderPreferences,
+        binding: SelectedBindingCandidate,
+        submitted: SelectedSubmittedReader,
+        proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+    ) -> Result<(Self, SelectedReaderRequest, SelectionToken)> {
+        let (scope, token) = Self::claim_editor(reader, policy, binding, submitted, proof)?;
+        let request = scope.editor_context(&token)?;
+        Ok((scope, request, token))
+    }
+
+    pub(crate) fn claim_editor(
+        reader: &SelectedAdmission,
+        policy: ReaderPreferences,
+        binding: SelectedBindingCandidate,
+        submitted: SelectedSubmittedReader,
+        proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+    ) -> Result<(Self, SelectionToken)> {
+        let scope = Self {
+            reader: Arc::new(reader.clone()),
+            policy,
+            binding,
+            submitted,
+            previous: native_text::NativeText {
+                paragraphs: vec![],
+                root_layout: vec![],
+                scene_records: vec![],
+            },
+        };
+        let (pin, token) = page::claim_question(&scope, proof)?;
+        drop(pin);
+        Ok((scope, token))
+    }
+
+    pub(crate) fn check_disabled_reader_notice(
+        &self,
+        token: &SelectionToken,
+        request: &SelectedReaderRequest,
+        model: &mut impl LLMEngine,
+    ) -> Result<()> {
+        use crate::{
+            conversation::selected_reviewed_save::WriterDisplay,
+            workflow::orchestrator::stock_reader::staged_question_scene,
+        };
+        let route = self.route(token, request, model, true, &mut || Ok(()), &mut || Ok(()))?;
+        let Route::Notice(message) = route else {
+            anyhow::bail!("Disabled Reader request did not produce a notice");
+        };
+        assert_eq!(message, "Reader is turned off.");
+        let revision = self.user_revision();
+        let question = self.user().text.as_deref().context("Missing question")?;
+        let saved = displayed(page::save_notice(
+            self,
+            token,
+            (revision, message),
+            |tail| {
+                let page = staged_question_scene(&format!(
+                    "{}\n\n{}{tail}",
+                    crate::conversation_layout::CONVERSATION_TITLE,
+                    crate::workflow::resident_output::format_question(question),
+                ));
+                let mut observed = self.submitted.visit().clone();
+                observed.content_revision = Some(digest(&page));
+                Ok((observed, native_text::read(&page)?))
+            },
+        ));
+        assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
+        let armed = saved.next.context("Notice did not arm another edit")?;
+        assert_eq!(
+            armed.history_boundary()?.1,
+            format_exchange(question, message)
+        );
+        assert!(matches!(armed.writer_display, Some(WriterDisplay::Notice(id)) if id == revision));
+        Ok(())
+    }
+
+    pub(crate) fn check_typed_note(
+        reader: &SelectedAdmission,
+        policy: ReaderPreferences,
+        binding: SelectedBindingCandidate,
+        submitted: SelectedSubmittedReader,
+        proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+        model: &mut impl LLMEngine,
+        revise: bool,
+    ) -> Result<crate::conversation::SelectedWriterAcknowledgment> {
+        let (scope, request, token) =
+            Self::claimed_editor_question(reader, policy, binding, submitted, proof)?;
+        assert!(matches!(
+            scope.writer_route(revise, false),
+            Route::Notice("Writer is turned off.")
+        ));
+        if !revise {
+            assert!(matches!(
+                scope.writer_route(true, true),
+                Route::Notice(crate::conversation_feedback::MISSING_DRAFT)
+            ));
+        }
+        let route = scope.route(
+            &token,
+            &request,
+            model,
+            true,
+            &mut || Ok(()),
+            &mut || Ok(()),
+        )?;
+        let Route::Writer(note) = route else {
+            anyhow::bail!("Typed message did not reach Writer");
+        };
+        assert_eq!(note == TypedNote::Refine, revise);
+        let mut run = |accepted: &SelectionToken| {
+            crate::writer::selected::run_typed(
+                reader,
+                &scope.policy,
+                &scope.binding,
+                &mut accepted.clone(),
+                &scope.submitted,
+                &request,
+                note,
+                "fixture",
+                model,
+                None,
+                &mut || false,
+            )
+        };
+        let result = run(&token)?;
+        let Some(SelectedWriterPublication::Published {
+            publication,
+            acknowledgment,
+        }) = result.publication
+        else {
+            anyhow::bail!(
+                "Expected fresh typed Writer draft, got {:?}",
+                result.report.status
+            );
+        };
+        assert!(!publication.replayed);
+        assert_eq!(acknowledgment.written.outcome, Outcome::Generated);
+        assert_eq!(acknowledgment.written.exchange, scope.user().exchange);
+        drop(page::pin_writer_output(
+            &scope,
+            &publication.token,
+            &acknowledgment,
+        )?);
+        assert!(page::pin_writer_output(&scope, &token, &acknowledgment).is_err());
+        if let Ok(stale) = run(&token) {
+            assert!(stale.publication.is_none());
+        }
+        Ok(*acknowledgment)
+    }
+}

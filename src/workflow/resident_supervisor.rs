@@ -163,7 +163,6 @@ impl GroupBaseline {
             group: Identity::of(&group.metadata()?),
             parent,
         };
-        baseline.validate()?;
         ensure!(
             baseline.observe()? == GroupObservation::Populated,
             "group changed during capture"
@@ -199,43 +198,78 @@ impl GroupBaseline {
         self.current_process()
     }
 
-    fn current_process(&self) -> Result<()> {
-        let membership = PathBuf::from(format!("/proc/{}/cgroup", self.parent.pid));
-        let check = || -> Result<()> {
+    fn check_member(&self, process: &ProcessIdentity) -> Result<String> {
+        ensure!(
+            ProcessIdentity::read(process.pid)? == *process,
+            "group process incarnation changed"
+        );
+        let membership = text(
+            &PathBuf::from(format!("/proc/{}/cgroup", process.pid)),
+            16 * 1024,
+        )?;
+        validate_membership(&membership, &self.unit)?;
+        for (name, expected) in [
+            ("mnt", &self.context.mount_namespace),
+            ("cgroup", &self.context.cgroup_namespace),
+        ] {
             ensure!(
-                ProcessIdentity::read(self.parent.pid)? == self.parent,
-                "group process incarnation changed"
+                Identity::of(&fs::metadata(format!("/proc/{}/ns/{name}", process.pid))?)
+                    == *expected,
+                "group process namespace changed"
             );
-            validate_membership(&text(&membership, 16 * 1024)?, &self.unit)?;
-            for (name, expected) in [
-                ("mnt", &self.context.mount_namespace),
-                ("cgroup", &self.context.cgroup_namespace),
-            ] {
-                ensure!(
-                    Identity::of(&fs::metadata(format!(
-                        "/proc/{}/ns/{name}",
-                        self.parent.pid
-                    ))?) == *expected,
-                    "group process namespace changed"
-                );
-            }
-            Ok(())
-        };
-        check()?;
+        }
+        Ok(membership)
+    }
+
+    fn current_process(&self) -> Result<()> {
+        self.check_member(&self.parent)?;
         ensure!(
             self.observe()? == GroupObservation::Populated,
             "caller no longer owns populated group"
         );
-        check()
+        self.check_member(&self.parent)?;
+        Ok(())
     }
 
     fn observe_with(
         &self,
         read: impl Fn(&Path) -> Result<GroupContext>,
     ) -> Result<GroupObservation> {
-        self.validate()?;
-        let before = read(&self.mount_path)?;
-        ensure!(before.identity == self.context, "cgroup context changed");
+        Ok(Self::observe_groups([self], read)?[0])
+    }
+
+    // A single pulse samples all services under one fresh mount/slice bracket.
+    // Each name is still opened twice. Never reuse either context across pulses.
+    fn observe_groups<const N: usize>(
+        groups: [&Self; N],
+        read: impl Fn(&Path) -> Result<GroupContext>,
+    ) -> Result<[GroupObservation; N]> {
+        let first = groups.first().context("empty group observation")?;
+        for group in groups {
+            group.validate()?;
+            ensure!(
+                group.mount_path == first.mount_path && group.context == first.context,
+                "different cgroup contexts"
+            );
+        }
+        let before = read(&first.mount_path)?;
+        ensure!(before.identity == first.context, "cgroup context changed");
+        let mut results = [GroupObservation::OriginalAbsent; N];
+        for (group, result) in groups.iter().zip(&mut results) {
+            *result = group.sample(&before)?;
+        }
+        let after = read(&first.mount_path)?;
+        ensure!(
+            after.identity == first.context,
+            "cgroup context changed during lookup"
+        );
+        for (group, result) in groups.iter().zip(results) {
+            group.confirm_name(&after, result)?;
+        }
+        Ok(results)
+    }
+
+    fn sample(&self, before: &GroupContext) -> Result<GroupObservation> {
         let result = match open_at(&before.slice, &self.unit, true, false) {
             Ok(group) => {
                 ensure!(
@@ -253,11 +287,10 @@ impl GroupBaseline {
             }
             Err(error) => return Err(error.into()),
         };
-        let after = read(&self.mount_path)?;
-        ensure!(
-            after.identity == self.context,
-            "cgroup context changed during lookup"
-        );
+        Ok(result)
+    }
+
+    fn confirm_name(&self, after: &GroupContext, result: GroupObservation) -> Result<()> {
         // Missing events/parents and replaced names are never deletion evidence.
         match open_at(&after.slice, &self.unit, true, false) {
             Ok(group) => {
@@ -275,7 +308,7 @@ impl GroupBaseline {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(result)
+        Ok(())
     }
 
     fn validate(&self) -> Result<()> {
@@ -543,7 +576,7 @@ impl Lease {
             Err(error) => return Err(error.into()),
         };
         let file_metadata = file.metadata()?;
-        let bytes = read_record(&directory)?;
+        let bytes = read_record(&directory, &file, &file_metadata)?;
         let record: LeaseRecord = serde_json::from_slice(&bytes)?;
         record.validate()?;
         ensure!(
@@ -594,12 +627,11 @@ impl Lease {
     }
 
     pub fn current(&self) -> Result<()> {
+        let named = open_at(&self.directory, LEASE_NAME, false, false)?;
+        let before = named.metadata()?;
         ensure!(
             same_file(&self.file_metadata, &self.file.metadata()?)
-                && same_file(
-                    &self.file_metadata,
-                    &open_at(&self.directory, LEASE_NAME, false, false)?.metadata()?
-                ),
+                && same_file(&self.file_metadata, &before),
             "lease inode changed"
         );
         ensure!(
@@ -608,7 +640,7 @@ impl Lease {
             "lease directory changed"
         );
         ensure!(
-            read_record(&self.directory)? == self.bytes,
+            read_record(&self.directory, &named, &before)? == self.bytes,
             "lease bytes changed"
         );
         ensure!(
@@ -641,9 +673,9 @@ fn absent_record(path: &Path, directory: &File, identity: &Identity) -> Result<(
     current()
 }
 
-fn read_record(directory: &File) -> Result<Vec<u8>> {
-    let mut file = open_at(directory, LEASE_NAME, false, false)?;
-    let before = file.metadata()?;
+// Read the fresh descriptor whose identity was just checked. Reopen the
+// name after the read to detect replacement while the descriptor was held.
+fn read_record(directory: &File, file: &File, before: &Metadata) -> Result<Vec<u8>> {
     ensure!(
         before.is_file()
             && before.nlink() == 1
@@ -653,12 +685,12 @@ fn read_record(directory: &File) -> Result<Vec<u8>> {
             && before.len() <= RECORD_LIMIT,
         "lease file metadata refused"
     );
-    let mut bytes = Vec::new();
-    (&mut file).take(RECORD_LIMIT + 1).read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity(before.len() as usize + 1);
+    file.take(before.len() + 1).read_to_end(&mut bytes)?;
     let after = file.metadata()?;
     ensure!(
         bytes.len() as u64 == before.len()
-            && same_file(&before, &after)
+            && same_file(before, &after)
             && same_file(
                 &after,
                 &open_at(directory, LEASE_NAME, false, false)?.metadata()?

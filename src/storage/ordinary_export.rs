@@ -212,7 +212,7 @@ impl Store {
             self.export_write_locked(
                 &inner,
                 destination,
-                &backup,
+                &backup.objects,
                 &bytes,
                 &mut attempted,
                 publish,

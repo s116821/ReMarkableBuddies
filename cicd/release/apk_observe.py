@@ -49,7 +49,7 @@ def observe(expected_spki):
                      firmware=RM1_FIRMWARE,path='/'+RM1_BINARY,source_sha=build['source']['sha'],
                      apk_sha256=sha(package),apk_bytes=sizes[arch])
    if build['build']['profile']==RM2_PROFILE:
-    policy=rm2_policy()
+    policy=rm2_policy(build['sdk']['tag'])
     recovery_path='home/root/.local/lib/remarkable-buddies/resident-recovery.json'
     resident={
      'name': 'remarkable-buddies', 'version': version, 'apk_sha256': sha(package), 'apk_bytes': sizes[arch],

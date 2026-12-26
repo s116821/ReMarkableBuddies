@@ -491,6 +491,7 @@ fn exact_shared_media_survives_logical_deletion_and_reports_absence() {
             turn: request.id,
             image: image.clone(),
             observation: observation(),
+            stock_page_order: None,
             width: dimensions.0,
             height: dimensions.1,
             purpose: "overview".into(),
@@ -570,6 +571,7 @@ fn prepared_input(conversation: Uuid) -> (Turn, ImageInput) {
             media_type: "image/png".into(),
         },
         observation: observation(),
+        stock_page_order: None,
         width: dimensions.0,
         height: dimensions.1,
         purpose: "overview".into(),
@@ -670,6 +672,7 @@ fn uncertain_export_discovery_requires_exact_unique_marker() {
         operation,
         outcome: Outcome::ReconcileRequired,
         attempt: None,
+        capacities: None,
     };
     assert_eq!(
         association.title_marker(),

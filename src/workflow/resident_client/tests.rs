@@ -77,7 +77,13 @@ impl Drop for Fixture {
     }
 }
 fn claim(store: &Store, conversation: Uuid, frame: &Frame) -> Result<()> {
-    reserve(store, conversation, frame, frame.fingerprint().unwrap())
+    reserve(
+        store,
+        conversation,
+        frame,
+        frame.fingerprint().unwrap(),
+        None,
+    )
 }
 
 #[test]
@@ -168,9 +174,213 @@ fn observed_and_unknown_replies_never_release_conversation() {
         };
         finish(&store, &original, outcome.clone()).unwrap();
         finish(&store, &original, outcome).unwrap();
-        assert_eq!(attempts(&store).unwrap()[0].reply, Some(reply));
+        assert_eq!(attempts(&store).unwrap()[0].reply, Some(reply.clone()));
         assert!(finish(&store, &original, Outcome::NotDispatched {}).is_err());
         assert!(claim(&store, conversation, &request(51, 14)).is_err());
+
+        // A draft acknowledgement has its own reservation on the same
+        // conversation. A lost clear cannot replay or release navigation.
+        let receipt = |n| Frame {
+            operation: OperationId(id(n)),
+            message: Message::Request(Command::AcknowledgeDraft {
+                draft: OperationId(id(n)),
+                retained: true,
+            }),
+            ..original.clone()
+        };
+        let clear = receipt(52);
+        claim(&store, conversation, &clear).unwrap();
+        assert!(claim(&store, conversation, &receipt(53)).is_err());
+        finish(
+            &store,
+            &clear,
+            Outcome::HistoricalReply {
+                frame: encode(&response(&clear, Reply::DraftCleared)).unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(claim(&store, conversation, &clear).is_err());
+
+        // Returning a saved answer shares the editor reservation. An
+        // unconfirmed insertion must not release the writer or navigation.
+        let edit = Frame {
+            operation: OperationId(id(54)),
+            message: Message::Request(Command::InsertText(TextInsertion {
+                page: facts().page(),
+                before: "Q: Double that.\n".into(),
+                after: "A: 4\n".into(),
+                text: "\nA: 8\n".into(),
+            })),
+            ..original.clone()
+        };
+        claim(&store, conversation, &edit).unwrap();
+        assert!(claim(&store, conversation, &receipt(53)).is_err());
+        finish(
+            &store,
+            &edit,
+            Outcome::HistoricalReply {
+                frame: encode(&response(&edit, Reply::TextInserted)).unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(claim(&store, conversation, &edit).is_err());
+        let lost = receipt(53);
+        claim(&store, conversation, &lost).unwrap();
+        if reply == Reply::Indeterminate {
+            finish(
+                &store,
+                &lost,
+                Outcome::HistoricalReply {
+                    frame: encode(&response(&lost, Reply::Indeterminate)).unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        let previous = Uuid::from_bytes(*lost.operation.0.as_bytes());
+        let next = Uuid::from_bytes(*id(55).as_bytes());
+        let format = || {
+            let bytes = fs::read(store.paths.data.join(JOURNAL_FILE)).unwrap();
+            serde_json::from_slice::<State>(&bytes).unwrap().format
+        };
+        supersede_draft_clear(&store, conversation, Uuid::new_v4(), next).unwrap();
+        assert_eq!(format(), 2);
+        assert!(claim(&store, conversation, &receipt(55)).is_err());
+        supersede_draft_clear(&store, conversation, previous, next).unwrap();
+        assert_eq!(format(), 3);
+        let entries = attempts(&store).unwrap();
+        let prior = entries.last().unwrap();
+        assert_eq!(
+            prior.reply,
+            (reply == Reply::Indeterminate).then_some(Reply::Indeterminate)
+        );
+        assert!(!prior.known_not_dispatched);
+        assert!(claim(&store, conversation, &lost).is_err());
+        claim(&store, conversation, &receipt(55)).unwrap();
+        assert_eq!(format(), 3);
+        assert!(claim(&store, conversation, &request(51, 14)).is_err());
+    }
+}
+
+#[test]
+fn interrupted_exchange_requires_readback_even_with_an_editor_receipt() {
+    let fixture = Fixture::new();
+    let conversation = Uuid::new_v4();
+    let title = crate::conversation_layout::CONVERSATION_TITLE;
+    let secret = "unsent composer draft á";
+    let span = TextSpan {
+        page: facts().page(),
+        before: format!("{title}\n\n"),
+        text: "Q: double that\n\nA: 8\n".into(),
+        after: "Q: first\n\nA: 4\n".into(),
+    };
+    let baseline = "a".repeat(64);
+    let with_draft = TextSpan {
+        before: format!("{title}\n{secret}\n"),
+        ..span.clone()
+    };
+    for (n, (command, editor_reply, composer_omitted)) in [
+        (Command::RemoveText(span), Reply::TextRemoved, false),
+        (
+            Command::InsertText(with_draft.clone()),
+            Reply::TextInserted,
+            true,
+        ),
+        (Command::RemoveText(with_draft), Reply::TextRemoved, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let edit = Frame {
+            message: Message::Request(command),
+            ..request(70 + n as u32, 14)
+        };
+        {
+            let store = fixture.open();
+            reserve(
+                &store,
+                conversation,
+                &edit,
+                edit.fingerprint().unwrap(),
+                Some(HistorySave::new("c".repeat(64), baseline.clone())),
+            )
+            .unwrap();
+            let mut journal: State =
+                files::json(&store.paths.data.join(JOURNAL_FILE), MAX_JOURNAL as u64).unwrap();
+            let saved_request = decode(&journal.attempts[n].frame).unwrap();
+            let saved_span = match &saved_request.frame().message {
+                Message::Request(Command::InsertText(span) | Command::RemoveText(span)) => span,
+                _ => panic!("saved request is not a history edit"),
+            };
+            assert_eq!(saved_span.before, format!("{title}\n\n"));
+            assert!(!String::from_utf8_lossy(saved_request.encoded()).contains(secret));
+            assert_eq!(
+                saved_request.fingerprint() != edit.fingerprint().unwrap(),
+                composer_omitted
+            );
+            assert_eq!(journal.format, if composer_omitted { 4 } else { 2 });
+            if composer_omitted {
+                journal.format = 3;
+                assert!(journal.validate(journal.actor).is_err());
+                journal.format = 4;
+                let proof = journal.attempts[n].history.as_mut().unwrap();
+                proof.composer_omitted_request_sha256 = Some(saved_request.fingerprint());
+                assert!(journal.validate(journal.actor).is_err());
+            }
+            if n == 1 {
+                let projected_response = Outcome::HistoricalReply {
+                    frame: encode(&response(saved_request.frame(), editor_reply.clone())).unwrap(),
+                };
+                assert!(finish(&store, &edit, projected_response).is_err());
+                assert!(attempts(&store).unwrap()[n].reply.is_none());
+                finish(
+                    &store,
+                    &edit,
+                    Outcome::HistoricalReply {
+                        frame: encode(&response(&edit, editor_reply)).unwrap(),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let store = fixture.open();
+        let prior = attempts(&store).unwrap().pop().unwrap();
+        assert_eq!(prior.composer_omitted(), composer_omitted);
+        assert_eq!(prior.reply, (n == 1).then_some(Reply::TextInserted));
+        assert!(!prior.editor_effect_resolved());
+        assert!(
+            settle_history(&store, conversation, None, |_, _, _, _| bail!(
+                "changed scene"
+            ))
+            .is_err()
+        );
+        assert!(!attempts(&store)
+            .unwrap()
+            .last()
+            .unwrap()
+            .editor_effect_resolved());
+        settle_history(
+            &store,
+            conversation,
+            None,
+            |frame, original, shorter, omitted| {
+                assert_eq!(original, "c".repeat(64));
+                assert_eq!(frame.operation, edit.operation);
+                assert_eq!(shorter, baseline);
+                assert_eq!(omitted, composer_omitted);
+                Ok("b".repeat(64))
+            },
+        )
+        .unwrap();
+        drop(store);
+        let reopened = fixture.open();
+        let settled = attempts(&reopened).unwrap().pop().unwrap();
+        assert!(settled.editor_effect_resolved());
+        assert_eq!(settled.reply, prior.reply);
+        assert!(claim(&reopened, conversation, &edit).is_err());
+        settle_history(&reopened, conversation, None, |_, _, _, _| {
+            panic!("already settled")
+        })
+        .unwrap();
     }
 }
 
@@ -180,7 +390,7 @@ fn wrong_reply_and_wrong_journal_digest_preserve_reservation() {
     let store = f.open();
     let original = request(50, 13);
     let conversation = Uuid::new_v4();
-    assert!(reserve(&store, conversation, &original, [0; 32]).is_err());
+    assert!(reserve(&store, conversation, &original, [0; 32], None).is_err());
     assert!(!store.paths.data.join(JOURNAL_FILE).exists());
     claim(&store, conversation, &original).unwrap();
     let bytes = fs::read(store.paths.data.join(JOURNAL_FILE)).unwrap();
@@ -286,6 +496,7 @@ fn retained_attempt_capacity_refuses_without_evicting_history() {
             frame: encode(&request).unwrap(),
             sha256: digest(&request).unwrap(),
             outcome: Outcome::NotDispatched {},
+            history: None,
         });
     }
     persist(&path, &state).unwrap();
@@ -305,6 +516,7 @@ fn legacy_state(store: &Store, conversation: Uuid, outcome: Outcome) -> State {
             frame: STANDARD.encode(V1_REQUEST),
             sha256: crate::storage::digest(V1_REQUEST),
             outcome,
+            history: None,
         }],
     }
 }
@@ -348,9 +560,15 @@ fn v1_bytes_and_reservations_survive_upgrade_restart_and_append() {
             assert!(claim(&store, conversation, &request(70, 14)).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
         }
-        claim(&store, Uuid::new_v4(), &request(71, 15)).unwrap();
+        let next = request(71, 15);
+        ATTEMPT_DECODES.set(0);
+        claim(&store, Uuid::new_v4(), &next).unwrap();
         let appended: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let count = appended["attempts"].as_array().unwrap().len();
+        assert_eq!(ATTEMPT_DECODES.replace(0), count);
+        finish(&store, &next, Outcome::NotDispatched {}).unwrap();
+        assert_eq!(ATTEMPT_DECODES.get(), count + 1);
         assert_eq!(appended["format"], 2);
         assert_eq!(appended["attempts"][0], first["attempts"][0]);
         assert_eq!(
@@ -487,7 +705,7 @@ fn original_v2_and_v3_insert_and_select_history_survives_current_append() {
     }
 }
 #[cfg(target_os = "linux")]
-mod sockets {
+pub(super) mod sockets {
     use super::*;
     use std::{
         fs::{File, Permissions},
@@ -557,6 +775,149 @@ mod sockets {
         ready.scope.server_nonce = Some(id(6));
         send(&mut stream, &ready);
         stream
+    }
+
+    // Keep the client's original connection until the superseded worker stops.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) struct DraftExchange {
+        pub draft: OperationId,
+        pub text: String,
+        client: ResidentConnection,
+        peer: thread::JoinHandle<()>,
+        disconnect: bool,
+        _fixture: Fixture,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    impl DraftExchange {
+        pub(in crate::workflow) fn start(
+            ledger: &crate::conversation::Ledger,
+            binding: DraftBinding,
+            operation: Uuid,
+            text: &'static str,
+            disconnect: bool,
+            answering: bool,
+        ) -> Result<Self> {
+            let f = Fixture::new();
+            fs::create_dir(&f.0)?;
+            let (listener, directory, uid) = endpoint(&f);
+            let draft = OperationId(SdkUuid::parse(&operation.to_string()).unwrap());
+            let expected = binding.clone();
+            let (sent, ready) = std::sync::mpsc::channel();
+            let peer = thread::spawn(move || {
+                let mut stream = accept(&listener);
+                let wait = read(&mut stream);
+                assert_eq!(
+                    wait.message,
+                    Message::Request(if answering {
+                        Command::WaitForDraftWithProgress(expected)
+                    } else {
+                        Command::WaitForDraftWithHint(expected)
+                    })
+                );
+                send(
+                    &mut stream,
+                    &response(
+                        &wait,
+                        Reply::DraftSubmitted {
+                            draft,
+                            revision: 1,
+                            text: text.into(),
+                        },
+                    ),
+                );
+                sent.send(()).unwrap();
+                let ack = read(&mut stream);
+                assert_eq!(ack.operation, draft);
+                assert_eq!(
+                    ack.message,
+                    Message::Request(Command::AcknowledgeDraft {
+                        draft,
+                        retained: true,
+                    })
+                );
+                if !disconnect {
+                    send(&mut stream, &response(&ack, Reply::DraftCleared));
+                }
+            });
+            let mut client = ResidentConnection::connect(
+                ledger.store().clone(),
+                directory,
+                uid,
+                runtime_scope(),
+                OperationId(id(61)),
+                end(),
+            )?;
+            client.start_wait_for_draft_with_feedback(
+                OperationId(id(62)),
+                binding,
+                answering,
+                end(),
+                &mut || Ok(()),
+            )?;
+            ready.recv_timeout(Duration::from_secs(3))?;
+            let Some(Reply::DraftSubmitted { draft, text, .. }) =
+                client.finish_wait_for_draft(end(), &mut || Ok(()))?
+            else {
+                bail!("Expected an explicit editor submission");
+            };
+            Ok(Self {
+                draft,
+                text,
+                client,
+                peer,
+                disconnect,
+                _fixture: f,
+            })
+        }
+
+        pub(in crate::workflow) fn acknowledge(
+            self,
+            ledger: &crate::conversation::Ledger,
+            user: crate::conversation::SubmittedUser,
+        ) -> Result<Option<crate::conversation::SubmittedUser>> {
+            let Self {
+                draft,
+                mut client,
+                peer,
+                disconnect,
+                _fixture,
+                ..
+            } = self;
+            user.check_current(ledger)?;
+            let result = client.acknowledge_draft_with_progress(
+                user.turn().conversation,
+                draft,
+                draft,
+                true,
+                end(),
+                &mut || Ok(()),
+            );
+            peer.join().unwrap();
+            if disconnect {
+                let error = result.unwrap_err().downcast::<EffectFailure>()?;
+                assert!(
+                    matches!(error.lost, LostRequest::Indeterminate { operation, .. } if operation == draft)
+                );
+                return Ok(None);
+            }
+            assert_eq!(result?, Reply::DraftCleared);
+            Ok(Some(user))
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn submit_draft(
+        ledger: &crate::conversation::Ledger,
+        binding: DraftBinding,
+        operation: Uuid,
+        text: &'static str,
+        disconnect: bool,
+        retain: impl FnOnce(Uuid, &str) -> Result<crate::conversation::SubmittedUser>,
+    ) -> Result<Option<crate::conversation::SubmittedUser>> {
+        let pending = DraftExchange::start(ledger, binding, operation, text, disconnect, false)?;
+        let user = retain(Uuid::from_bytes(*pending.draft.0.as_bytes()), &pending.text)?;
+        pending.acknowledge(ledger, user)
     }
 
     #[test]

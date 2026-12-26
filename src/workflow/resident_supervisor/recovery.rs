@@ -7,6 +7,7 @@ use super::{
 use anyhow::{bail, ensure, Context, Result};
 use nix::libc;
 use serde::Deserialize;
+use service::vendor::CompanionIdentity;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -23,6 +24,51 @@ use std::{
 pub mod activation;
 
 pub const LEASE_DIRECTORY: &str = "/run/reader-buddy-resident";
+
+// Firmware and kernel for the packaged RM2 resident recovery and vendor companion.
+pub(super) const RM2_RESIDENT_PLATFORM: (&str, &str) = ("3.28.0.172", "5.4.70-v1.6.3-rm11x");
+pub(super) const RM2_QT_PLATFORM: (&str, &str) = ("3.29.2.1", "5.4.70-v1.6.4-rm11x");
+
+#[cfg(all(
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+struct ApprovedOutput {
+    firmware: &'static str,
+    native_profile_sha256: &'static str,
+    adapter_sha256: &'static str,
+    #[cfg(feature = "installed-resident-output")]
+    supports_insert_after: bool,
+}
+
+// The shipped RM2 output approval binds the firmware to both native artifacts.
+#[cfg(all(
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+const PACKAGED_OUTPUT: ApprovedOutput = ApprovedOutput {
+    firmware: "3.28.0.172",
+    native_profile_sha256: "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146",
+    adapter_sha256: "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c",
+    #[cfg(feature = "installed-resident-output")]
+    supports_insert_after: true,
+};
+
+#[cfg(feature = "installed-resident-output")]
+const QT_EDITOR_OUTPUT: ApprovedOutput = ApprovedOutput {
+    firmware: RM2_QT_PLATFORM.0,
+    native_profile_sha256: include_str!(
+        "../../../cicd/deploy/rm2-resident/qt-editor-profile.sha256"
+    )
+    .trim_ascii(),
+    adapter_sha256: include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256")
+        .trim_ascii(),
+    supports_insert_after: true,
+};
+#[cfg(feature = "installed-resident-output")]
+const QT_EDITOR_EXECUTABLE: &str =
+    "dec257e07b443685a612a058119a88ede6dcba5365b81e265180785851ada6cc";
+
 struct Layout {
     recovery: &'static str,
     app: &'static str,
@@ -49,6 +95,10 @@ const PACKAGE: Layout = Layout {
     native_profile: "/home/root/.local/lib/remarkable-buddies/resident-profile.json",
     adapter: "/home/root/.local/lib/remarkable-buddies/libremarkable-resident.so",
 };
+const QT_PACKAGE: Layout = Layout {
+    adapter: "/home/root/.local/lib/remarkable-buddies/qt-plugins/generic/libbuddyeditor.so",
+    ..PACKAGE
+};
 pub(crate) const DEVELOPMENT_OUTPUT_PLAN: &str =
     "/home/root/.local/lib/reader-buddy/development-output/plan.json";
 const BUDDY: &str = "reader-buddy.service";
@@ -58,7 +108,6 @@ const STOCK_EXE: &str = "/usr/bin/xochitl";
 const STOCK_UNIT: &str = "/usr/lib/systemd/system/xochitl.service";
 const STOCK_DROPIN: &str =
     "/usr/lib/systemd/system/xochitl.service.d/xochitl-service-override.conf";
-const MOUNT: &str = "/sys/fs/cgroup/unified";
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const RECOVERY_SECONDS: u64 = 120;
 
@@ -172,15 +221,19 @@ pub(super) fn require_unoccupied(path: &Path) -> Result<()> {
 /// The installer creates it once per boot; service stop must never remove it.
 /// A failed publication leaves the directory occupied and cannot authorize stop.
 pub fn publish_installed(record: LeaseRecord) -> Result<Lease> {
-    publish_installed_at(record, Path::new(LEASE_DIRECTORY))
+    publish_installed_at(
+        record,
+        Path::new(LEASE_DIRECTORY),
+        CompanionIdentity::Rm2_3_28_0_172.mount(),
+    )
 }
-fn publish_installed_at(record: LeaseRecord, directory: &Path) -> Result<Lease> {
+fn publish_installed_at(record: LeaseRecord, directory: &Path, mount: &Path) -> Result<Lease> {
     ensure!(
         unsafe { libc::geteuid() } == 0,
         "installed activation requires root"
     );
     ensure!(
-        record.group.unit == BUDDY && record.group.mount_path == Path::new(MOUNT),
+        record.group.unit == BUDDY && record.group.mount_path == mount,
         "installed activation context mismatch"
     );
     // Profile admission/stock/service bracketing must precede this call. Publishing
@@ -395,11 +448,7 @@ impl Installation {
         let path = profile_path()?.context("installed recovery profile absent")?;
         let (file, profile, digest) = read_profile(path, deadline)?;
         let layout = profile.layout();
-        ensure!(
-            firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == profile.firmware
-                && text(Path::new("/proc/sys/kernel/osrelease"), 256)?.trim() == profile.kernel,
-            "recovery platform mismatch"
-        );
+        profile.check_platform()?;
         let mut artifacts = vec![file];
         for (path, hash) in [
             (layout.app, profile.app_sha256),
@@ -422,12 +471,16 @@ impl Installation {
         installation.current(deadline)?;
         Ok(installation)
     }
-    fn current(&self, deadline: Instant) -> Result<()> {
-        check_deadline(deadline)?;
+    fn require_selected_profile(&self) -> Result<()> {
         ensure!(
             profile_path()? == Some(self.profile.layout().recovery),
             "Installed recovery profile selection changed"
         );
+        Ok(())
+    }
+    fn current(&self, deadline: Instant) -> Result<()> {
+        check_deadline(deadline)?;
+        self.require_selected_profile()?;
         for artifact in &self.artifacts {
             artifact.current()?;
         }
@@ -446,11 +499,12 @@ struct Installed {
 impl Installed {
     fn load(lease: &Lease, deadline: Instant) -> Result<Self> {
         let record = lease.record();
+        let installation = Installation::load(deadline)?;
+        let mount = installation.profile.vendor().mount();
         ensure!(
-            record.group.unit == BUDDY && record.group.mount_path == Path::new(MOUNT),
+            record.group.unit == BUDDY && record.group.mount_path == mount,
             "lease is not installed Buddy activation"
         );
-        let installation = Installation::load(deadline)?;
         ensure!(
             installation.digest == record.recovery_profile_sha256,
             "original recovery profile mismatch"
@@ -460,7 +514,8 @@ impl Installed {
             profile, artifacts, ..
         } = installation;
         let before = service::observe(HELPER, deadline)?;
-        let helper_group = GroupBaseline::capture(Path::new(MOUNT), HELPER)?;
+        let helper_group = GroupBaseline::capture(mount, HELPER)
+            .context("capture stock recovery helper service group")?;
         let after = service::observe(HELPER, deadline)?;
         ensure!(before == after, "helper changed during admission");
         helper_state(&before, helper_group.parent(), &profile.helper_policy)?;
@@ -475,7 +530,9 @@ impl Installed {
         let vendor = record
             .companion
             .as_deref()
-            .map(|record| service::vendor::OriginalCompanion::load(record, deadline))
+            .map(|record| {
+                service::vendor::OriginalCompanion::load(profile.vendor(), record, deadline)
+            })
             .transpose()?;
         let result = Self {
             profile,
@@ -534,8 +591,36 @@ fn hex_digest(text: &str) -> [u8; 32] {
     out
 }
 impl Profile {
+    fn check_platform(&self) -> Result<()> {
+        ensure!(
+            resident_platform_current_for(&self.firmware, &self.kernel, 256)?,
+            "recovery platform mismatch"
+        );
+        Ok(())
+    }
+
+    fn vendor(&self) -> CompanionIdentity {
+        if self.version == 6
+            && self.companion.as_deref() == Some(service::vendor::QT_EDITOR_PROFILE_ID)
+        {
+            CompanionIdentity::QtEditorPreview
+        } else {
+            CompanionIdentity::Rm2_3_28_0_172
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn output_policy(&self) -> &'static ApprovedOutput {
+        match self.vendor() {
+            CompanionIdentity::Rm2_3_28_0_172 => &PACKAGED_OUTPUT,
+            CompanionIdentity::QtEditorPreview => &QT_EDITOR_OUTPUT,
+        }
+    }
+
     fn layout(&self) -> &'static Layout {
-        if self.version == 6 {
+        if self.vendor() == CompanionIdentity::QtEditorPreview {
+            &QT_PACKAGE
+        } else if self.version == 6 {
             &PACKAGE
         } else {
             &LEGACY
@@ -552,22 +637,35 @@ impl Profile {
             use crate::workflow::resident_output::development::{
                 ADAPTER, PROFILE, REPEAT_ADAPTER, REPEAT_PROFILE,
             };
-            let matches_adapter = |profile, adapter| {
-                self.native_profile_sha256 == hex_digest(profile)
+            let matches_output = |firmware, profile, adapter| {
+                self.firmware == firmware
+                    && self.native_profile_sha256 == hex_digest(profile)
                     && self.adapter_sha256 == hex_digest(adapter)
             };
-            let approved_adapter = matches_adapter(
-                "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146",
-                "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c",
-            );
+            #[cfg(feature = "installed-resident-output")]
+            let output = self.output_policy();
             #[cfg(not(feature = "installed-resident-output"))]
+            let output = &PACKAGED_OUTPUT;
+            let approved_adapter = matches_output(
+                output.firmware,
+                output.native_profile_sha256,
+                output.adapter_sha256,
+            );
+            #[cfg(feature = "installed-resident-output")]
             let approved_adapter = approved_adapter
-                || matches_adapter(PROFILE, ADAPTER)
-                || matches_adapter(REPEAT_PROFILE, REPEAT_ADAPTER);
+                && (self.vendor() != CompanionIdentity::QtEditorPreview
+                    || self.stock_executable_sha256 == hex_digest(QT_EDITOR_EXECUTABLE));
+            #[cfg(not(feature = "installed-resident-output"))]
+            let approved_adapter = {
+                const LEGACY_OUTPUT_FIRMWARE: &str = "3.28.0.172";
+                approved_adapter
+                    || matches_output(LEGACY_OUTPUT_FIRMWARE, PROFILE, ADAPTER)
+                    || matches_output(LEGACY_OUTPUT_FIRMWARE, REPEAT_PROFILE, REPEAT_ADAPTER)
+            };
             (self.version == 5
                 || (self.version == 6 && cfg!(feature = "installed-resident-output")))
                 && self.source_mode.as_deref() == Some("resident-installed-output-v1")
-                && self.companion.as_deref() == Some(service::vendor::PROFILE_ID)
+                && self.companion.as_deref() == Some(self.vendor().id())
                 && self.development_output.is_none()
                 && approved_adapter
         }
@@ -666,8 +764,7 @@ impl Profile {
                 || self.development_definition()
                 || self.installed_output_definition())
                 && (self.version == 4 || self.development_output.is_none())
-                && self.firmware == "3.28.0.172"
-                && self.kernel == "5.4.70-v1.6.3-rm11x",
+                && (self.firmware.as_str(), self.kernel.as_str()) == self.vendor().platform(),
             "unsupported recovery profile"
         );
         let layout = self.layout();
@@ -725,7 +822,18 @@ fn require(policy: &BTreeMap<String, String>, key: &str, value: &str) -> Result<
     );
     Ok(())
 }
-pub(super) fn firmware_version(input: &str) -> Result<&str> {
+pub(super) fn resident_platform_current_for(
+    firmware: &str,
+    kernel: &str,
+    kernel_bound: u64,
+) -> Result<bool> {
+    Ok(
+        firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == firmware
+            && text(Path::new("/proc/sys/kernel/osrelease"), kernel_bound)?.trim() == kernel,
+    )
+}
+
+fn firmware_version(input: &str) -> Result<&str> {
     let mut values = input
         .lines()
         .filter_map(|line| line.strip_prefix("IMG_VERSION="));
@@ -990,7 +1098,11 @@ pub enum RecoveryOutcome {
     Restored(RestoredStock),
 }
 
-fn reclaim_recovered_copies(lease: &Lease, deadline: Instant) -> Result<()> {
+fn reclaim_recovered_copies(
+    lease: &Lease,
+    vendor: CompanionIdentity,
+    deadline: Instant,
+) -> Result<()> {
     let leaf = format!("session-{}", lease.record().activation());
     let directory = match open_at(&lease.directory, &leaf, true, false) {
         Ok(directory) => directory,
@@ -1002,11 +1114,36 @@ fn reclaim_recovered_copies(lease: &Lease, deadline: Instant) -> Result<()> {
         metadata.uid() == 0 && metadata.mode() & 0o7777 == 0o700,
         "untrusted recovered session directory"
     );
-    for (name, digest) in [
-        ("reader", lease.record().stock.executable_sha256),
-        ("adapter.so", lease.record().adapter_sha256),
+    let qt_editor = vendor == CompanionIdentity::QtEditorPreview;
+    for (name, digest, nested) in [
+        ("reader", lease.record().stock.executable_sha256, false),
+        (
+            if qt_editor {
+                "libbuddyeditor.so"
+            } else {
+                "adapter.so"
+            },
+            lease.record().adapter_sha256,
+            qt_editor,
+        ),
     ] {
-        let mut file = match open_at(&directory, name, false, false) {
+        let plugins;
+        let parent = if nested {
+            plugins = match open_at(&directory, "generic", true, false) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let info = plugins.metadata()?;
+            ensure!(
+                info.uid() == 0 && info.mode() & 0o7777 == 0o700,
+                "untrusted recovered plugin directory"
+            );
+            &plugins
+        } else {
+            &directory
+        };
+        let mut file = match open_at(parent, name, false, false) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
@@ -1021,10 +1158,12 @@ fn reclaim_recovered_copies(lease: &Lease, deadline: Instant) -> Result<()> {
         );
         ensure!(
             hash_reader(&mut file, MAX_BYTES, deadline)? == digest
-                && metadata_equal(
-                    &before,
-                    &open_at(&directory, name, false, false)?.metadata()?
-                )
+                && metadata_equal(&before, &open_at(parent, name, false, false)?.metadata()?)
+                && (!nested
+                    || super::Identity::of(&parent.metadata()?)
+                        == super::Identity::of(
+                            &open_at(&directory, "generic", true, false)?.metadata()?
+                        ))
                 && super::Identity::of(&metadata)
                     == super::Identity::of(
                         &open_at(&lease.directory, &leaf, true, false)?.metadata()?
@@ -1032,7 +1171,7 @@ fn reclaim_recovered_copies(lease: &Lease, deadline: Instant) -> Result<()> {
             "recovered session copy changed"
         );
         let name = CString::new(name)?;
-        if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
             return Err(std::io::Error::last_os_error()).context("reclaim recovered session copy");
         }
     }
@@ -1095,7 +1234,9 @@ pub fn run_installed() -> Result<RecoveryOutcome> {
             "Archived recovered activation {}",
             backend.lease.record().activation()
         );
-        if let Err(error) = reclaim_recovered_copies(&backend.lease, deadline) {
+        if let Err(error) =
+            reclaim_recovered_copies(&backend.lease, backend.installed.profile.vendor(), deadline)
+        {
             log::warn!("Could not reclaim recovered session copies: {error:#}");
         }
     }
@@ -1131,10 +1272,11 @@ struct Native {
 impl Native {
     fn stock_group(&self, deadline: Instant) -> Result<Option<super::Identity>> {
         let original = &self.lease.record().group.context;
-        let before = super::GroupContext::read(Path::new(MOUNT))?;
+        let mount = self.installed.profile.vendor().mount();
+        let before = super::GroupContext::read(mount)?;
         ensure!(&before.identity == original, "stock group context changed");
         let identity = empty_group(&before.slice)?;
-        let after = super::GroupContext::read(Path::new(MOUNT))?;
+        let after = super::GroupContext::read(mount)?;
         ensure!(
             &after.identity == original && empty_group(&after.slice)? == identity,
             "stock group changed during emptiness check"
@@ -1205,7 +1347,11 @@ impl Backend for Native {
         snapshot: &service::Snapshot,
         deadline: Instant,
     ) -> Result<ProcessIdentity> {
-        let group = GroupBaseline::capture_process(Path::new(MOUNT), STOCK, snapshot.main_pid())?;
+        let group = GroupBaseline::capture_process(
+            self.installed.profile.vendor().mount(),
+            STOCK,
+            snapshot.main_pid(),
+        )?;
         verify_process(
             group.parent(),
             STOCK_EXE,

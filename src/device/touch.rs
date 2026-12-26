@@ -46,11 +46,12 @@ pub enum TriggerCorner {
 
 impl TriggerCorner {
     pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
+        const SIDE: i32 = 88;
         match self {
-            Self::UpperRight => x > 768 - 68 && y < 68,
-            Self::UpperLeft => x < 68 && y < 68,
-            Self::LowerRight => x > 768 - 68 && y > 1024 - 68,
-            Self::LowerLeft => x < 68 && y > 1024 - 68,
+            Self::UpperRight => x > 768 - SIDE && y < SIDE,
+            Self::UpperLeft => x < SIDE && y < SIDE,
+            Self::LowerRight => x > 768 - SIDE && y > 1024 - SIDE,
+            Self::LowerLeft => x < SIDE && y > 1024 - SIDE,
         }
     }
     pub fn from_string(s: &str) -> Result<Self> {
@@ -131,7 +132,6 @@ impl Touch {
         tracking: i32,
         emitter: Box<dyn DiagnosticGestureEmitter>,
     ) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
         anyhow::ensure!(
             (1..=65535).contains(&tracking),
             "Invalid diagnostic contact tag"
@@ -145,6 +145,28 @@ impl Touch {
                 ),
             "Unqualified scoped gesture device/firmware"
         );
+        Self::open_scoped_gesture(model, tracking, emitter)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn stock_scoped_gesture(
+        tracking: i32,
+        emitter: Box<dyn DiagnosticGestureEmitter>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            (1..=65535).contains(&tracking) && super::stock_notebook::matches_firmware()?,
+            "Unqualified RM2 stock gesture"
+        );
+        Self::open_scoped_gesture(DeviceModel::Remarkable2, tracking, emitter)
+    }
+
+    #[cfg(feature = "development-input-diagnostics")]
+    fn open_scoped_gesture(
+        model: DeviceModel,
+        tracking: i32,
+        emitter: Box<dyn DiagnosticGestureEmitter>,
+    ) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

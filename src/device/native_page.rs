@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const META_LIMIT: usize = 1024 * 1024;
+pub(super) const META_LIMIT: usize = 1024 * 1024;
 
 fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -103,6 +103,37 @@ fn last_opened_identity(content: &Value) -> Result<(&str, &str)> {
     Ok((page, visit))
 }
 
+/// cPages can persist the deletion bit as an integer (observed on 3.29.2.1).
+/// Document metadata uses a different, top-level flag.
+pub(crate) fn page_deleted(row: &Value) -> Result<bool> {
+    let Some(deleted) = row.get("deleted") else {
+        return Ok(false);
+    };
+    match &deleted["value"] {
+        Value::Bool(value) => Ok(*value),
+        Value::Number(value) if value.as_u64() == Some(1) => Ok(true),
+        Value::Number(value) if value.as_u64() == Some(0) => Ok(false),
+        _ => anyhow::bail!("unknown page deletion state"),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn page_marked_deleted(content: &Value, target: crate::storage::Uuid) -> Result<bool> {
+    let target = target.to_string();
+    let entries = content["cPages"]["pages"]
+        .as_array()
+        .context("saved notebook pages absent")?;
+    let mut matching = entries.iter().filter(|entry| {
+        entry["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&target))
+    });
+    let Some(entry) = matching.next() else {
+        return Ok(false);
+    };
+    Ok(page_deleted(entry)? && matching.next().is_none())
+}
+
 /// Visible (ordering key, page ID) pairs from the saved notebook.
 pub(crate) fn saved_page_order(content: &Value) -> Result<Vec<(&str, &str)>> {
     let pages = content["cPages"]["pages"]
@@ -114,7 +145,7 @@ pub(crate) fn saved_page_order(content: &Value) -> Result<Vec<(&str, &str)>> {
     );
     let mut order = Vec::new();
     for entry in pages {
-        if entry["deleted"]["value"] == true {
+        if page_deleted(entry)? {
             continue;
         }
         let id = entry["id"].as_str().context("Missing ordered page ID")?;
@@ -187,8 +218,50 @@ fn last_open(settings: &Path) -> Result<Option<String>> {
     parse_last_open(std::str::from_utf8(&bytes)?)
 }
 
+/// An explicitly empty LastOpen from the observed stock session.
+#[derive(Debug)]
+pub(crate) struct NoOpenDocument {
+    pub(crate) session: String,
+}
+
+impl std::fmt::Display for NoOpenDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No open document")
+    }
+}
+
+fn require_open_document(settings: &Path, session: &str) -> Result<String> {
+    if let Some(document) = last_open(settings)? {
+        return Ok(document);
+    }
+    // Only a closed notebook needs a new, session-checked reading. Keep
+    // ordinary page observation on its existing fast path.
+    read_document_in_session(settings, session, || {
+        session_matches(Path::new("/proc"), session)
+    })
+}
+
+pub(crate) fn read_document_in_session(
+    settings: &Path,
+    session: &str,
+    mut session_is_current: impl FnMut() -> Result<bool>,
+) -> Result<String> {
+    ensure!(
+        session_is_current()?,
+        "Native session changed before reading LastOpen"
+    );
+    let document = last_open(settings)?;
+    ensure!(
+        session_is_current()?,
+        "Native session changed while reading LastOpen"
+    );
+    document.with_context(|| NoOpenDocument {
+        session: session.to_owned(),
+    })
+}
+
 pub fn observed_owner(root: &Path, settings: &Path, session: String) -> Result<Owner> {
-    let document = last_open(settings)?.context("No open document")?;
+    let document = require_open_document(settings, &session)?;
     let metadata: Value = serde_json::from_slice(&bounded(
         &root.join(format!("{document}.metadata")),
         META_LIMIT,
@@ -235,11 +308,130 @@ pub(crate) struct NavigationMetadata {
     pub orientation: remarkable_open_sdk::navigation::gesture::Orientation,
 }
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "development-resident-bootstrap",
-    feature = "development-input-diagnostics"
-))]
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ordered_pages(content: &Value) -> Result<Vec<OrderedPage>> {
+    let entries = content["cPages"]["pages"]
+        .as_array()
+        .context("Missing navigation page order")?;
+    ensure!(
+        !entries.is_empty() && entries.len() <= 10000,
+        "Navigation page count limit"
+    );
+    let mut order = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for entry in entries {
+        if page_deleted(entry)? {
+            continue;
+        }
+        let id = entry["id"].as_str().context("Missing navigation page ID")?;
+        let key = entry["idx"]["value"]
+            .as_str()
+            .context("Missing navigation ordering key")?;
+        ensure!(
+            uuid(id) && !key.is_empty() && key.len() <= 256 && ids.insert(id),
+            "Invalid or duplicate navigation page"
+        );
+        let redirect = if entry["redir"].is_null() {
+            None
+        } else {
+            let value = entry["redir"]["value"]
+                .as_u64()
+                .context("Unknown PDF page redirect")?;
+            ensure!(
+                content["cPages"]["original"]["value"]
+                    .as_u64()
+                    .is_some_and(|count| value < count),
+                "PDF page redirect outside original page count"
+            );
+            Some(value)
+        };
+        order.push(OrderedPage {
+            id: id.into(),
+            key: key.into(),
+            redirect,
+        });
+    }
+    order.sort_by(|a, b| a.key.cmp(&b.key));
+    ensure!(
+        !order.is_empty() && !order.windows(2).any(|p| p[0].key == p[1].key),
+        "Ambiguous navigation page order"
+    );
+    Ok(order)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn original_pdf_mapping(
+    raw: &[u8],
+    observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
+) -> Result<(u32, u32)> {
+    let content =
+        crate::config::inspection::strict_json(raw).context("Invalid original PDF page table")?;
+    ensure!(
+        content["fileType"] == "pdf",
+        "Unsupported original document type"
+    );
+    pdf_mapping(&content, observed, false)?.context("Reader page has no original PDF redirect")
+}
+
+#[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+fn ordinary_pdf_mapping(
+    raw: &[u8],
+    observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
+) -> Result<Option<(u32, u32)>> {
+    Ok(match ordinary_book_mapping(raw, observed, true, false)? {
+        Some(OriginalBookPage::Pdf { pages, redirect }) => Some((pages, redirect)),
+        _ => None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OriginalBookPage {
+    Pdf { pages: u32, redirect: u32 },
+    Epub,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn ordinary_book_mapping(
+    raw: &[u8],
+    observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
+    pdf_enabled: bool,
+    epub_enabled: bool,
+) -> Result<Option<OriginalBookPage>> {
+    let content =
+        crate::config::inspection::strict_json(raw).context("Invalid original page table")?;
+    match content["fileType"].as_str() {
+        Some("pdf") if pdf_enabled => Ok(pdf_mapping(&content, observed, true)?
+            .map(|(pages, redirect)| OriginalBookPage::Pdf { pages, redirect })),
+        // A rendered redirect distinguishes a book page from an inserted note.
+        // Only the EPUB spine can identify the sections returned by retrieval.
+        Some("epub") if epub_enabled => {
+            Ok(rendered_mapping(&content, observed, true)?.map(|_| OriginalBookPage::Epub))
+        }
+        Some("pdf" | "notebook" | "epub") => Ok(None),
+        _ => anyhow::bail!("Unsupported original document type"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pdf_mapping(
+    content: &Value,
+    observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
+    ordinary: bool,
+) -> Result<Option<(u32, u32)>> {
+    let mapping = if ordinary && is_format_one_pdf(content) {
+        legacy_pdf_mapping(content, observed)?
+    } else {
+        rendered_mapping(content, observed, ordinary)?
+    };
+    let Some((count, redirect)) = mapping else {
+        return Ok(None);
+    };
+    ensure!(count <= 256, "Invalid original PDF page count");
+    Ok(Some((count as u32, redirect as u32)))
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn is_format_one_pdf(content: &Value) -> bool {
     content["fileType"] == "pdf"
         && content.get("cPages").is_none()
@@ -248,11 +440,7 @@ pub(crate) fn is_format_one_pdf(content: &Value) -> bool {
 
 /// A format-1 PDF stores page IDs and their original PDF indices in parallel arrays.
 /// The SDK supplies the current page and its order independently.
-#[cfg(all(
-    target_os = "linux",
-    feature = "development-resident-bootstrap",
-    feature = "development-input-diagnostics"
-))]
+#[cfg(target_os = "linux")]
 pub(crate) fn legacy_pdf_mapping(
     content: &Value,
     observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
@@ -299,6 +487,60 @@ pub(crate) fn legacy_pdf_mapping(
     Ok(current)
 }
 
+#[cfg(target_os = "linux")]
+fn rendered_mapping(
+    content: &Value,
+    observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
+    allow_null_redirect: bool,
+) -> Result<Option<(u64, u64)>> {
+    let count = content["cPages"]["original"]["value"]
+        .as_u64()
+        .filter(|&count| count > 0 && (allow_null_redirect || count <= 256))
+        .context("Invalid original document page count")?;
+    let order = ordered_pages(content)?;
+    // Ordinary navigation accepts explicit null for notes. Selected PDF
+    // admission retains its stricter check on every declared redirect.
+    ensure!(
+        content["cPages"]["pages"]
+            .as_array()
+            .is_some_and(|pages| pages.iter().all(|page| {
+                page.get("redir").is_none_or(|redirect| {
+                    (allow_null_redirect && redirect.is_null())
+                        || redirect["value"]
+                            .as_u64()
+                            .is_some_and(|index| index < count)
+                })
+            })),
+        "Invalid original document redirect table"
+    );
+    ensure!(
+        order.len() == observed.order().len()
+            && order
+                .iter()
+                .zip(observed.order())
+                .all(|(row, id)| row.id == id.to_string()),
+        "Original document page order changed"
+    );
+    let mut redirects = std::collections::BTreeSet::new();
+    ensure!(
+        order
+            .iter()
+            .filter_map(|page| page.redirect)
+            .all(|index| redirects.insert(index)),
+        "Ambiguous original document redirects"
+    );
+    let page = observed.page().page.to_string();
+    let redirect = order
+        .iter()
+        .find(|row| row.id == page)
+        .context("Reader page is absent from the original document order")?
+        .redirect;
+    let Some(redirect) = redirect else {
+        return Ok(None);
+    };
+    Ok(Some((count, redirect)))
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn navigation_metadata(
     document: String,
@@ -307,58 +549,7 @@ fn navigation_metadata(
     content: &Value,
 ) -> Result<NavigationMetadata> {
     ensure!(uuid(&document), "Invalid navigation document ID");
-    let entries = content["cPages"]["pages"]
-        .as_array()
-        .context("Missing navigation page order")?;
-    ensure!(
-        !entries.is_empty() && entries.len() <= 10000,
-        "Navigation page count limit"
-    );
-    let mut order = Vec::new();
-    let mut ids = std::collections::BTreeSet::new();
-    for entry in entries {
-        let deleted = &entry["deleted"];
-        if !deleted.is_null() {
-            let value = deleted["value"]
-                .as_bool()
-                .context("Unknown page deletion state")?;
-            if value {
-                continue;
-            }
-        }
-        let id = entry["id"].as_str().context("Missing navigation page ID")?;
-        let key = entry["idx"]["value"]
-            .as_str()
-            .context("Missing navigation ordering key")?;
-        ensure!(
-            uuid(id) && !key.is_empty() && key.len() <= 256 && ids.insert(id),
-            "Invalid or duplicate navigation page"
-        );
-        let redirect = if entry["redir"].is_null() {
-            None
-        } else {
-            let value = entry["redir"]["value"]
-                .as_u64()
-                .context("Unknown PDF page redirect")?;
-            ensure!(
-                content["cPages"]["original"]["value"]
-                    .as_u64()
-                    .is_some_and(|count| value < count),
-                "PDF page redirect outside original page count"
-            );
-            Some(value)
-        };
-        order.push(OrderedPage {
-            id: id.into(),
-            key: key.into(),
-            redirect,
-        });
-    }
-    order.sort_by(|a, b| a.key.cmp(&b.key));
-    ensure!(
-        !order.is_empty() && !order.windows(2).any(|p| p[0].key == p[1].key),
-        "Ambiguous navigation page order"
-    );
+    let order = ordered_pages(content)?;
     let (page, visit) = last_opened_identity(content)?;
     let current_index = order
         .iter()
@@ -396,20 +587,33 @@ pub(crate) fn observed_navigation(
     settings: &Path,
     session: String,
 ) -> Result<NavigationMetadata> {
+    observed_navigation_with(
+        root,
+        settings,
+        session,
+        &mut |path, limit| -> Result<Value> { Ok(serde_json::from_slice(&bounded(path, limit)?)?) },
+        |_, _, _| Ok(()),
+    )
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn observed_navigation_with<T: std::borrow::Borrow<Value>>(
+    root: &Path,
+    settings: &Path,
+    session: String,
+    read: &mut impl FnMut(&Path, usize) -> Result<T>,
+    inspect: impl FnOnce(&NavigationMetadata, &Value, &Value) -> Result<()>,
+) -> Result<NavigationMetadata> {
     let document = last_open(settings)?.context("No open navigation document")?;
-    let metadata = serde_json::from_slice(&bounded(
-        &root.join(format!("{document}.metadata")),
-        META_LIMIT,
-    )?)?;
-    let content = serde_json::from_slice(&bounded(
-        &root.join(format!("{document}.content")),
-        META_LIMIT,
-    )?)?;
-    let result = navigation_metadata(document.clone(), session, &metadata, &content)?;
+    let metadata = read(&root.join(format!("{document}.metadata")), META_LIMIT)?;
+    let content = read(&root.join(format!("{document}.content")), META_LIMIT)?;
+    let (metadata, content) = (metadata.borrow(), content.borrow());
+    let result = navigation_metadata(document.clone(), session, metadata, content)?;
     ensure!(
         last_open(settings)?.as_ref() == Some(&document),
         "Navigation document changed during metadata read"
     );
+    inspect(&result, metadata, content)?;
     Ok(result)
 }
 
@@ -433,15 +637,37 @@ pub fn session_matches(proc_root: &Path, session: &str) -> Result<bool> {
     );
     let expected: u64 = expected.parse()?;
     let path = proc_root.join(pid);
-    ensure!(
-        bounded(&path.join("comm"), 256)? == b"xochitl\n",
-        "Native process identity changed"
-    );
+    let comm = bounded(&path.join("comm"), 256)?;
     let stat = String::from_utf8(bounded(&path.join("stat"), 16384)?)?;
     let fields = stat
         .rsplit_once(')')
         .context("Invalid native process stat")?
         .1;
+    match comm.as_slice() {
+        b"xochitl\n" => {}
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        b"reader\n" => {
+            // The supervisor starts its pinned copy under this name. Only
+            // recheck an existing session here, never discover one by name.
+            use crate::workflow::resident_supervisor::recovery::LEASE_DIRECTORY;
+            let parent = fields
+                .split_whitespace()
+                .nth(1)
+                .and_then(|pid| pid.parse::<u32>().ok());
+            let exe = fs::read_link(path.join("exe"))?;
+            let session = exe
+                .strip_prefix(LEASE_DIRECTORY)
+                .ok()
+                .and_then(|relative| relative.to_str())
+                .and_then(|tail| tail.strip_prefix("session-"))
+                .and_then(|leaf| leaf.strip_suffix("/reader"));
+            ensure!(
+                parent == Some(std::process::id()) && session.is_some_and(uuid),
+                "Native reader is not the supervised editor"
+            );
+        }
+        _ => anyhow::bail!("Native process identity changed"),
+    }
     let start: u64 = fields
         .split_whitespace()
         .nth(19)
@@ -454,7 +680,7 @@ pub fn session_matches(proc_root: &Path, session: &str) -> Result<bool> {
 /// It persists in the page overview, so input observation is still essential.
 /// Never infer editing permission from this read-only result alone.
 pub fn observed_candidate(root: &Path, settings: &Path, session: String) -> Result<PageState> {
-    let document = last_open(settings)?.context("No open document")?;
+    let document = require_open_document(settings, &session)?;
     let metadata: Value = serde_json::from_slice(&bounded(
         &root.join(format!("{document}.metadata")),
         META_LIMIT,
@@ -483,7 +709,8 @@ pub(crate) enum OrdinaryPage {
 #[cfg(target_os = "linux")]
 pub(crate) fn eligible_page(content: &Value, page: &Value, installed: bool) -> bool {
     let notebook = content["fileType"] == "notebook";
-    let live = page.get("deleted").is_none() || (installed && page["deleted"]["value"] == false);
+    let live =
+        page.get("deleted").is_none() || (installed && matches!(page_deleted(page), Ok(false)));
     live && (!notebook || (page["template"]["value"] == "Blank" && page.get("redir").is_none()))
 }
 
@@ -515,7 +742,7 @@ pub(crate) fn backing_page(
                 if index >= count {
                     return Ok(None);
                 }
-                if installed && candidate["deleted"]["value"] == true {
+                if installed && page_deleted(candidate)? {
                     continue;
                 }
                 if !redirects.insert(index) {
@@ -665,6 +892,89 @@ mod tests {
     use serde_json::json;
     const DOC: &str = "00000000-0000-0000-0000-000000000001";
     const PAGE: &str = "00000000-0000-0000-0000-000000000002";
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[test]
+    fn ordinary_pdf_mapping_treats_null_redirect_as_a_note_page() {
+        use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid};
+
+        let document = Uuid::parse(DOC).unwrap();
+        let original = Uuid::parse(PAGE).unwrap();
+        let note = Uuid::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let facts =
+            |page| ReaderFacts::new(PageKey { document, page }, vec![original, note]).unwrap();
+        let original_facts = facts(original);
+        let note_facts = facts(note);
+        let mut content = json!({
+            "fileType": "pdf",
+            "cPages": {"original": {"value": 1}, "pages": [
+                {"id": original.to_string(), "idx": {"value": "a"}, "redir": {"value": 0}},
+                {"id": note.to_string(), "idx": {"value": "b"}}
+            ]}
+        });
+
+        content["cPages"]["original"]["value"] = json!(257);
+        let oversized = serde_json::to_vec(&content).unwrap();
+        assert_eq!(ordinary_pdf_mapping(&oversized, &note_facts).unwrap(), None);
+        assert!(ordinary_pdf_mapping(&oversized, &original_facts).is_err());
+        assert!(original_pdf_mapping(&oversized, &original_facts).is_err());
+        let reordered = ReaderFacts::new(
+            PageKey {
+                document,
+                page: note,
+            },
+            vec![note, original],
+        )
+        .unwrap();
+        assert!(ordinary_pdf_mapping(&oversized, &reordered).is_err());
+        for file_type in ["notebook", "epub"] {
+            let non_pdf = serde_json::to_vec(&json!({"fileType": file_type})).unwrap();
+            assert_eq!(ordinary_pdf_mapping(&non_pdf, &note_facts).unwrap(), None);
+        }
+        let mut ebook = content.clone();
+        ebook["fileType"] = json!("epub");
+        let ebook = serde_json::to_vec(&ebook).unwrap();
+        assert_eq!(
+            ordinary_book_mapping(&ebook, &original_facts, false, true).unwrap(),
+            Some(OriginalBookPage::Epub)
+        );
+        assert_eq!(
+            ordinary_book_mapping(&ebook, &note_facts, false, true).unwrap(),
+            None
+        );
+        assert_eq!(
+            ordinary_book_mapping(&ebook, &original_facts, true, false).unwrap(),
+            None
+        );
+        assert!(ordinary_book_mapping(&ebook, &reordered, false, true).is_err());
+        content["cPages"]["original"]["value"] = json!(1);
+        let missing = serde_json::to_vec(&content).unwrap();
+        assert_eq!(ordinary_pdf_mapping(&missing, &note_facts).unwrap(), None);
+        assert_eq!(
+            original_pdf_mapping(&missing, &original_facts).unwrap(),
+            (1, 0)
+        );
+
+        content["cPages"]["pages"][1]["redir"] = Value::Null;
+        let explicit_null = serde_json::to_vec(&content).unwrap();
+        assert_eq!(
+            ordinary_pdf_mapping(&explicit_null, &note_facts).unwrap(),
+            None
+        );
+        assert_eq!(
+            ordinary_pdf_mapping(&explicit_null, &original_facts).unwrap(),
+            Some((1, 0))
+        );
+        assert!(original_pdf_mapping(&explicit_null, &original_facts).is_err());
+
+        for redirect in [json!("bad"), json!({"value": null}), json!({"value": 1})] {
+            content["cPages"]["pages"][1]["redir"] = redirect;
+            let invalid = serde_json::to_vec(&content).unwrap();
+            assert!(ordinary_pdf_mapping(&invalid, &original_facts).is_err());
+            assert!(ordinary_pdf_mapping(&invalid, &note_facts).is_err());
+            assert!(original_pdf_mapping(&invalid, &original_facts).is_err());
+        }
+    }
+
     #[test]
     fn navigation_order_handles_inserted_notes_and_rejects_ambiguous_redirects() {
         let note = "00000000-0000-0000-0000-000000000003";
@@ -935,6 +1245,42 @@ mod tests {
         assert!(parse_last_open("LastOpen=../escape").is_err());
         assert!(parse_last_open("LastOpen=@ByteArray()\nLastOpen=@ByteArray()").is_err());
         assert!(parse_last_open("[Other]\nLastOpen=@ByteArray()").is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[test]
+    fn saved_session_accepts_only_the_supervised_reader_copy() -> Result<()> {
+        use crate::workflow::resident_supervisor::recovery::LEASE_DIRECTORY;
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("buddy-proc-{}", uuid::Uuid::new_v4()));
+        let pid = root.join("17");
+        fs::create_dir_all(&pid)?;
+        let stat = |parent: u32| {
+            fs::write(
+                pid.join("stat"),
+                format!("17 (reader) S {parent} {}42\n", "0 ".repeat(17)),
+            )
+        };
+        stat(std::process::id())?;
+        fs::write(pid.join("comm"), "reader\n")?;
+        symlink(
+            format!("{LEASE_DIRECTORY}/session-{DOC}/reader"),
+            pid.join("exe"),
+        )?;
+        assert!(session_matches(&root, "17:42")?);
+        assert!(!session_matches(&root, "17:41")?);
+        assert!(xochitl_session(&root).is_err());
+        stat(0)?;
+        assert!(session_matches(&root, "17:42").is_err());
+        stat(std::process::id())?;
+        fs::remove_file(pid.join("exe"))?;
+        symlink("/tmp/reader", pid.join("exe"))?;
+        assert!(session_matches(&root, "17:42").is_err());
+        fs::write(pid.join("comm"), "xochitl\n")?;
+        assert!(session_matches(&root, "17:42")?);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
