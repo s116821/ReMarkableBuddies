@@ -13,13 +13,46 @@ pub(super) fn ordinary_page(
 ) -> Result<Option<OrdinaryPage>> {
     use crate::device::native_page::{is_format_one_pdf, legacy_pdf_mapping};
 
-    if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
+    if !portrait_best_fit(content) {
         return Ok(None);
     }
     if installed && is_format_one_pdf(content) {
         // A -1 redirect identifies an inserted page but has no per-page template evidence.
         return Ok(legacy_pdf_mapping(content, facts)?.map(|_| OrdinaryPage::OriginalPdf));
     }
+    let Some((pages, page)) = visible_page(content, facts, installed)? else {
+        return Ok(None);
+    };
+    crate::device::native_page::backing_page(content, pages, page, installed)
+}
+
+fn portrait_best_fit(content: &Value) -> bool {
+    content["orientation"] == "portrait" && content["zoomMode"] == "bestFit"
+}
+
+/// This unbound neighbor stays in place. Its paper is neither rendered nor written.
+#[cfg(feature = "installed-resident-output")]
+pub(super) fn preservable_neighbor(content: &Value, facts: &ReaderFacts) -> Result<bool> {
+    use crate::workflow::resident_source::original_pdf::saved_notebook::valid_template_stem;
+
+    if content["fileType"] != "notebook" || !portrait_best_fit(content) {
+        return Ok(false);
+    }
+    let Some((_, page)) = visible_page(content, facts, true)? else {
+        return Ok(false);
+    };
+    Ok(!crate::device::native_page::page_deleted(page)?
+        && page.get("redir").is_none()
+        && page["template"]["value"]
+            .as_str()
+            .is_some_and(valid_template_stem))
+}
+
+fn visible_page<'a>(
+    content: &'a Value,
+    facts: &ReaderFacts,
+    installed: bool,
+) -> Result<Option<(&'a [Value], &'a Value)>> {
     let pages = content["cPages"]["pages"]
         .as_array()
         .context("native page array absent")?;
@@ -31,7 +64,7 @@ pub(super) fn ordinary_page(
         .iter()
         .find(|p| p["id"] == page_id)
         .context("native page absent")?;
-    crate::device::native_page::backing_page(content, pages, page, installed)
+    Ok(Some((pages, page)))
 }
 
 fn order_matches(

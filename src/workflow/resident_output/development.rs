@@ -862,9 +862,7 @@ impl NativeOutputBackend {
         // place, including a user-typed heading that resembles a conversation.
         let saved = Self::saved_page_table(root, neighbor, owner)?;
         let content = crate::config::inspection::strict_json(&saved)?;
-        Ok(content["fileType"] == "notebook"
-            && source_page::ordinary_page(&content, neighbor, true)?
-                == Some(source_page::OrdinaryPage::Notebook)
+        Ok(source_page::preservable_neighbor(&content, neighbor)?
             && Self::stable_scene(&Self::scene_path(root, neighbor), owner, true, |bytes| {
                 Ok(crate::device::native_text::recognizes_ink_only(bytes)?
                     || crate::retrieval::notebook::saved_render::text_scene_strokes(bytes)?
@@ -3757,6 +3755,15 @@ mod tests {
             unsupported["orientation"] = serde_json::json!("landscape");
             std::fs::write(&table, serde_json::to_vec(&unsupported)?)?;
             assert!(read().unwrap_err().is::<StockSwipeBeforeDispatch>());
+            assert!(!ordinary()?);
+            let mut lined: serde_json::Value = serde_json::from_slice(&saved)?;
+            lined["cPages"]["pages"][0]["template"]["value"] = serde_json::json!("P Lines medium");
+            std::fs::write(&table, serde_json::to_vec(&lined)?)?;
+            assert!(ordinary()?);
+            assert_eq!(source_page::ordinary_page(&lined, &source, true)?, None);
+            assert!(test_observe_notebook_revision(&root, &source).is_err());
+            lined["cPages"]["pages"][0]["redir"] = serde_json::json!({"value": 0});
+            std::fs::write(&table, serde_json::to_vec(&lined)?)?;
             assert!(!ordinary()?);
             std::fs::write(&table, saved)?;
 

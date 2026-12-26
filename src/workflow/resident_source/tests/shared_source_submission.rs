@@ -4262,6 +4262,13 @@ fn check_ordinary_submissions(
                 image::DynamicImage::ImageRgba8(capture)
                     .write_to(&mut png, image::ImageFormat::Png)?;
                 if let Some(neighbor) = neighbor_scene {
+                    if matches!(failure, Some(InsertBeforeText)) {
+                        let path = root.join(format!("{document}.content"));
+                        let mut table: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+                        assert_eq!(table["cPages"]["pages"][1]["id"], buddy.to_string());
+                        table["cPages"]["pages"][1]["template"]["value"] = serde_json::json!("P Lines medium");
+                        std::fs::write(path, serde_json::to_vec(&table)?)?;
+                    }
                     std::fs::write(root.join(document.to_string()).join(format!("{buddy}.rm")), neighbor)?;
                 }
                 native.declare_displayed_writer_png(png.get_ref());
