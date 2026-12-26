@@ -4413,7 +4413,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         Provider,
         Local,
         NoSelection,
+        Superseded,
     }
+
+    type SubmitFollowup = Box<dyn FnOnce(Uuid, &str) -> Result<()>>;
 
     struct FailingReader {
         observation: PathBuf,
@@ -4425,6 +4428,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         saved_scene: Rc<RefCell<Vec<String>>>,
         failure: Failure,
         provider_calls: Rc<Cell<usize>>,
+        submit_followup: Option<SubmitFollowup>,
     }
 
     impl LLMEngine for FailingReader {
@@ -4457,6 +4461,14 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             }
             self.provider_calls.set(self.provider_calls.get() + 1);
             if call == self.fail_at {
+                if let Some(submit) = self.submit_followup.take() {
+                    submit(
+                        self.opened.get().context("Reader page absent")?,
+                        &self.saved_scene.borrow().concat(),
+                    )?;
+                    progress()?;
+                    return Ok("4".into());
+                }
                 if self.failure == Failure::NoSelection {
                     return Ok(json!({"intent":"reader","reading":{"status":"none"}}).to_string());
                 }
@@ -4487,13 +4499,15 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (1, false, false, Failure::Provider, false),
         (2, false, false, Failure::Provider, false),
         (2, true, false, Failure::Provider, false),
+        (2, false, false, Failure::Superseded, false),
         (2, false, true, Failure::Provider, false),
         (1, false, false, Failure::Local, false),
         (3, false, false, Failure::Provider, true),
         (1, false, false, Failure::NoSelection, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
-        let expect_notice = !edit_prefix && !depart_during_question;
+        let superseded = failure == Failure::Superseded;
+        let expect_notice = !edit_prefix && !depart_during_question && !superseded;
         let SharedReaderFixture {
             store,
             document,
@@ -4555,6 +4569,14 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             depart_during_question,
             progress_events: None,
         };
+        let submit_followup = superseded.then(|| {
+            let reader = reader.clone();
+            let reopen = policy.fixture_reopener();
+            Box::new(move |target: Uuid, saved: &str| {
+                let (policy, token) = reopen(&reader)?;
+                submit_during_handwritten_answer(&reader, &policy, &token, document, target, saved)
+            }) as SubmitFollowup
+        });
         let result = crate::workflow::bound_writer_fixture_using(
             reader,
             policy,
@@ -4573,6 +4595,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 saved_scene: fixture.saved.as_ref().unwrap().clone(),
                 failure,
                 provider_calls: provider_calls.clone(),
+                submit_followup,
             },
         );
         let expected_calls = fail_at.min(2);
@@ -4604,6 +4627,27 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             )
         });
         assert_eq!(marks.count(), usize::from(fail_at > 1));
+        if superseded {
+            let expected = ["24 / 6", EARLY_CLARIFICATION];
+            let turns: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(turns.len(), expected.len(), "{result:?}");
+            assert!(turns.iter().zip(expected).all(|(turn, text)| {
+                turn.role == Role::User
+                    && turn.outcome == Outcome::Interpreted
+                    && turn.text.as_deref() == Some(text)
+            }));
+            assert_eq!(
+                fixture.writes.borrow().as_slice(),
+                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n"]
+            );
+            continue;
+        }
         if depart_during_question {
             result.context("foreground loss discarded the accepted Reader question")?;
             let binding = records
@@ -4689,6 +4733,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 AttemptReason::NoSelection,
                 "No usable source selection was found.",
             ),
+            Failure::Superseded => unreachable!("superseded answer was checked above"),
             Failure::Local => (
                 AttemptReason::RequestFailed,
                 "This request could not be completed.",
@@ -4760,6 +4805,135 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         }
         drop((store, storage));
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+const EARLY_CLARIFICATION: &str = "I meant 30 divided by 6.";
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn submit_during_handwritten_answer(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    claim: &crate::storage::selection::SelectionToken,
+    document: Uuid,
+    page: Uuid,
+    text: &str,
+) -> Result<()> {
+    use crate::conversation::{
+        selected_reader_output::first_reader_scene_operation,
+        selected_reviewed_save::{
+            submit_handwritten_successor, LiveHandwrittenQuestion, INSTALLED_SAVED_DRAFT,
+        },
+        Ledger, Mode, Outcome, Record, Role, SelectedBindingInspection, SelectedDomainProjection,
+        SourceObservation, Turn,
+    };
+
+    let store = reader.writer_store();
+    let snapshot = store
+        .selected_snapshot(reader.scope(), MAX_ITEMS)?
+        .context("Missing handwritten question selection")?;
+    assert_eq!(&snapshot.token, claim);
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+    let binding_id = Ledger::binding_id(document, page);
+    let Some((_, Some(Record::Binding(binding)))) =
+        projection.head(Namespace::Conversation, binding_id)
+    else {
+        anyhow::bail!("missing handwritten page binding");
+    };
+    let conversation = binding.conversation;
+    let SelectedBindingInspection::HistoricalCandidate(opening) =
+        reader.inspect_buddy_binding(claim, conversation, document, page)?
+    else {
+        anyhow::bail!("missing active handwritten page binding");
+    };
+    let interpreted = store
+        .historical_predecessor_token(reader.scope(), first_reader_scene_operation(&opening))?
+        .context("Missing interpreted question before the scene claim")?;
+    let records = projection.inspect(conversation)?;
+    let question = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.role == Role::User => Some(turn),
+            _ => None,
+        })
+        .context("missing interpreted handwritten question")?;
+    assert_eq!(question.text.as_deref(), Some("24 / 6"));
+    let [capture] = question.sources.as_slice() else {
+        anyhow::bail!("expected one source for the handwritten question");
+    };
+    assert_eq!(text, "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n");
+    let root = projection.current_reference(Namespace::Conversation, conversation)?;
+    let user = projection.current_reference(Namespace::Conversation, question.id)?;
+    let saved = SourceObservation {
+        document,
+        page,
+        session: opening.receipt().source.session.clone(),
+        visit: "fixture-open-page-visit".into(),
+        content_revision: Some(digest(text.as_bytes())),
+        order_revision: None,
+        capability_revision: opening.receipt().source.capability_revision.clone(),
+        evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
+    };
+    let mut observed = SourceObservation {
+        evidence_procedure: INSTALLED_SAVED_DRAFT.into(),
+        ..saved.clone()
+    };
+    let submit = |text: &str, observation: &SourceObservation| {
+        let exchange = Uuid::new_v4();
+        submit_handwritten_successor(
+            reader,
+            policy,
+            &opening,
+            observation,
+            Turn {
+                id: writer::stage(exchange, "composer-user"),
+                conversation,
+                exchange,
+                sequence: 0,
+                role: Role::User,
+                mode: Mode::Reader,
+                outcome: Outcome::Interpreted,
+                text: Some(text.into()),
+                sources: vec![],
+                correction_of: None,
+                created_ms: question.updated_ms,
+                updated_ms: question.updated_ms,
+                completion: None,
+            },
+            text,
+            LiveHandwrittenQuestion {
+                deadline: policy.deadline(),
+                root: &root,
+                user: &user,
+                interpreted: &interpreted,
+                claim,
+                opening: &opening,
+                reused: false,
+                saved: &saved,
+            },
+        )
+    };
+    assert!(submit("save that note", &observed).is_err());
+    observed.visit = "stale-fixture-visit".into();
+    assert!(submit(EARLY_CLARIFICATION, &observed).is_err());
+    observed.visit.clone_from(&saved.visit);
+    let submitted = submit(EARLY_CLARIFICATION, &observed)?;
+    assert_eq!(submitted.user().text.as_deref(), Some(EARLY_CLARIFICATION));
+    assert!(submitted.user().sources.is_empty());
+    assert!(submit(EARLY_CLARIFICATION, &observed).is_err());
+    let request = submitted.context(reader, policy, &opening)?;
+    assert!(request.context.history().contains(question));
+    assert_eq!(request.context.request(), submitted.user());
+    assert_eq!(
+        request
+            .source
+            .resident_captures
+            .first()
+            .map(|source| source.id),
+        Some(*capture)
+    );
+    assert!(!request.images.attachments.is_empty());
     Ok(())
 }
 

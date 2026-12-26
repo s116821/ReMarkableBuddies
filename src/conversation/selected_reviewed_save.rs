@@ -41,6 +41,15 @@ impl ReviewedDraft {
 pub(crate) type SelectedReviewedSave = SelectedSubmission<true>;
 pub(crate) type SelectedSubmittedReader = SelectedSubmission<false>;
 
+// Only an interrupted question or a saved failure overrides the normal
+// target choice. A matching selection on that question can still be used.
+#[derive(Clone, Copy)]
+enum FollowupSource {
+    Conversation,
+    Notice(Uuid),
+    Question(Uuid),
+}
+
 pub(crate) struct SelectedSubmission<const SAVE: bool> {
     token: SelectionToken,
     prior_root: IntentRecordRef,
@@ -51,7 +60,7 @@ pub(crate) struct SelectedSubmission<const SAVE: bool> {
     visit: SourceObservation,
     draft: Option<ReviewedDraft>,
     native: bool,
-    notice_source: Option<Uuid>,
+    followup_source: FollowupSource,
 }
 
 impl<const SAVE: bool> SelectedSubmission<SAVE> {
@@ -333,10 +342,10 @@ impl SelectedSubmission<false> {
         records: &[Record],
         binding: &BindingReceipt,
     ) -> Result<(ContextView, receiving::RequestSource)> {
-        let target = if self.notice_source.is_none() {
-            self.native_followup_target(projection)?
-        } else {
-            None
+        let (target, source_turn) = match self.followup_source {
+            FollowupSource::Conversation => (self.native_followup_target(projection)?, None),
+            FollowupSource::Notice(id) => (None, Some(id)),
+            FollowupSource::Question(id) => (self.native_followup_target(projection)?, Some(id)),
         };
         let preferred_capture = target
             .as_ref()
@@ -361,7 +370,7 @@ impl SelectedSubmission<false> {
             &self.user,
             binding,
             preferred_capture,
-            self.notice_source,
+            source_turn,
             started_with_typed_question,
         )?;
         if let Some((used, view)) = target {
@@ -448,26 +457,15 @@ impl SelectedSubmission<false> {
                 "stock-reused-reader-scene"
             },
         );
-        let transaction = &snapshot.transaction;
-        ensure!(
-            transaction.mutation == crate::storage::selection::SelectionMutation::Commit
-                && transaction.operation == operation
-                && transaction.previous_sha256.as_deref() == Some(self.token.selection_sha256())
-                && matches!(
-                    projection.head(Namespace::Conversation, Ledger::receipt_id(operation)),
-                    Some((head, Some(Record::Receipt(claim))))
-                        if head.actor_id == store.actor_id
-                            && claim.acknowledgment.operation == operation
-                            && claim.acknowledgment.conversation == self.user.conversation
-                            && claim.acknowledgment.applied_root_revision == self.root.revision_id
-                            && claim.acknowledgment.binding == root.binding
-                            && claim.acknowledgment.records.is_empty()
-                            && claim.admitted_intent.is_none()
-                            && claim.marked_question.is_none()
-                ),
-            "Selected Reader scene claim differs from the submitted question"
-        );
-        Ok(())
+        require_current_scene_claim(
+            store,
+            snapshot,
+            projection,
+            (operation, None),
+            &self.token,
+            &self.root,
+            root,
+        )
     }
 
     /// A failed reply consumes the displayed question, just like a successful one.
@@ -833,6 +831,50 @@ pub(crate) struct LiveReaderQuestion<'a> {
     pub answer: Option<&'a (SelectionToken, SelectedReaderAcknowledgment)>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct LiveHandwrittenQuestion<'a> {
+    pub deadline: std::time::Instant,
+    pub root: &'a IntentRecordRef,
+    pub user: &'a IntentRecordRef,
+    pub interpreted: &'a SelectionToken,
+    pub claim: &'a SelectionToken,
+    pub opening: &'a SelectedBindingCandidate,
+    pub reused: bool,
+    pub saved: &'a SourceObservation,
+}
+
+fn require_current_scene_claim(
+    store: &Store,
+    snapshot: &SelectedSnapshot,
+    projection: &SelectedDomainProjection,
+    (operation, fingerprint): (Uuid, Option<&str>),
+    predecessor: &SelectionToken,
+    reference: &IntentRecordRef,
+    root: &Root,
+) -> Result<()> {
+    let transaction = &snapshot.transaction;
+    ensure!(
+        transaction.mutation == crate::storage::selection::SelectionMutation::Commit
+            && transaction.operation == operation
+            && transaction.previous_sha256.as_deref() == Some(predecessor.selection_sha256())
+            && matches!(
+                projection.head(Namespace::Conversation, Ledger::receipt_id(operation)),
+                Some((head, Some(Record::Receipt(claim))))
+                    if head.actor_id == store.actor_id
+                        && claim.acknowledgment.operation == operation
+                        && claim.acknowledgment.conversation == root.id
+                        && claim.acknowledgment.applied_root_revision == reference.revision_id
+                        && claim.acknowledgment.binding == root.binding
+                        && claim.acknowledgment.records.is_empty()
+                        && fingerprint.is_none_or(|expected| claim.fingerprint == expected)
+                        && claim.admitted_intent.is_none()
+                        && claim.marked_question.is_none()
+            ),
+        "Selected Reader scene claim differs from the submitted question"
+    );
+    Ok(())
+}
+
 /// Retain a new Submit on a live, claimed question in the same installed editor visit.
 /// The editor owner must verify that the saved observation is the displayed question.
 pub(crate) fn submit_native_successor(
@@ -874,10 +916,61 @@ pub(crate) fn submit_native_successor(
     )
 }
 
+/// Accept an editor Submit against the still-current handwritten question.
+/// The caller verifies the live editor and exact saved prefix before offering it.
+pub(crate) fn submit_handwritten_successor(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    user: Turn,
+    text: &str,
+    active: LiveHandwrittenQuestion<'_>,
+) -> Result<SelectedSubmittedReader> {
+    let mut saved = active.saved.clone();
+    ensure!(
+        policy.admits_editor()
+            && !crate::writer::is_reviewed_save_command(text)
+            && matches!(
+                saved.evidence_procedure.as_str(),
+                "installed-quiet-fresh-scene-exact-readback-v1"
+                    | "installed-quiet-reused-scene-exact-readback-v1"
+            )
+            && active.claim == binding.selection()
+            && active.interpreted.scope() == active.claim.scope()
+            && active.interpreted.store_generation() == active.claim.store_generation()
+            && active.interpreted.aggregate_generation() == active.claim.aggregate_generation()
+            && active.opening.selection().scope() == active.claim.scope()
+            && active.opening.selection().store_generation() == active.claim.store_generation()
+            && active.opening.selection().aggregate_generation()
+                == active.claim.aggregate_generation()
+            && active.opening.binding_revision() == binding.binding_revision()
+            && active.opening.binding_actor() == binding.binding_actor()
+            && active.opening.receipt() == binding.receipt(),
+        "Selected handwritten successor requires its live editor claim"
+    );
+    saved.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+    saved.order_revision = None;
+    ensure!(
+        *observation == saved,
+        "Selected handwritten successor differs from the saved editor visit"
+    );
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        Submission::HandwrittenSuccessor(active),
+    )
+}
+
 enum Submission<'a> {
     Stock,
     Native,
     NativeSuccessor(LiveReaderQuestion<'a>),
+    HandwrittenSuccessor(LiveHandwrittenQuestion<'a>),
     DisplayedWriter(WriterDisplay),
     NativeBlank,
 }
@@ -1010,6 +1103,47 @@ fn commit<const SAVE: bool>(
                     );
                     active.require_scene_claim(store, &current, &p, root)?;
                 }
+            } else if let Submission::HandwrittenSuccessor(active) = submission {
+                ensure!(
+                    prior_root == *active.root
+                        && p.current_reference(Namespace::Conversation, active.user.record_id)?
+                            == *active.user
+                        && matches!(
+                            p.head(Namespace::Conversation, active.user.record_id),
+                            Some((head, Some(Record::Turn(turn))))
+                                if head.actor_id == store.actor_id
+                                    && turn.conversation == conversation
+                                    && turn.role == Role::User
+                                    && turn.mode == Mode::Reader
+                                    && turn.outcome == Outcome::Interpreted
+                                    && turn.id != crate::writer::stage(turn.exchange, "composer-user")
+                                    && turn.sequence.checked_add(1) == Some(root.next_sequence)
+                        ),
+                    "Selected handwritten Reader question changed"
+                );
+                let operation = if active.reused {
+                    crate::writer::stage(active.user.record_id, "installed-reused-reader-scene")
+                } else {
+                    selected_reader_output::first_reader_scene_operation(active.opening)
+                };
+                let fingerprint = (!active.reused)
+                    .then(|| {
+                        Ledger::fingerprint(&(
+                            "selected-first-reader-scene-v1",
+                            active.root,
+                            active.user,
+                        ))
+                    })
+                    .transpose()?;
+                require_current_scene_claim(
+                    store,
+                    &current,
+                    &p,
+                    (operation, fingerprint.as_deref()),
+                    active.interpreted,
+                    active.root,
+                    root,
+                )?;
             } else if matches!(submission, Submission::Native) {
                 ensure!(
                     matches_latest_native_answer(&p, root, observation, store.actor_id)?,
@@ -1031,11 +1165,18 @@ fn commit<const SAVE: bool>(
                     .is_none(),
             "selected Submit was already retained"
         );
-        let mut notice_source = None;
+        let mut followup_source = match &submission {
+            Submission::HandwrittenSuccessor(active) => {
+                FollowupSource::Question(active.user.record_id)
+            }
+            _ => FollowupSource::Conversation,
+        };
         let retain_draft = !SAVE
             && matches!(
                 submission,
-                Submission::Native | Submission::DisplayedWriter(WriterDisplay::Notice(_))
+                Submission::Native
+                    | Submission::HandwrittenSuccessor(_)
+                    | Submission::DisplayedWriter(WriterDisplay::Notice(_))
             );
         let draft = if SAVE || retain_draft || matches!(submission, Submission::DisplayedWriter(_))
         {
@@ -1086,7 +1227,7 @@ fn commit<const SAVE: bool>(
                         ),
                     "Reader notice does not match its local bound capture"
                 );
-                notice_source = Some(question.id);
+                followup_source = FollowupSource::Notice(question.id);
             }
             if let Submission::DisplayedWriter(display) = submission {
                 let mut turns = records.iter().rev().filter_map(|record| match record {
@@ -1142,7 +1283,7 @@ fn commit<const SAVE: bool>(
             }
         } else if let Submission::NativeSuccessor(active) = submission {
             // A replacement keeps the same source and draft in Reader context.
-            notice_source = active.request.notice_source;
+            followup_source = active.request.followup_source;
             active.request.draft.clone()
         } else {
             None
@@ -1168,7 +1309,9 @@ fn commit<const SAVE: bool>(
                     Submission::DisplayedWriter(WriterDisplay::Blank) => {
                         bail!("Expected a displayed Writer turn")
                     }
-                    Submission::NativeSuccessor(_) => "selected-native-typed-reader-successor-v1",
+                    Submission::NativeSuccessor(_) | Submission::HandwrittenSuccessor(_) => {
+                        "selected-native-typed-reader-successor-v1"
+                    }
                 }
             },
             IntentSelectionEvidence::from_token(token),
@@ -1217,7 +1360,15 @@ fn commit<const SAVE: bool>(
             BTreeMap::new(),
             reads,
             &[],
-            &mut || policy.require_result_time(),
+            &mut || {
+                if let Submission::HandwrittenSuccessor(active) = &submission {
+                    ensure!(
+                        std::time::Instant::now() < active.deadline,
+                        "Reader request expired"
+                    );
+                }
+                policy.require_result_time()
+            },
         )?;
         ensure!(
             !publication.replayed,
@@ -1233,7 +1384,7 @@ fn commit<const SAVE: bool>(
             visit: observation.clone(),
             draft,
             native,
-            notice_source,
+            followup_source,
         })
     };
     if SAVE {

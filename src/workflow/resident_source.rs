@@ -504,7 +504,7 @@ pub(in crate::workflow) struct SelectedReaderPrefix {
     pub(in crate::workflow) question: String,
     typed: String,
     output: super::resident_output::SelectedFirstRenderer,
-    prewrite: Result<Option<crate::conversation::SourceObservation>, ()>,
+    prewrite: Result<Option<super::resident_output::ReaderReplySave>, ()>,
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -512,7 +512,7 @@ impl SelectedReaderPrefix {
     pub(in crate::workflow) fn saved_question(
         &self,
     ) -> Option<&crate::conversation::SourceObservation> {
-        self.prewrite.as_ref().ok().and_then(Option::as_ref)
+        Some(&self.prewrite.as_ref().ok()?.as_ref()?.observation)
     }
 }
 
@@ -3288,21 +3288,26 @@ impl ResidentSourceOwner {
         };
         let receipt = page.binding.receipt();
         // The watch binds its readback to the visit where typing started.
-        prefix.prewrite = match prefix.output.watch.observe(&prefix.typed) {
+        prefix.prewrite = match prefix.output.watch.observe_current_prefix(&prefix.typed) {
             Ok(None) => Ok(None),
-            Ok(Some(observation))
-                if observation.document == receipt.observed_document
-                    && observation.page == receipt.observed_page
-                    && observation.session == receipt.source.session
-                    && observation.capability_revision == receipt.source.capability_revision
-                    && !observation.visit.is_empty()
-                    && observation
+            Ok(Some(mut save))
+                if save.observation.document == receipt.observed_document
+                    && save.observation.page == receipt.observed_page
+                    && save.observation.session == receipt.source.session
+                    && save.observation.capability_revision
+                        == receipt.source.capability_revision
+                    && !save.observation.visit.is_empty()
+                    && save
+                        .observation
                         .content_revision
                         .as_deref()
                         .is_some_and(crate::storage::valid_digest)
                     && input.require_quiet().is_ok() =>
             {
-                Ok(Some(observation))
+                if !self.editor.enabled() {
+                    save.baseline = None;
+                }
+                Ok(Some(save))
             }
             _ => Err(()),
         };
