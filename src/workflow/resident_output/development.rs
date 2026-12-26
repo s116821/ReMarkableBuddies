@@ -146,16 +146,24 @@ pub(in crate::workflow) fn test_live_stock_revision(
 pub(in crate::workflow) fn test_recognizes_ordinary_page(
     root: &Path,
     facts: &ReaderFacts,
-    pixels: &[u8],
+    capture: &HistoricalCapture,
     blank_start_source: bool,
 ) -> Result<bool> {
     let metadata = std::fs::metadata(root)?;
+    if !blank_start_source && capture.dimensions() == [1404, 1872] {
+        // Compare the existing notebook scenarios with the full-frame reference.
+        let heading = NativeOutputBackend::notebook_heading(capture)?;
+        let full = image::load_from_memory(capture.png())?.into_rgba8();
+        assert!(heading
+            .pixels()
+            .eq(full.rows().take(HEADING_ROWS.end as usize + 1).flatten()));
+    }
     NativeOutputBackend::recognizes_ordinary_page(
         root,
         (metadata.uid(), metadata.gid()),
         None,
         facts,
-        image::load_from_memory(pixels)?,
+        capture,
         blank_start_source,
     )
 }
@@ -865,12 +873,55 @@ impl NativeOutputBackend {
             && saved == Self::saved_page_table(root, neighbor, owner)?)
     }
 
+    // The SDK has already decoded and verified the entire PNG. Ordinary ink
+    // checks read just the heading, including one extra row for nearby_ink.
+    fn notebook_heading(capture: &HistoricalCapture) -> Result<image::RgbaImage> {
+        use png::{BitDepth, ColorType};
+
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(capture.png()));
+        decoder.set_transformations(png::Transformations::EXPAND);
+        let mut reader = decoder.read_info()?;
+        let (color, depth) = reader.output_color_type();
+        if reader.info().interlaced || depth != BitDepth::Eight {
+            return Ok(image::load_from_memory(capture.png())?.into_rgba8());
+        }
+
+        let width = reader.info().width;
+        let rows = HEADING_ROWS.end + 1;
+        let stride = reader
+            .output_line_size(width)
+            .context("invalid heading width")?;
+        let mut band = vec![0; stride * rows as usize];
+        for row in band.chunks_exact_mut(stride) {
+            reader
+                .read_row(row)?
+                .context("incomplete notebook heading")?;
+        }
+        use image::DynamicImage as Image;
+        Ok(match color {
+            ColorType::Rgb => Image::ImageRgb8(
+                image::RgbImage::from_raw(width, rows, band).context("RGB heading")?,
+            ),
+            ColorType::Rgba => Image::ImageRgba8(
+                image::RgbaImage::from_raw(width, rows, band).context("RGBA heading")?,
+            ),
+            ColorType::Grayscale => Image::ImageLuma8(
+                image::GrayImage::from_raw(width, rows, band).context("gray heading")?,
+            ),
+            ColorType::GrayscaleAlpha => Image::ImageLumaA8(
+                image::GrayAlphaImage::from_raw(width, rows, band).context("gray alpha heading")?,
+            ),
+            ColorType::Indexed => anyhow::bail!("unexpanded notebook palette"),
+        }
+        .into_rgba8())
+    }
+
     fn recognizes_ordinary_page(
         root: &Path,
         owner: (u32, u32),
         plan: Option<&Plan>,
         facts: &ReaderFacts,
-        capture: image::DynamicImage,
+        capture: &HistoricalCapture,
         blank_start_source: bool,
     ) -> Result<bool> {
         let content_path = root.join(format!("{}.content", facts.page().document));
@@ -882,10 +933,15 @@ impl NativeOutputBackend {
         let Some(page) = source_page::ordinary_page(&content, facts, plan.is_none())? else {
             return Ok(false);
         };
-        if (capture.width(), capture.height()) != (1404, 1872) {
+        if capture.dimensions() != [1404, 1872] {
             return Ok(false);
         }
-        let image = capture.into_rgba8();
+        use source_page::OrdinaryPage;
+        let image = if page == OrdinaryPage::Notebook && !blank_start_source {
+            Self::notebook_heading(capture)?
+        } else {
+            image::load_from_memory(capture.png())?.into_rgba8()
+        };
         // Cover both observed heading positions independently of the toolbar/footer.
         let clear = |top, bottom| {
             (top..bottom).all(|y| {
@@ -894,7 +950,6 @@ impl NativeOutputBackend {
             })
         };
         let heading_clear = || clear(HEADING_ROWS.start, HEADING_ROWS.end);
-        use source_page::OrdinaryPage;
         let scene = Self::scene_path(root, facts);
         let ordinary = match page {
             #[cfg(feature = "installed-resident-output")]
@@ -1209,7 +1264,7 @@ impl NativeOutputBackend {
     fn admit_selected_notebook_source(
         &mut self,
         source: &ReaderFacts,
-        png: &[u8],
+        capture: &HistoricalCapture,
         blank_start: bool,
     ) -> Result<()> {
         self.pin.current()?;
@@ -1225,7 +1280,7 @@ impl NativeOutputBackend {
                 (0, 0),
                 None,
                 source,
-                image::load_from_memory(png)?,
+                capture,
                 blank_start,
             )?,
             "selected first page requires an ordinary source"
@@ -1373,13 +1428,21 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
-        self.admit_selected_notebook_source(source, png, false)
+    fn admit_selected_first_source(
+        &mut self,
+        source: &ReaderFacts,
+        capture: &HistoricalCapture,
+    ) -> Result<()> {
+        self.admit_selected_notebook_source(source, capture, false)
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn admit_selected_blank_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
-        self.admit_selected_notebook_source(source, png, true)
+    fn admit_selected_blank_source(
+        &mut self,
+        source: &ReaderFacts,
+        capture: &HistoricalCapture,
+    ) -> Result<()> {
+        self.admit_selected_notebook_source(source, capture, true)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1392,16 +1455,13 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn selected_neighbor_is_ordinary(&self, facts: &ReaderFacts, png: &[u8]) -> Result<bool> {
+    fn selected_neighbor_is_ordinary(
+        &self,
+        facts: &ReaderFacts,
+        capture: &HistoricalCapture,
+    ) -> Result<bool> {
         self.pin.current()?;
-        Self::recognizes_ordinary_page(
-            Path::new(NATIVE_ROOT),
-            (0, 0),
-            None,
-            facts,
-            image::load_from_memory(png)?,
-            false,
-        )
+        Self::recognizes_ordinary_page(Path::new(NATIVE_ROOT), (0, 0), None, facts, capture, false)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1787,7 +1847,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         conversation: Uuid,
         runtime: &RuntimeIdentity,
         facts: &ReaderFacts,
-        pixels: Option<&[u8]>,
+        pixels: Option<&HistoricalCapture>,
         blank_start_source: bool,
         end: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
@@ -1801,7 +1861,9 @@ impl ResidentOutputBackend for NativeOutputBackend {
         // Retain real native fixture observations even when classification refuses.
         // This diagnostic archive is not a binding or page authority registry.
         if let OutputPin::Fixture(pin) = self.pin.as_ref() {
-            let pixels = pixels.context("fixture recognition requires a capture")?;
+            let pixels = pixels
+                .context("fixture recognition requires a capture")?
+                .png();
             let stem = format!("observed-{}-{}", facts.page().page, uuid::Uuid::new_v4());
             let directory = pin.path.parent().context("development plan parent")?;
             let mut file = OpenOptions::new()
@@ -1878,11 +1940,10 @@ impl ResidentOutputBackend for NativeOutputBackend {
             ) => return Ok(PageUse::Unresolved),
             _ => {}
         }
-        let Some(pixels) = pixels else {
+        let Some(capture) = pixels else {
             // A binding lost during navigation cannot authorize ordinary placement.
             return Ok(PageUse::Unresolved);
         };
-        let capture = image::load_from_memory(pixels)?;
         use crate::conversation::HistoricalPageAssociationUnresolved::BindingMissing;
         if plan.is_none_or(|plan| plan.recognize_plain_notebook || plan.recognize_original_pdf) {
             let ordinary = matches!(
@@ -1911,7 +1972,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         // The ONLY negative shortcut is an explicit fixture proof matched to real
         // fresh native pixels; an absent binding alone cannot identify an ordinary page.
         let page = stored(facts.page().page);
-        let digest = crate::storage::digest(pixels);
+        let digest = crate::storage::digest(capture.png());
         let confirmed = match creation {
             Some(second) => second.source == page && second.png_sha256 == digest,
             None => plan.is_some_and(|plan| {

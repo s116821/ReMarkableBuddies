@@ -3191,6 +3191,7 @@ dependencies = [
  "lopdf",
  "nix 0.29.0",
  "percent-encoding",
+ "png 0.18.1",
  "pulldown-cmark",
  "quick-xml",
  "remarkable-open-sdk",

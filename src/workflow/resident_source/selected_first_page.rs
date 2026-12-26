@@ -167,9 +167,9 @@ impl ResidentSourceOwner {
         };
         ordinary_binding_absent(&self.store, capture.page())?;
         if self.blank_start_requested() {
-            backend.admit_selected_blank_source(source, capture.original_source_png())?;
+            backend.admit_selected_blank_source(source, capture.original_capture())?;
         } else {
-            backend.admit_selected_first_source(source, capture.original_source_png())?;
+            backend.admit_selected_first_source(source, capture.original_capture())?;
         }
         exact(&self.output_observe(health, end)?, source)?;
         let check_receipt = |receipt: &BindingReceipt,
@@ -302,7 +302,7 @@ impl ResidentSourceOwner {
                         self.output_navigate(health, backend, PageTurn::Next(source), end, check)?;
                     exact(&observed, &neighbor)?;
                     let pixels = self.output_capture(health, &neighbor, end)?;
-                    let ordinary = backend.selected_neighbor_is_ordinary(&neighbor, pixels.png());
+                    let ordinary = backend.selected_neighbor_is_ordinary(&neighbor, &pixels);
                     self.return_from_neighbor(health, backend, &neighbor, source, end, check)?;
                     ensure!(
                         ordinary?,
