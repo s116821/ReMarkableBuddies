@@ -2150,11 +2150,12 @@ impl Ledger {
                     .context("Stock Reader failure reason missing")?,
             ))
         } else {
-            crate::conversation_feedback::composer_provider_reply(
+            crate::conversation_feedback::composer_failure_reply(
                 operation,
                 &original.outcome,
                 &turn,
                 reason.as_ref(),
+                local_reader_failure,
             )
         };
         root.updated_ms = turn.updated_ms;

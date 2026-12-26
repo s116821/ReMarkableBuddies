@@ -458,6 +458,7 @@ impl SelectedSubmission<false> {
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,
         accepted: &SelectionToken,
+        reason: AttemptReason,
         memory: Option<&crate::memory::QueryResult>,
     ) -> Result<(selected_reader_output::feedback::FailureReply, Uuid)> {
         let _mode = reader
@@ -480,7 +481,7 @@ impl SelectedSubmission<false> {
                     &self.root,
                     &self.user_ref,
                     binding,
-                    AttemptReason::ProviderFailure,
+                    reason,
                     &mut reads,
                 )
             },
@@ -1069,14 +1070,11 @@ fn commit<const SAVE: bool>(
                 notice_source = Some(question.id);
             }
             if let Submission::DisplayedWriter(display) = submission {
-                let last = records
-                    .iter()
-                    .rev()
-                    .find_map(|record| match record {
-                        Record::Turn(turn) => Some(turn),
-                        _ => None,
-                    })
-                    .context("Displayed Writer turn absent")?;
+                let mut turns = records.iter().rev().filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                });
+                let last = turns.next().context("Displayed Writer turn absent")?;
                 ensure!(
                     local(last.id) && last.sequence.checked_add(1) == Some(root.next_sequence),
                     "Feedback no longer belongs to the current turn"
@@ -1098,7 +1096,7 @@ fn commit<const SAVE: bool>(
                                     || (last.role == Role::Assistant
                                         && last.outcome == Outcome::Failed
                                         && (last.mode == Mode::Writer
-                                            || reader_provider_notice(last)
+                                            || typed_reader_notice(last, turns.next())
                                             || selection_notice))),
                             "Notice does not match its original turn"
                         );
@@ -1265,19 +1263,22 @@ pub(crate) fn native_answer_visit(
             && observation.order_revision.is_none()))
 }
 
-pub(super) fn reader_provider_notice(turn: &Turn) -> bool {
+pub(super) fn typed_reader_notice(turn: &Turn, previous: Option<&Turn>) -> bool {
     turn.mode == Mode::Reader
         && turn.outcome == Outcome::Failed
         && turn.completion.is_none()
         && crate::conversation_feedback::is_opened_reply(turn)
-        && turn.text.as_deref()
-            == Some(
-                crate::conversation_feedback::describe_reason(
-                    &AttemptReason::ProviderFailure,
-                    false,
-                )
-                .2,
-            )
+        && [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
+            .iter()
+            .any(|reason| crate::conversation_feedback::matches_saved_reason(turn, reason))
+        && previous.is_some_and(|request| {
+            request.id == crate::writer::stage(turn.exchange, "composer-user")
+                && request.exchange == turn.exchange
+                && request.role == Role::User
+                && request.mode == Mode::Reader
+                && request.outcome == Outcome::Failed
+                && request.sequence.checked_add(1) == Some(turn.sequence)
+        })
 }
 
 pub(super) fn matches_empty_native_root(

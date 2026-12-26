@@ -604,37 +604,41 @@ impl<'a> Dispatch<'a> {
                 if refusal == Some(&AnswerRefusal::ProgressFailed) {
                     submission.check_current(ledger)?;
                 }
-                let (outcome, reason) =
+                let reason =
                     if refusal == Some(&AnswerRefusal::ProgressFailed) || progress().is_err() {
-                        (Outcome::Canceled, AttemptReason::Canceled)
+                        AttemptReason::Canceled
                     } else if matches!(
                         refusal,
                         Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
                     ) {
-                        (Outcome::Failed, AttemptReason::ProviderFailure)
+                        AttemptReason::ProviderFailure
                     } else {
-                        ledger.fail_reader_follow_up_preparation(
-                            root,
-                            user_heads,
-                            persisted_user.clone(),
-                        )?;
-                        return Err(error);
+                        AttemptReason::RequestFailed
                     };
                 let mut failed = persisted_user.clone();
-                failed.outcome = outcome;
-                let saved = ledger.record_attempt_outcome(
-                    writer::stage(admitted.operation, "reader-failure"),
-                    root.clone(),
-                    user_heads,
-                    failed,
-                    reason,
-                )?;
+                let saved = if reason == AttemptReason::RequestFailed {
+                    ledger.fail_reader_follow_up_preparation(root, user_heads, failed)?
+                } else {
+                    failed.outcome = if reason == AttemptReason::Canceled {
+                        Outcome::Canceled
+                    } else {
+                        Outcome::Failed
+                    };
+                    ledger.record_attempt_outcome(
+                        writer::stage(admitted.operation, "reader-failure"),
+                        root.clone(),
+                        user_heads,
+                        failed,
+                        reason.clone(),
+                    )?
+                };
                 if saved.historical.records.contains(
                     &crate::conversation_feedback::opened_reply_id(admitted.operation),
                 ) {
-                    return Err(error.context(typed_reader::SavedProviderFeedback(
-                        saved.historical.applied_root_revision,
-                    )));
+                    return Err(error.context(typed_reader::SavedReaderFeedback {
+                        root: saved.historical.applied_root_revision,
+                        reason,
+                    }));
                 }
                 return Err(error);
             }

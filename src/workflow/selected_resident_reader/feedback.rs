@@ -121,7 +121,7 @@ pub(in crate::workflow) fn present(
     // means an edit may have begun, so that case must never be offered again.
     if pin.is_none() && !health.failed() && owner.selected_foreground_interrupted() {
         if let Some(notice) = saved.and_then(|(binding, question)| {
-            SharedReturn::provider_notice(policy, binding, question, failed, None)
+            SharedReturn::failure_notice(policy, binding, question, failed, None)
         }) {
             workflow.defer_shared_answer(notice);
             return Ok(());

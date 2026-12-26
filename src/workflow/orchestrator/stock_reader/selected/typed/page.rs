@@ -425,9 +425,9 @@ impl SharedStockReader {
         )?;
         ensure!(
             binding.binding_revision() == self.binding.binding_revision(),
-            "Shared Reader binding changed after provider failure"
+            "Shared Reader binding changed after request failure"
         );
-        Ok(revisit::SharedReturn::provider_notice(
+        Ok(revisit::SharedReturn::failure_notice(
             &self.policy,
             binding,
             saved,
@@ -459,8 +459,9 @@ pub(super) fn save_notice(
         page,
         revision,
     )?;
-    if message
-        == crate::conversation_feedback::describe_reason(&AttemptReason::ProviderFailure, false).2
+    if [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
+        .iter()
+        .any(|reason| message == crate::conversation_feedback::describe_reason(reason, false).2)
     {
         scope.reader.remember_shared_input(
             armed.observation(),

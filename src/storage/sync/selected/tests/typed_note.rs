@@ -477,7 +477,12 @@ pub(super) fn exercise(
         .iter()
         .any(|turn| turn.text.as_deref() == Some(SHORT)));
 
-    let (saved, notice, draft) = scope.check_failed_followup(&claimed, &prepared, &mut model)?;
+    let (saved, notice, draft) = scope.check_failed_followup(
+        &claimed,
+        &prepared,
+        &mut model,
+        crate::conversation::AttemptReason::ProviderFailure,
+    )?;
     assert_eq!(model.calls, 5);
     let current = reader
         .writer_store()
@@ -508,7 +513,22 @@ pub(super) fn exercise(
         submit_native_after_writer(reader, &policy, &binding, &saved, user(next), next, display)
     };
     assert!(submit(WriterDisplay::Notice(revision)).is_err());
-    let following = submit(notice)?.context(reader, &policy, &binding)?;
+    let submitted = submit(notice)?;
+    let reopened = crate::device::stock_reader::Selection {
+        visit: saved.visit.clone(),
+        ..opened
+    };
+    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+        &binding,
+        &reopened,
+        saved
+            .content_revision
+            .as_deref()
+            .context("missing saved notice")?,
+        &saved,
+    )?;
+    let (scope, mut following, token) =
+        SharedStockReader::claimed_editor_question(reader, policy, binding, submitted, &proof)?;
     assert_eq!(following.context.request().text.as_deref(), Some(next));
     assert_eq!(following.images.attachments, model.original);
     assert!(following
@@ -521,5 +541,38 @@ pub(super) fn exercise(
         .history()
         .iter()
         .any(|turn| turn.text.as_deref() == Some(SHORT)));
+
+    // Oversize only the attached history metadata. Keep the real question and claim.
+    let first = following
+        .images
+        .associations
+        .first()
+        .context("missing image association")?
+        .clone();
+    following.images.associations.resize(1024, first);
+    let (saved, notice, draft) = scope.check_failed_followup(
+        &token,
+        &following,
+        &mut model,
+        crate::conversation::AttemptReason::RequestFailed,
+    )?;
+    assert_eq!(model.calls, 5, "preparation must not send a request");
+    let (policy, token) = open()?;
+    let binding = bound(&token)?;
+    let resumed = submit_native_after_writer(
+        reader,
+        &policy,
+        &binding,
+        &saved,
+        user(&draft),
+        &draft,
+        notice,
+    )?
+    .context(reader, &policy, &binding)?;
+    assert!(resumed
+        .context
+        .history()
+        .iter()
+        .all(|turn| turn.exchange != scope.user().exchange && turn.exchange != question.exchange));
     Ok(())
 }

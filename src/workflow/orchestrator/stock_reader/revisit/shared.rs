@@ -63,14 +63,19 @@ impl SharedReturn {
         }
     }
 
-    pub(in crate::workflow) fn provider_notice(
+    pub(in crate::workflow) fn failure_notice(
         policy: &ReaderPreferences,
         binding: SelectedBindingCandidate,
         saved: SourceObservation,
         failed: FailureReply,
         typed_revision: Option<Uuid>,
     ) -> Option<Self> {
-        if failed.reason != AttemptReason::ProviderFailure || !failed.locally_owned_binding {
+        if !failed.locally_owned_binding
+            || !matches!(
+                (&failed.reason, typed_revision),
+                (AttemptReason::ProviderFailure, _) | (AttemptReason::RequestFailed, Some(_))
+            )
+        {
             return None;
         }
         let (root, revision, handwritten) = match (failed.recognition_notice, typed_revision) {

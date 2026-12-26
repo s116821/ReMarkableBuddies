@@ -53,13 +53,16 @@ pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
 }
 
 /// Keep the typed question and its friendly failure reply in the same commit.
-pub(crate) fn composer_provider_reply(
+pub(crate) fn composer_failure_reply(
     operation: Uuid,
     previous: &Outcome,
     turn: &Turn,
     reason: Option<&AttemptReason>,
+    preparation_failed: bool,
 ) -> Option<Turn> {
-    if reason != Some(&AttemptReason::ProviderFailure)
+    let reason = reason?;
+    if !(reason == &AttemptReason::ProviderFailure
+        || (preparation_failed && reason == &AttemptReason::RequestFailed))
         || previous != &Outcome::Interpreted
         || turn.outcome != Outcome::Failed
         || turn.role != Role::User
@@ -69,7 +72,7 @@ pub(crate) fn composer_provider_reply(
     {
         return None;
     }
-    Some(opened_failure_reply(turn, &AttemptReason::ProviderFailure))
+    Some(opened_failure_reply(turn, reason))
 }
 
 pub(crate) fn opened_failure_reply(turn: &Turn, reason: &AttemptReason) -> Turn {
