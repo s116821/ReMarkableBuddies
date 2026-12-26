@@ -752,6 +752,31 @@ impl ResidentSourceOwner {
             .check_handwritten_tail(saved)
     }
 
+    #[cfg(test)]
+    pub(in crate::workflow) fn check_deferred_handwritten_notice(
+        &mut self,
+        reader: &SelectedAdmission,
+        saved: &str,
+        policy: (
+            crate::storage::sync::selected::ReaderPreferences,
+            crate::storage::selection::SelectionToken,
+        ),
+    ) -> Result<Option<(SourceObservation, Uuid)>> {
+        let runtime = self
+            .session
+            .as_ref()
+            .context("Missing shared editor session")?
+            .identity();
+        revisit::SharedReturn::check_notice_return(
+            &mut self.editor.deferred,
+            reader,
+            &runtime,
+            saved,
+            policy,
+        )
+        .map(Some)
+    }
+
     pub(in crate::workflow) fn revisit_shared_blank(&mut self) {
         self.editor.recheck_visit();
     }

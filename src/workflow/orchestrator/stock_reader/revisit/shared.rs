@@ -2,8 +2,8 @@
 use super::*;
 use crate::{
     conversation::{
-        selected_reader_output::Pending, SelectedAdmission, SelectedBindingCandidate,
-        SelectedReaderAcknowledgment,
+        selected_reader_output::feedback::FailureReply, SelectedAdmission,
+        SelectedBindingCandidate, SelectedReaderAcknowledgment,
     },
     storage::{
         selection::SelectionToken,
@@ -19,12 +19,23 @@ pub(in crate::workflow) struct SharedReturn {
     mode: SyncModeToken,
     binding: SelectedBindingCandidate,
     token: SelectionToken,
-    reply: SelectedReaderAcknowledgment,
     visit: String,
     revision: String,
-    // The handwritten turn retains its About line in history. It is already
-    // on the page above the question, so only insert the model's answer.
-    handwritten_answer: Option<String>,
+    content: Content,
+}
+
+enum Content {
+    Answer {
+        reply: Box<SelectedReaderAcknowledgment>,
+        // The original About line is already on the page.
+        handwritten: Option<String>,
+    },
+    Notice {
+        question: String,
+        message: &'static str,
+        root: Uuid,
+        revision: Uuid,
+    },
 }
 
 impl SharedReturn {
@@ -42,11 +53,39 @@ impl SharedReturn {
             mode: policy.mode_token().clone(),
             binding: binding.clone(),
             token: token.clone(),
-            reply: generated.clone(),
             visit: visit.to_owned(),
             revision: revision.to_owned(),
-            handwritten_answer: handwritten_answer.map(str::to_owned),
+            content: Content::Answer {
+                reply: Box::new(generated.clone()),
+                handwritten: handwritten_answer.map(str::to_owned),
+            },
         }
+    }
+
+    pub(in crate::workflow) fn provider_notice(
+        policy: &ReaderPreferences,
+        binding: SelectedBindingCandidate,
+        saved: SourceObservation,
+        failed: FailureReply,
+    ) -> Option<Self> {
+        if failed.reason != AttemptReason::ProviderFailure || !failed.locally_owned_binding {
+            return None;
+        }
+        let (root, revision) = failed.recognition_notice?;
+        Some(Self {
+            config: policy.config_path().to_owned(),
+            mode: policy.mode_token().clone(),
+            binding,
+            token: failed.selection,
+            visit: saved.visit,
+            revision: saved.content_revision?,
+            content: Content::Notice {
+                question: failed.question?,
+                message: crate::conversation_feedback::describe_reason(&failed.reason, false).2,
+                root,
+                revision,
+            },
+        })
     }
 
     fn edit(
@@ -54,21 +93,26 @@ impl SharedReturn {
         page: remarkable_open_sdk::PageKey,
         previous: &native_text::NativeText,
     ) -> Result<(TextInsertion, usize)> {
-        return_edit(
-            page,
-            previous,
-            self.reply
-                .user
-                .text
-                .as_deref()
-                .context("Missing saved question")?,
-            self.handwritten_answer
-                .as_deref()
-                .or(self.reply.written.text.as_deref())
-                .context("Missing saved answer")?,
-            self.handwritten_answer.is_some(),
-            None,
-        )
+        match &self.content {
+            Content::Answer { reply, handwritten } => return_edit(
+                page,
+                previous,
+                reply
+                    .user
+                    .text
+                    .as_deref()
+                    .context("Missing saved question")?,
+                handwritten
+                    .as_deref()
+                    .or(reply.written.text.as_deref())
+                    .context("Missing saved answer")?,
+                handwritten.is_some(),
+                None,
+            ),
+            Content::Notice {
+                question, message, ..
+            } => question_edit(page, previous, question, message, true),
+        }
     }
 
     #[cfg(test)]
@@ -84,6 +128,94 @@ impl SharedReturn {
         assert!(edit.after.is_empty());
         assert_eq!(edit.text, format_answer_after_question("4"));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::workflow) fn check_notice_return(
+        deferred: &mut Option<Box<Self>>,
+        reader: &SelectedAdmission,
+        runtime: &RuntimeIdentity,
+        saved: &str,
+        policy: (ReaderPreferences, SelectionToken),
+    ) -> Result<(SourceObservation, Uuid)> {
+        use std::{fs, os::unix::fs::MetadataExt};
+        let notice = deferred
+            .as_ref()
+            .context("Missing deferred shared notice")?;
+        let receipt = notice.binding.receipt().clone();
+        let root = reader
+            .writer_store()
+            .paths
+            .cache
+            .join("shared-notice-return");
+        let (opened, path) = returned_question(
+            &root,
+            format!("{}:{}", runtime.pid, runtime.start_ticks),
+            (
+                receipt.observed_document,
+                receipt.source.page,
+                receipt.observed_page,
+            ),
+            saved,
+        )?;
+        let scene = fs::read(&path)?;
+        let mut live = SourceObservation {
+            document: opened.document(),
+            page: opened.page(),
+            session: runtime_session(runtime),
+            visit: opened.visit.clone(),
+            capability_revision: receipt.source.capability_revision.clone(),
+            evidence_procedure: "installed-saved-draft-v1".into(),
+            order_revision: None,
+            content_revision: Some(digest(&scene)),
+        };
+        let order = opened.order();
+        let mut completed = Vec::new();
+        let result = shared_page(
+            reader,
+            (Notebook::fixture(root).for_typed_reply(), opened),
+            (live.clone(), scene),
+            deferred,
+            |_| Ok(policy),
+            |_, _, current| {
+                assert_eq!(*current, live);
+                Ok(())
+            },
+            |conversation, edit, start| {
+                assert_eq!(conversation, receipt.conversation);
+                assert_eq!(edit.before, saved);
+                assert!(edit.after.is_empty());
+                assert_eq!(
+                    edit.text,
+                    "\nA: The response service could not complete this request.\n"
+                );
+                start()?;
+                completed = staged_question_scene(&format!("{saved}{}", edit.text));
+                Ok(Reply::TextInserted)
+            },
+        )?;
+        assert!(deferred.is_none());
+        let Some(Visit::Saving(mut pending)) = result else {
+            anyhow::bail!("Shared notice did not start its save")
+        };
+        let metadata = fs::metadata(&path)?;
+        pending.saved.scene.scene_owner = (metadata.uid(), metadata.gid());
+        let ledger = Ledger::new(reader.writer_store().clone());
+        assert!(!pending.confirm(&ledger, runtime)?);
+        fs::write(&path, &completed)?;
+        assert!(pending.confirm(&ledger, runtime)?);
+        live.content_revision = Some(digest(&completed));
+        live.visit = Uuid::new_v4().to_string();
+        let (conversation, armed) =
+            StockTypedBaseline::reopen_shared(reader, &live, &order, &completed)?
+                .context("Shared input missing after the returned notice saved")?;
+        assert_eq!(conversation, receipt.conversation);
+        Ok((
+            live,
+            armed
+                .saved_notice_revision()
+                .context("Missing returned notice revision")?,
+        ))
     }
 
     fn matches(&self, opened: &Selection) -> bool {
@@ -111,15 +243,15 @@ impl SharedReturn {
         policy: &ReaderPreferences,
         target: &SelectedFirstOutputTarget,
         insert: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Reply>,
-    ) -> Result<Pending> {
+    ) -> Result<Completion> {
         ensure!(
             policy.config().reader_enabled() && policy.mode_token() == &self.mode,
             "Shared Reader settings changed"
         );
         policy.require_unfenced_document()?;
         let mut claim = None;
-        // The editor has reserved its exact command. Publish the selected
-        // intent just before dispatch and hold the effect pin through its reply.
+        // Hold the selected effect pin through the editor reply in both cases.
+        // Only a generated answer needs a new intent. A failure is already final.
         let result = insert(&mut || {
             ensure!(claim.is_none(), "Shared reply already claimed");
             let operation = Uuid::new_v4();
@@ -128,16 +260,25 @@ impl SharedReturn {
                 policy,
                 &self.token,
                 operation,
-                |store, reads| {
-                    std::sync::Arc::new(reader.clone()).start_installed_reader_output(
-                        store,
-                        &self.token,
-                        &self.reply,
-                        &self.binding,
-                        operation,
-                        target,
-                        reads,
-                    )
+                |store, reads| match &self.content {
+                    Content::Answer { reply, .. } => {
+                        let pending = std::sync::Arc::new(reader.clone())
+                            .start_installed_reader_output(
+                                store,
+                                &self.token,
+                                reply,
+                                &self.binding,
+                                operation,
+                                target,
+                                reads,
+                            )?;
+                        Ok(Completion::Shared(Box::new(pending)))
+                    }
+                    Content::Notice { root, revision, .. } => Ok(Completion::SharedNotice {
+                        reader: Box::new(reader.clone()),
+                        root: *root,
+                        revision: *revision,
+                    }),
                 },
             )?);
             Ok(())
@@ -162,18 +303,48 @@ pub(in crate::workflow) fn shared(
     if crate::memory::catalog::document_key(opened.document())? != reader.scope().key_sha256 {
         return Ok(None);
     }
-    let (live, scene) = draft_scene(runtime, &opened.facts)?;
+    let scene = draft_scene(runtime, &opened.facts)?;
+    shared_page(
+        reader,
+        (notebook, opened),
+        scene,
+        deferred,
+        |config| {
+            ReaderPreferences::open(
+                reader.writer_store().clone(),
+                config,
+                reader,
+                Instant::now(),
+            )
+        },
+        |notebook, opened, live| {
+            ensure!(
+                notebook.select_in(&opened.session)? == *opened,
+                "Shared page placement changed before dispatch"
+            );
+            let (now, _) = draft_scene(runtime, &opened.facts)?;
+            ensure!(now == *live, "Shared question changed before dispatch");
+            Ok(())
+        },
+        insert,
+    )
+}
+
+fn shared_page(
+    reader: &SelectedAdmission,
+    (notebook, opened): (Notebook, Selection),
+    (live, scene): (SourceObservation, Vec<u8>),
+    deferred: &mut Option<Box<SharedReturn>>,
+    open_policy: impl FnOnce(PathBuf) -> Result<(ReaderPreferences, SelectionToken)>,
+    mut recheck: impl FnMut(&Notebook, &Selection, &SourceObservation) -> Result<()>,
+    insert: impl FnOnce(Uuid, TextInsertion, &mut dyn FnMut() -> Result<()>) -> Result<Reply>,
+) -> Result<Option<Visit>> {
     ensure!(live.visit == opened.visit, "Shared Reader visit changed");
     if let Some(answer) = deferred.take_if(|answer| answer.matches(&opened)) {
         let target = answer.target(&opened, &live)?;
         let previous = native_text::read(&scene)?;
         let edit = answer.edit(opened.facts.page(), &previous)?;
-        let (policy, token) = ReaderPreferences::open(
-            reader.writer_store().clone(),
-            answer.config.clone(),
-            reader,
-            Instant::now(),
-        )?;
+        let (policy, token) = open_policy(answer.config.clone())?;
         ensure!(token == answer.token, "Shared answer superseded");
         return write_return(
             notebook,
@@ -183,18 +354,12 @@ pub(in crate::workflow) fn shared(
             edit,
             answer.binding.binding_revision(),
             |request, notebook, opened| {
-                let pending = answer.send(reader, &policy, &target, |start| {
+                answer.send(reader, &policy, &target, |start| {
                     insert(answer.binding.receipt().conversation, request, &mut || {
-                        ensure!(
-                            notebook.select_in(&opened.session)? == *opened,
-                            "Shared page placement changed before dispatch"
-                        );
-                        let (now, _) = draft_scene(runtime, &opened.facts)?;
-                        ensure!(now == live, "Shared question changed before dispatch");
+                        recheck(notebook, opened, &live)?;
                         start()
                     })
-                })?;
-                Ok(Completion::Shared(Box::new(pending)))
+                })
             },
         );
     }
@@ -391,7 +556,9 @@ impl SharedStockReader {
             sent += 1;
             Ok(Reply::TextInserted)
         };
-        let pending = answer.send(reader, policy, &target, &mut insert)?;
+        let Completion::Shared(pending) = answer.send(reader, policy, &target, &mut insert)? else {
+            anyhow::bail!("Expected pending shared answer")
+        };
         assert!(answer.send(reader, policy, &target, &mut insert).is_err());
         // The first save includes a partial draft. The output observer
         // returns the actual file revision and the verified clean transcript.

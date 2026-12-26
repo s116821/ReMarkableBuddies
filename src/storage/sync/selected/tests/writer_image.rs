@@ -4461,10 +4461,13 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                     return Ok(json!({"intent":"reader","reading":{"status":"none"}}).to_string());
                 }
                 if self.switch_page {
+                    assert!(!self.saved_scene.borrow().is_empty());
+                    progress()?;
                     std::fs::write(
                         self.observation.with_file_name("source-switch"),
                         serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
                     )?;
+                    progress()?;
                 }
                 if self.edit_prefix {
                     self.saved_scene
@@ -4490,7 +4493,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (1, false, false, Failure::NoSelection, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
-        let expect_notice = !switch_page && !edit_prefix && !depart_during_question;
+        let expect_notice = !edit_prefix && !depart_during_question;
         let SharedReaderFixture {
             store,
             document,
@@ -4731,7 +4734,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         }
         drop(writes);
         if expect_notice {
-            let expected = if fail_at == 1 {
+            let expected = if switch_page {
+                question.to_owned()
+            } else if fail_at == 1 {
                 format!("ReMarkableBuddies\n\nA: {message}\n")
             } else {
                 format!("{question}\nA: {message}\n")

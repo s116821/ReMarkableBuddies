@@ -6280,6 +6280,7 @@ pub(crate) mod tests {
                 (_, false, false) => "reconnect-source-handoff",
             }
         };
+        let reopen_policy = policy.fixture_reopener();
         let notice = first_answer
             .as_ref()
             .and_then(|fixture| fixture.notice.as_ref());
@@ -6525,7 +6526,16 @@ pub(crate) mod tests {
                             owner.reader_save.is_none(),
                             "question claimed an answer save"
                         );
-                        owner.check_deferred_handwritten_answer(&saved.borrow().concat())?;
+                        if let Some(out) = &notice {
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            out.replace(owner.check_deferred_handwritten_notice(
+                                reader.as_ref(),
+                                &saved.borrow().concat(),
+                                reopen_policy(reader.as_ref())?,
+                            )?);
+                        } else {
+                            owner.check_deferred_handwritten_answer(&saved.borrow().concat())?;
+                        }
                     } else {
                         assert!(
                             owner.reader_save.is_some(),
