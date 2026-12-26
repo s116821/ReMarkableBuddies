@@ -284,9 +284,24 @@ impl Dispatch<'_> {
                 if !shown.matches_source(&scope.source) {
                     return Err(error);
                 }
-                if let Err(display) =
+                let display = (|| {
+                    scope.validate_source()?;
+                    let current =
+                        scope.submitted_foreground(composer_bound, page.observe_source())?;
+                    if current.as_ref().is_none_or(|now| {
+                        (now.document, now.page) != (scope.source.document, scope.source.page)
+                            && scope.confirms_foreground_change(composer_bound, now)
+                    }) {
+                        page.defer_provider_feedback(&binding, generation, feedback.0, &shown);
+                        return Ok(());
+                    }
+                    ensure!(
+                        current.as_ref() == Some(&scope.source),
+                        "request visit changed"
+                    );
                     feedback.present(ledger, &scope, generation, binding_head, shown, page)
-                {
+                })();
+                if let Err(display) = display {
                     return Err(error.context(format!(
                         "saved failure reply could not be confirmed on the page: {display:#}"
                     )));
@@ -705,7 +720,6 @@ impl SavedProviderFeedback {
         shown: PageState,
         page: &mut impl SubmittedReaderPage,
     ) -> Result<()> {
-        scope.check_source(&mut || page.observe_source())?;
         let mut expected = shown.content.clone();
         let exchange = &mut expected.exchanges[0];
         let question = &mut exchange.turns[0];
