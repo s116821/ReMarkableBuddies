@@ -1,5 +1,7 @@
 //! Read-only input ownership observation. No input grab, injection or device
 //! name based exclusion; caller supplies the exact owned uinput sysfs path.
+mod rm1;
+
 use super::{
     contact_frames::{ContactFrames, Observation, Slot},
     interaction::{Contact, ContactReducer, Interaction},
@@ -91,15 +93,26 @@ fn inventory() -> Result<BTreeMap<PathBuf, Identity>> {
     Ok(result)
 }
 
-fn seed(device: &RawDevice) -> Result<ContactFrames> {
-    Ok(seed_retained(device, None)?.0)
+fn seed(device: &RawDevice, model: DeviceModel) -> Result<ContactFrames> {
+    Ok(seed_retained(device, model, None)?.0)
 }
 
 fn seed_retained(
     device: &RawDevice,
+    model: DeviceModel,
     mut retained: Option<&mut Vec<u8>>,
 ) -> Result<(ContactFrames, (i32, i32, i32))> {
     let axes = device.get_abs_state()?;
+    if model == DeviceModel::Remarkable1 {
+        rm1::validate_controller(
+            descriptor_identity(device.as_fd())?.device,
+            device.name(),
+            device
+                .supported_events()
+                .contains(EventType::SYNCHRONIZATION),
+            &axes,
+        )?;
+    }
     let axis = axes[AbsoluteAxisCode::ABS_MT_SLOT.0 as usize];
     ensure!(
         axis.minimum == 0 && (0..super::contact_frames::MAX_SLOTS as i32).contains(&axis.maximum),
@@ -142,6 +155,9 @@ fn seed_retained(
     );
     let xs = read_axis(53)?;
     let ys = read_axis(54)?;
+    if model == DeviceModel::Remarkable1 {
+        rm1::validate_seed(&ids, &xs, &ys)?;
+    }
     ensure!(
         ids == read_axis(57)?,
         "Contacts changed during initial snapshot"
@@ -341,6 +357,17 @@ impl InputObserver {
         Self::open(corner, owned_sysfs, false)
     }
 
+    /// Report slot bounds and the selected slot from the same read-only observer.
+    pub fn touch_slots(&self) -> Result<(i32, i32, i32)> {
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.touch)
+            .context("Touch device missing")?;
+        let slot = source.device.get_abs_state()?[AbsoluteAxisCode::ABS_MT_SLOT.0 as usize];
+        Ok((slot.minimum, slot.maximum, slot.value))
+    }
+
     pub(super) fn open(
         corner: TriggerCorner,
         owned_sysfs: Option<&Path>,
@@ -348,6 +375,14 @@ impl InputObserver {
     ) -> Result<Self> {
         let model = DeviceModel::detect();
         let touch_path = match model {
+            DeviceModel::Remarkable1 => {
+                super::require_rm1_profile()?;
+                ensure!(
+                    owned_sysfs.is_none(),
+                    "RM1 observation cannot exclude input"
+                );
+                Path::new("/dev/input/event2")
+            }
             DeviceModel::Remarkable2 => Path::new("/dev/input/event2"),
             DeviceModel::RemarkablePaperPro => Path::new("/dev/input/event3"),
             DeviceModel::Unknown => anyhow::bail!("Unknown input geometry"),
@@ -369,17 +404,21 @@ impl InputObserver {
                 .custom_flags(nix::libc::O_NONBLOCK)
                 .open(path)?;
             let touch = path == touch_path;
-            // Select the clock before seeding contacts or reading events.
-            // Unsupported clocks leave Reader and blank-start available.
-            if touch
-                && timestamp_release
-                && unsafe { set_event_clock(file.as_raw_fd(), &nix::libc::CLOCK_BOOTTIME) }.is_ok()
-            {
-                gesture_clock = GestureClock::FirstEvent;
+            // Select this descriptor's clock before seeding or reading events.
+            // The RM1 diagnostic requires BOOTTIME so a wall-clock adjustment
+            // cannot qualify a short hold. Preserve the other models' fallback.
+            if touch && (timestamp_release || model == DeviceModel::Remarkable1) {
+                match unsafe { set_event_clock(file.as_raw_fd(), &nix::libc::CLOCK_BOOTTIME) } {
+                    Ok(_) => gesture_clock = GestureClock::FirstEvent,
+                    Err(error) if model == DeviceModel::Remarkable1 => {
+                        return Err(error).context("RM1 touch observation requires CLOCK_BOOTTIME");
+                    }
+                    Err(_) => {}
+                }
             }
             let device = RawDevice::from_fd(file.into())?;
             if touch {
-                let state = seed(&device)?;
+                let state = seed(&device, model)?;
                 initial_touch = !state.contacts().context("Unknown touch state")?.is_empty();
                 frames = Some(state);
             } else {
@@ -426,6 +465,15 @@ impl InputObserver {
     }
 
     fn transform(model: DeviceModel, mut contacts: Vec<Contact>) -> Vec<Contact> {
+        if model == DeviceModel::Remarkable1 {
+            // The validated controller already uses the virtual grid, inverted
+            // on both axes. Keep stored frames raw for timer and repeat checks.
+            for contact in &mut contacts {
+                contact.x = rm1::MAX_X - contact.x;
+                contact.y = rm1::MAX_Y - contact.y;
+            }
+            return contacts;
+        }
         let (width, height) = match model {
             DeviceModel::RemarkablePaperPro => (2065, 2833),
             _ => (1404, 1872),
@@ -604,8 +652,11 @@ impl InputObserver {
             #[cfg(feature = "development-input-diagnostics")]
             if let Some(evidence) = self.raw_evidence.as_mut() {
                 evidence.source = Some((writer.inode, writer.device));
-                let (fresh, initial) =
-                    seed_retained(&self.sources[index].device, Some(&mut evidence.seed))?;
+                let (fresh, initial) = seed_retained(
+                    &self.sources[index].device,
+                    self.model,
+                    Some(&mut evidence.seed),
+                )?;
                 evidence.seed_point = Some(initial);
                 let fresh = super::tap_echo_raw::fresh_decoder(point, fresh, initial)?;
                 ensure!(
@@ -740,7 +791,10 @@ impl InputObserver {
             }
             ensure!(events.len() <= 8192, "Input observer event limit");
             let touch = source.touch;
-            let timestamp_touch = touch && self.reader_corner.is_some();
+            // The RM1 diagnostic measures complete frames at their reported
+            // times even if a long hold and its release reach us in one poll.
+            let timestamp_touch =
+                touch && (self.reader_corner.is_some() || self.model == DeviceModel::Remarkable1);
             self.feed_events(
                 touch,
                 resident_request,
@@ -779,22 +833,23 @@ impl InputObserver {
                     GestureClock::Ready
                 };
             }
-            if resident_request {
-                if resident_passive_event(kind, code) {
-                    continue;
-                }
-                if !touch
+            if resident_request && resident_passive_event(kind, code) {
+                continue;
+            }
+            if !touch {
+                if (resident_request || self.model == DeviceModel::Remarkable1)
                     && EventType(kind) == EventType::SYNCHRONIZATION
                     && SynchronizationCode(code) == SynchronizationCode::SYN_DROPPED
                 {
                     anyhow::bail!("Lost native input frame");
                 }
-            }
-            if !touch {
                 if kind != 0 || code == 3 {
                     output.push(self.reducer.cancel());
                 }
                 continue;
+            }
+            if self.model == DeviceModel::Remarkable1 && kind == EventType::ABSOLUTE.0 {
+                rm1::validate_axis(AbsoluteAxisCode(code), value)?;
             }
             // Finger-count hints are checked against the complete slots.
             // Other buttons are unrelated actions and invalidate history.
@@ -1061,7 +1116,7 @@ impl super::owned_pen_window::WindowIo for WindowAdapter<'_> {
         for source in &self.observer.sources {
             if source.touch {
                 ensure!(
-                    seed(&source.device)?
+                    seed(&source.device, self.observer.model)?
                         .contacts()
                         .context("Unknown current touch state")?
                         .is_empty(),

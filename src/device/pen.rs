@@ -41,25 +41,23 @@ impl Pen {
         )
     }
     pub fn new(no_draw: bool) -> Self {
+        Self::try_new(no_draw).expect("open pen device")
+    }
+
+    pub(crate) fn try_new(no_draw: bool) -> Result<Self> {
         let device_model = DeviceModel::detect();
         info!("Pen using device model: {}", device_model.name());
-
-        let pen_input_device = match device_model {
-            DeviceModel::Remarkable2 => "/dev/input/event1",
-            DeviceModel::RemarkablePaperPro => "/dev/input/event2",
-            DeviceModel::Unknown => "/dev/input/event1", // Default to RM2
-        };
 
         let device = if no_draw {
             None
         } else {
-            Some(Device::open(pen_input_device).unwrap())
+            Some(Device::open(device_model.output_nodes()?.pen)?)
         };
 
-        Self {
+        Ok(Self {
             device,
             device_model,
-        }
+        })
     }
 
     pub fn draw_line_screen(&mut self, p1: (i32, i32), p2: (i32, i32)) -> Result<()> {
@@ -323,7 +321,7 @@ impl Pen {
         match self.device_model {
             DeviceModel::Remarkable2 => 15725,
             DeviceModel::RemarkablePaperPro => 11180,
-            DeviceModel::Unknown => 15725, // Default to RM2
+            DeviceModel::Remarkable1 | DeviceModel::Unknown => 0,
         }
     }
 
@@ -331,7 +329,7 @@ impl Pen {
         match self.device_model {
             DeviceModel::Remarkable2 => 20966,
             DeviceModel::RemarkablePaperPro => 15340,
-            DeviceModel::Unknown => 20966, // Default to RM2
+            DeviceModel::Remarkable1 | DeviceModel::Unknown => 0,
         }
     }
 
@@ -346,7 +344,8 @@ impl Pen {
                 let y_input = (y_normalized * self.max_y_value() as f32) as i32;
                 (x_input, y_input)
             }
-            _ => {
+            DeviceModel::Remarkable1 | DeviceModel::Unknown => (0, 0),
+            DeviceModel::Remarkable2 => {
                 let x_input = ((1.0 - y_normalized) * self.max_y_value() as f32) as i32;
                 let y_input = (x_normalized * self.max_x_value() as f32) as i32;
                 (x_input, y_input)

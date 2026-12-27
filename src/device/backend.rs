@@ -805,8 +805,17 @@ impl RealDevice {
             history: super::native_history::NativeHistory::new(corner.clone()),
             screenshot: Screenshot::new()?,
             status_screenshot: Screenshot::new()?,
+            #[cfg(target_os = "linux")]
+            pen: Pen::try_new(no_draw)?,
+            #[cfg(not(target_os = "linux"))]
             pen: Pen::new(no_draw),
+            #[cfg(target_os = "linux")]
+            keyboard: Keyboard::try_new(no_draw, false)?,
+            #[cfg(not(target_os = "linux"))]
             keyboard: Keyboard::new(no_draw, false),
+            #[cfg(target_os = "linux")]
+            touch: Touch::try_new(no_draw, corner)?,
+            #[cfg(not(target_os = "linux"))]
             touch: Touch::new(no_draw, corner),
         })
     }

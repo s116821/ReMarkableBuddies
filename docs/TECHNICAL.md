@@ -81,11 +81,21 @@ for installed behavior.
 
 ### Device Detection
 
-Reads `/etc/hwrevision` to determine:
+Buddy reads `/etc/hwrevision` and checks for conflicting first-generation board identity.
+
+- reMarkable 1 (observation only) uses an ARMv7 processor and a 1404 × 1872 portrait RGB565 framebuffer.
 - reMarkable 2: `armv7`, 1872x1404, 16-bit grayscale
 - Paper Pro: `aarch64`, 1632x2154, 32-bit RGBA
 
-### Screenshot Capture
+### First-generation development observations
+
+On a dedicated, idle reMarkable 1 running 3.29.1.0, use the ARMv7 development examples in a private working directory with a disposable project page open. Neither example requires provider credentials or starts Reader.
+
+- `screenshot page.png --native` saves an opaque 1404 × 1872 PNG. Omitting the flag saves the 768 × 1024 overview. The reader checks the framebuffer mode before and after reading the visible part of each row of `/dev/fb0`. It skips eight bytes of padding per row. Both captures can include an incomplete redraw.
+- `observe_input 30` listens for 30 seconds. After the ready message, hold the lower-right corner with one finger for two seconds, then release. Expect one `Reader` decision after release. Verify that a short tap and a second finger do not trigger Reader. The observer inverts both axes on the 32-slot touch controller. It rejects the optional modifier probe on this model.
+- Keep captured pages private and remove temporary files after verification. A matching image or saved page number cannot establish the foreground page, refresh completion or permission to edit. Generic touch, pen and keyboard emission and installed Reader activation remain unavailable for this profile.
+
+### Screenshot Capture on reMarkable 2 and Paper Pro
 
 - Finds `xochitl` process PID
 - Reads framebuffer from `/proc/{pid}/mem`

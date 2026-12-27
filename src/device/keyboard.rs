@@ -40,16 +40,15 @@ impl Keyboard {
     }
 
     pub(crate) fn try_new(no_draw: bool, no_draw_progress: bool) -> Result<Self> {
+        let model = super::DeviceModel::detect();
         let device = if no_draw {
             None
         } else {
+            model.output_nodes()?;
             Some(Self::create_virtual_device()?)
         };
 
-        let rm2_keyboard = matches!(
-            super::DeviceModel::detect(),
-            super::DeviceModel::Remarkable2
-        );
+        let rm2_keyboard = matches!(model, super::DeviceModel::Remarkable2);
         Ok(Self {
             device,
             rm2_keyboard,
