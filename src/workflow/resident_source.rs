@@ -501,7 +501,8 @@ impl DisplayedReaderPrefix {
 #[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) struct SelectedReaderPrefix {
     reused: Option<SelectedFirstOutputTarget>,
-    pub(in crate::workflow) question: String,
+    // A heading is not a question or a baseline for an early typed Submit.
+    pub(in crate::workflow) question: Option<String>,
     typed: String,
     output: super::resident_output::SelectedFirstRenderer,
     prewrite: Result<Option<super::resident_output::ReaderReplySave>, ()>,
@@ -3276,7 +3277,7 @@ impl ResidentSourceOwner {
         let Some(prefix) = &mut page.prefix else {
             return;
         };
-        if !matches!(prefix.prewrite, Ok(None)) {
+        if prefix.question.is_none() || !matches!(prefix.prewrite, Ok(None)) {
             return;
         }
         if self.fatal || self.canceled() {
@@ -4032,27 +4033,56 @@ impl ResidentSourceOwner {
         let observed = self.output_observe(health, end)?;
         self.foreground_interrupted |= observed != target;
         exact(&observed, &target)?;
-        let blank_heading = self.blank_start_requested()
-            && prefix.is_none()
-            && matches!(text, ResidentOutputText::Plain(""));
+        let heading =
+            prefix.is_none() && reused.is_none() && matches!(text, ResidentOutputText::Plain(""));
+        let blank_heading = self.blank_start_requested() && heading;
+        let opening_heading = heading && !blank_heading;
         let first_answer = matches!(text, ResidentOutputText::Reader { .. });
         let staged_question = match text {
             ResidentOutputText::ReaderQuestion { question, .. } => Some(question),
             _ => None,
         };
+        let after_heading = prefix
+            .as_ref()
+            .is_some_and(|shown| shown.question.is_none());
         ensure!(
-            staged_question.is_none() || prefix.is_none(),
+            staged_question.is_none() || prefix.is_none() || after_heading,
             "selected Reader already showed its question"
         );
         let answer_tail;
         let mut reuse_claim = None;
-        let (mut output, previous, tail) = if let Some(staged) = prefix.take() {
+        let (mut output, previous, tail) = if after_heading {
+            let mut staged = prefix.take().unwrap();
+            // A slow first save must never hold up the answer request. The
+            // final render can still append the entire exchange to the title.
+            if staged_question.is_some() {
+                match staged.output.watch.check_prefix(&staged.typed) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        *prefix = Some(staged);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.foreground_interrupted = true;
+                        return Err(error);
+                    }
+                }
+            } else {
+                staged
+                    .output
+                    .watch
+                    .confirm_question(&staged.typed, end, &mut || {
+                        admitted_progress(end, || self.progress(health))
+                    })?;
+            }
+            (staged.output, Some(staged.typed), None)
+        } else if let Some(staged) = prefix.take() {
             let tail = match text {
                 ResidentOutputText::Reader {
                     question, answer, ..
                 } => {
                     ensure!(
-                        question == staged.question,
+                        Some(question) == staged.question.as_deref(),
                         "selected Reader question changed"
                     );
                     answer_tail = format_answer_after_question(answer);
@@ -4148,7 +4178,9 @@ impl ResidentSourceOwner {
                 ReplySavePhase::Inactive
             },
         };
-        let expected = if let Some(tail) = tail {
+        let expected = if after_heading {
+            output.renderer.render_after_heading(text, &mut lease)?
+        } else if let Some(tail) = tail {
             output.renderer.render_reader_tail(tail, &mut lease)?
         } else {
             output.renderer.render_output(text, &mut lease)?
@@ -4162,14 +4194,18 @@ impl ResidentSourceOwner {
         let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
         drop(lease);
         let pending = pending.context("selected Reader output lacked admission")?;
-        if let Some(question) = staged_question {
+        let expected = match previous {
+            Some(prefix) => prefix + &expected,
+            None => expected,
+        };
+        if opening_heading || staged_question.is_some() {
             ensure!(
                 pending.is_none(),
-                "question acquired answer delivery authority"
+                "prefix acquired answer delivery authority"
             );
             *prefix = Some(SelectedReaderPrefix {
                 reused: reuse_claim,
-                question: question.to_owned(),
+                question: staged_question.map(str::to_owned),
                 typed: expected,
                 output,
                 prewrite: Ok(None),
@@ -4232,10 +4268,6 @@ impl ResidentSourceOwner {
                 !matches!(pending, SelectedSave::Answer(_)) || (first_answer && released),
                 "Shared answer did not finish releasing its keys"
             );
-            let expected = match previous {
-                Some(prefix) => prefix + &expected,
-                None => expected,
-            };
             self.reader_save = Some(ReaderSave {
                 watch: output.watch,
                 released_page: released.then_some(target.page()),
@@ -6464,6 +6496,7 @@ pub(crate) mod tests {
                     interrupt_restore: false,
                 }),
                 selected_first_answer: first_answer.clone(),
+                selected_blank_start: blank.is_some(),
                 selected_previous: previous.clone(),
                 selected_native_fixture: retained_session.is_some() || submit_after_save,
                 ..RecognitionProbe::default()
@@ -6546,17 +6579,20 @@ pub(crate) mod tests {
         };
         let finish = finish_selected_request(&mut workflow);
         if (result.is_ok() || notice.is_some()) && finish.is_ok() && !writer_draft_only {
-            if let Some(fixture) = first_answer
-                .as_ref()
-                .filter(|fixture| !fixture.writes.borrow().is_empty())
-            {
+            if let Some(fixture) = first_answer.as_ref().filter(|fixture| {
+                let writes = fixture.writes.borrow();
+                !writes.is_empty()
+                    && (blank.is_some()
+                        || !matches!(writes.as_slice(), [title]
+                                if title == "ReMarkableBuddies\n\n"))
+            }) {
                 if let Some(saved) = &fixture.saved {
                     let question_only = {
                         let writes = fixture.writes.borrow();
-                        matches!(writes.as_slice(), [text]
-                            if text.lines().any(|line| line.starts_with("Q: "))
-                                && !text.lines().any(|line| line.starts_with("A: ")))
-                            && saved.borrow().as_slice() == writes.as_slice()
+                        let text = writes.concat();
+                        text.lines().any(|line| line.starts_with("Q: "))
+                            && !text.lines().any(|line| line.starts_with("A: "))
+                            && saved.borrow().concat() == text
                     };
                     let owner = workflow.resident_source.as_ref().unwrap();
                     if question_only {
@@ -7069,6 +7105,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         selected_first_answer: Option<FirstAnswerFixture>,
         #[cfg(feature = "installed-resident-output")]
+        selected_blank_start: bool,
+        #[cfg(feature = "installed-resident-output")]
         selected_previous: Option<String>,
         #[cfg(feature = "installed-resident-output")]
         selected_native_fixture: bool,
@@ -7573,24 +7611,25 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    impl ResidentRenderer for RecordedFirstAnswer {
-        fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
-            self.output.render(text, lease)?;
-            ensure!(!self.lose_ack, "fixture lost first output acknowledgment");
-            Ok(())
-        }
-
-        fn render_output(
+    impl RecordedFirstAnswer {
+        fn render_recorded(
             &mut self,
             text: ResidentOutputText<'_>,
             lease: &mut DevelopmentTargetLease<'_>,
+            after_heading: bool,
         ) -> Result<Option<String>> {
             let typed = super::super::resident_output::development::test_keyboard_text(
                 text,
-                self.previous.is_none(),
+                !after_heading && self.previous.is_none(),
             )
             .context("selected fixture text does not fit")?;
-            if matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
+            if matches!(text, ResidentOutputText::Plain(""))
+                && matches!(lease.reply_save, ReplySavePhase::Inactive)
+            {
+                // Model the saved recognition heading independently of the reply.
+                self.output.render(&typed, lease)?;
+                self.scene.borrow_mut().push(typed.clone());
+            } else if matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
                 if let Some(switch) = self.depart.take() {
                     lease.step(|_| {
                         std::fs::write(
@@ -7616,14 +7655,48 @@ pub(crate) mod tests {
                 self.render(&typed, lease)?;
                 lease.after_text_release(Ok(()))?;
                 if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
-                    let saved = match self.writer_edit {
-                        Some(edit) => typed.replacen("\n\n", &format!("\n{edit}\n"), 1),
-                        None => typed.clone(),
+                    let saved = if after_heading {
+                        self.scene.borrow().concat() + &typed
+                    } else {
+                        typed.clone()
                     };
-                    self.scene.borrow_mut().push(saved);
+                    let saved = match self.writer_edit {
+                        Some(edit) => saved.replacen("\n\n", &format!("\n{edit}\n"), 1),
+                        None => saved,
+                    };
+                    if after_heading {
+                        self.scene.replace(vec![saved]);
+                    } else {
+                        self.scene.borrow_mut().push(saved);
+                    }
                 }
             }
             Ok(Some(typed))
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    impl ResidentRenderer for RecordedFirstAnswer {
+        fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
+            self.output.render(text, lease)?;
+            ensure!(!self.lose_ack, "fixture lost first output acknowledgment");
+            Ok(())
+        }
+
+        fn render_output(
+            &mut self,
+            text: ResidentOutputText<'_>,
+            lease: &mut DevelopmentTargetLease<'_>,
+        ) -> Result<Option<String>> {
+            self.render_recorded(text, lease, false)
+        }
+
+        fn render_after_heading(
+            &mut self,
+            text: ResidentOutputText<'_>,
+            lease: &mut DevelopmentTargetLease<'_>,
+        ) -> Result<Option<String>> {
+            self.render_recorded(text, lease, true)
         }
 
         fn render_reader_tail(
@@ -7672,7 +7745,9 @@ pub(crate) mod tests {
                         },
                         // A clarification can have a notice watcher without an answer.
                         lose_ack: fixture.saved.is_none()
-                            && !matches!(text, ResidentOutputText::Plain(_)),
+                            && (!matches!(text, ResidentOutputText::Plain(_))
+                                || (matches!(text, ResidentOutputText::Plain(""))
+                                    && !self.selected_blank_start)),
                         scene: scene.clone(),
                         previous: None,
                         writer_edit: fixture.early_draft,
@@ -7693,8 +7768,7 @@ pub(crate) mod tests {
                         session: runtime_session(runtime),
                         document: binding.observed_document,
                         page: binding.observed_page,
-                        evidence_procedure: if fixture.notice.is_some()
-                            || matches!(text, ResidentOutputText::Plain(""))
+                        evidence_procedure: if fixture.notice.is_some() || self.selected_blank_start
                         {
                             crate::conversation::INSTALLED_SUBMITTED_READBACK
                         } else if fixture.early_draft.is_some() || self.selected_native_fixture {
