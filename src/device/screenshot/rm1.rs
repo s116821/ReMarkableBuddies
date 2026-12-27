@@ -169,7 +169,7 @@ mod linux {
         let before = sample()?;
         before.validate()?;
         let mut frame = vec![0; FRAME_BYTES];
-        for (index, row) in frame.chunks_exact_mut(ROW_BYTES).enumerate() {
+        for (index, row) in frame.as_chunks_mut::<ROW_BYTES>().0.iter_mut().enumerate() {
             let offset = index as u64 * u64::from(STRIDE);
             read_row(offset, row).context("Reading visible RM1 framebuffer row")?;
         }
