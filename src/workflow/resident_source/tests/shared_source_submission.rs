@@ -2257,6 +2257,7 @@ fn check_shared_lower_right_submissions(
 }
 
 struct QuestionDisplay {
+    events: Events,
     writes: Rc<RefCell<Vec<String>>>,
     scene: Rc<RefCell<Vec<String>>>,
     previous: String,
@@ -2385,17 +2386,28 @@ impl crate::LLMEngine for PageFirstModel {
             && self.skip_question_display_while_away.is_some()
             && step == usize::from(!self.writer_enabled);
         if (self.title_save.is_some() && self.first) || resuming_blank {
-            let writes = self.question_display.as_ref().unwrap().writes.clone();
+            let display = self.question_display.as_ref().unwrap();
+            let before = display.events.borrow().len();
             let mut submitted = false;
             handoff(&mut || {
                 assert!(
-                    writes.borrow().is_empty(),
+                    display.writes.borrow().is_empty(),
                     "recognition must dispatch before the title write"
                 );
                 submitted = true;
                 Ok(())
             })?;
             assert!(submitted);
+            // The fixture writes a heading in one guarded step. A missing
+            // save watch skips it entirely. Neither needs setup observations.
+            assert_eq!(
+                display.events.borrow()[before..]
+                    .iter()
+                    .filter(|event| **event == "observe")
+                    .count(),
+                usize::from(!display.writes.borrow().is_empty()),
+                "check the selected page once per heading input step"
+            );
             progress()?;
             result = Some(self.execute());
         } else {
@@ -4829,6 +4841,7 @@ fn check_ordinary_submissions(
             title_save,
             reading_progress: reading_progress.then(|| events.clone()),
             question_display: scene.clone().map(|scene| QuestionDisplay {
+                events: events.clone(),
                 writes: written.clone(),
                 scene,
                 previous: previous.to_owned(),
