@@ -49,6 +49,11 @@ See [the technical notes](docs/TECHNICAL.md#marked-questions-and-erasure).
 Use the signed resident installation or the stock notebook Reader preview
 described in [Firmware and installation](#installation).
 
+**Before your first question in the combined preview**, check the
+[API key on the tablet](#reader-shows-my-question-but-no-answer). Reader
+requires web research by default. With only an environment key, it can
+read your handwriting and still fail to answer.
+
 1. Start with a one-page portrait Blank notebook. Circle `24 / 6` and write “What is the answer to this?” beside it.
 2. Hold one finger in the **lower-right corner** for two seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
@@ -289,7 +294,9 @@ export OPENAI_API_KEY=your-key-here
 
 ### Environment Variables
 
-- `OPENAI_API_KEY`: Your OpenAI API key (required)
+- `OPENAI_API_KEY` overrides the saved key for ordinary model calls.
+  [Required web research](#reader-shows-my-question-but-no-answer) uses
+  the protected file on the tablet.
 - `OPENAI_BASE_URL`: Custom API endpoint (optional)
 
 ### Command Line Options
@@ -596,8 +603,28 @@ cargo check --all-targets --all-features
 ### "No xochitl process found"
 Make sure your reMarkable is not in sleep mode and has a document open.
 
-### "OPENAI_API_KEY not set"
-Set the environment variable: `export OPENAI_API_KEY=your-key`
+### Reader shows my question but no answer
+
+In the combined preview, handwriting recognition and web research can use
+different credentials. If research is required, a failed lookup stops the
+answer. Connect the tablet to Manager and open **Settings → Model connection → API key**.
+
+1. Under **Credential file reference setup**, choose **Edit file reference**.
+   Keep an existing reference. If absent, choose **Set new private reference**,
+   enter a file name such as `openai`, and select **Save credential reference**.
+   Never put the key itself in the name field.
+2. Choose **Edit API key**. If the file is absent, choose **Install new file**,
+   enter the key and select **Save credential file**. Reopen the editor to
+   check for **Saved file: present**. This confirms storage only.
+
+Web research uses the standard OpenAI endpoint. To skip web searches, choose
+**Settings → Research → Edit research preference → Disabled**, then
+**Save research preference**. Manager saves settings without restarting
+Buddy or checking authentication. Make sure Buddy has loaded the saved
+configuration before retrying.
+
+For a single question, you can ask Buddy to skip web research. The model
+still needs a working connection and key. See [research settings](docs/saved-research-policy.md).
 
 ### "No outlined regions found"
 - Make sure you've drawn a closed shape around content (circle, rectangle, or any outline)
