@@ -3387,11 +3387,14 @@ impl ResidentSourceOwner {
             .prefix
             .take()
             .context("Reader prefix was not submitted")?;
-        let confirmed = if wait {
+        // A failure notice may outlive the request. Only wait for a save
+        // within the original budget, then require an already saved prefix.
+        let wait_end = end.min(opened.request_deadline);
+        let confirmed = if wait && Instant::now() < wait_end {
             shown
                 .watch
-                .confirm_question(&shown.typed, end, &mut || {
-                    admitted_progress(end, || self.progress(health))
+                .confirm_question(&shown.typed, wait_end, &mut || {
+                    admitted_progress(wait_end, || self.progress(health))
                 })
                 .map(|()| true)
         } else {
@@ -4606,18 +4609,8 @@ impl ResidentSourceOwner {
         // Check the binding once after reading back the heading or question.
         // Even a pending save must not hide a changed conversation.
         #[cfg(feature = "installed-resident-output")]
-        let prefix_ready = if append {
-            // After expiry only accept an already saved prefix. Never start
-            // another wait for the question to save.
-            let expired_notice = failure_notice
-                && self
-                    .opened_output
-                    .as_ref()
-                    .is_some_and(|page| Instant::now() >= page.request_deadline);
-            self.confirm_displayed_prefix(health, end, !showing_question && !expired_notice)?
-        } else {
-            true
-        };
+        let prefix_ready =
+            !append || self.confirm_displayed_prefix(health, end, !showing_question)?;
         if already_open {
             self.check_opened_binding(
                 ledger,
