@@ -472,10 +472,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     &self.ledger,
                     conversation,
                     if reader {
-                        ResidentReply::Retained {
-                            text: ResidentOutputText::Plain(body),
-                            root,
-                        }
+                        ResidentReply::FailureNotice { body, root }
                     } else {
                         ResidentOutputText::Plain(body).into()
                     },

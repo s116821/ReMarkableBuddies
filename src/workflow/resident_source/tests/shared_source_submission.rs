@@ -3222,6 +3222,7 @@ pub(super) struct SavedSceneOutput {
     pub(super) ledger: Ledger,
     pub(super) conversation: ConversationId,
     pub(super) fail_after_answer_input: bool,
+    pub(super) expire_after_question: bool,
     pub(super) fail_title_input: bool,
     pub(super) edit_at_release: bool,
 }
@@ -3279,6 +3280,11 @@ impl ResidentRenderer for SavedSceneOutput {
             anyhow::bail!("fixture lost the title input acknowledgment");
         }
         self.render(&typed, lease)?;
+        if self.expire_after_question && matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
+            // Exhaust the open page's request budget before the refusal
+            // comes back, without sleeping or changing the input lease.
+            lease.owner.opened_output.as_mut().unwrap().request_deadline = Instant::now();
+        }
         anyhow::ensure!(
             !self.fail_after_answer_input || typed != "\nA: Four.\n",
             "fixture lost the answer input acknowledgment"
@@ -4817,6 +4823,7 @@ fn check_ordinary_submissions(
                 _ => cleanup_settled.then_some("installed-quiet-fresh-scene-exact-readback-v1"),
             },
             fail_after_answer_input: uncertain_answer,
+            expire_after_question: refuse_at == Some(1) && !switch_page,
             legacy_answer_binding,
             old_binding_producer: upgraded_binding.is_some(),
             edit_before_reader_input: upgraded_binding == Some(UpgradeEdit::AfterBaseline),

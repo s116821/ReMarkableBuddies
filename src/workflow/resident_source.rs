@@ -370,6 +370,11 @@ pub(crate) enum ResidentReply<'a> {
         text: super::resident_output::ResidentOutputText<'a>,
         root: crate::storage::Uuid,
     },
+    #[cfg(feature = "installed-resident-output")]
+    FailureNotice {
+        body: &'a str,
+        root: crate::storage::Uuid,
+    },
 }
 
 impl<'a> From<super::resident_output::ResidentOutputText<'a>> for ResidentReply<'a> {
@@ -4308,8 +4313,19 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let opened: Option<(PlacedOutput, crate::conversation::HistoricalPageAssociation)> = None;
         let already_open = opened.is_some();
-        let (text, retained_root): (_, Option<crate::storage::Uuid>) = match reply.into() {
+        let reply = reply.into();
+        #[cfg(feature = "installed-resident-output")]
+        let failure_notice = matches!(&reply, ResidentReply::FailureNotice { .. });
+        let (text, retained_root): (_, Option<crate::storage::Uuid>) = match reply {
             ResidentReply::Text(text) => (text, None),
+            #[cfg(feature = "installed-resident-output")]
+            ResidentReply::FailureNotice { body, root } => {
+                ensure!(
+                    already_open && !body.is_empty(),
+                    "Missing failure notice or page"
+                );
+                (ResidentOutputText::Plain(body), Some(root))
+            }
             #[cfg(feature = "installed-resident-output")]
             ResidentReply::Retained { text, root } => {
                 ensure!(
@@ -4345,8 +4361,11 @@ impl ResidentSourceOwner {
             !reopened || bound_input || (showing_title && self.opened_page_is_new()),
             "upgraded page requires a Reader exchange"
         );
+        // A stored failure is final. Give it the same bounded page write as
+        // a notice with no prefix, even if the model used its whole budget.
+        // Do not renew the request or allow a late answer through.
         #[cfg(feature = "installed-resident-output")]
-        let end = if showing_title || showing_question || append {
+        let end = if showing_title || showing_question || (append && !failure_notice) {
             end.min(
                 self.opened_output
                     .as_ref()
@@ -4587,8 +4606,18 @@ impl ResidentSourceOwner {
         // Check the binding once after reading back the heading or question.
         // Even a pending save must not hide a changed conversation.
         #[cfg(feature = "installed-resident-output")]
-        let prefix_ready =
-            !append || self.confirm_displayed_prefix(health, end, !showing_question)?;
+        let prefix_ready = if append {
+            // After expiry only accept an already saved prefix. Never start
+            // another wait for the question to save.
+            let expired_notice = failure_notice
+                && self
+                    .opened_output
+                    .as_ref()
+                    .is_some_and(|page| Instant::now() >= page.request_deadline);
+            self.confirm_displayed_prefix(health, end, !showing_question && !expired_notice)?
+        } else {
+            true
+        };
         if already_open {
             self.check_opened_binding(
                 ledger,
@@ -7160,6 +7189,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         fail_after_answer_input: bool,
         #[cfg(feature = "installed-resident-output")]
+        expire_after_question: bool,
+        #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
         #[cfg(feature = "installed-resident-output")]
         stage_early_title: bool,
@@ -8433,6 +8464,7 @@ pub(crate) mod tests {
                         ledger: Ledger::new(_ledger.store().clone()),
                         conversation: _conversation,
                         fail_after_answer_input: self.fail_after_answer_input,
+                        expire_after_question: self.expire_after_question,
                         fail_title_input: self.fail_title_input,
                         edit_at_release: self.saved_reader_procedure
                             == Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),

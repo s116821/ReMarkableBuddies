@@ -941,9 +941,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .duration_since(UNIX_EPOCH)?
                     .as_millis()
                     .try_into()?;
-                source
-                    .require_current(&mut self.workflow)
-                    .map_err(|error| guard_failure(error, evidence.root()))?;
+                // A terminal provider refusal can arrive at the request deadline.
+                // Keep its reason on the captured question even then. Nothing
+                // here authorizes more model work or accepts a late answer.
+                if opened && source.book.is_none() {
+                    self.workflow.check_captured_reader_progress()
+                } else {
+                    source.require_current(&mut self.workflow)
+                }
+                .map_err(|error| guard_failure(error, evidence.root()))?;
                 let (failed, fact) = evidence
                     .record_provider_failure(
                         ledger,
