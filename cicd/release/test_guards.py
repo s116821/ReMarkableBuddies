@@ -7,7 +7,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from artifacts import Release, git, sha256
 from admission import validate_range, validate
 from verify_release import observe, observe_assets, retained
@@ -17,7 +17,7 @@ from build import NAMES
 from test_apk_contract import PUBLIC_TEST_ID
 
 class PublicReleaseInput(unittest.TestCase):
-    def test_each_compiler_gets_the_same_optional_input_as_provenance(self):
+    def test_each_target_records_its_sdk_and_optional_public_input(self):
         cases = [('', None), (PUBLIC_TEST_ID, None)]
         cases.extend((PUBLIC_TEST_ID, target) for target in build.TARGETS)
         for client_id, ignored_by in cases:
@@ -29,6 +29,8 @@ class PublicReleaseInput(unittest.TestCase):
                 tool.write_bytes(b'compiler fixture')
                 output = repo / 'packages'
                 release = Release('v0.4.1', 'a' * 40)
+                revisions = ['b' * 40, 'c' * 40 if client_id else None]
+                graphs = [{'sdk': {'sha': rev} if rev else None} for rev in revisions]
 
                 def compile(argv, *, cwd, env, check):
                     self.assertTrue(check)
@@ -38,6 +40,7 @@ class PublicReleaseInput(unittest.TestCase):
                     self.assertIn(DRIVE_CLIENT_ID_ENV, config['build']['env']['passthrough'])
                     target_dir = Path(argv[argv.index('--target-dir') + 1])
                     target = argv[argv.index('--target') + 1]
+                    self.assertEqual('installed-resident-output' in argv, target == build.TARGETS[0])
                     binary = repo / target_dir / target / 'release' / 'reader-buddy'
                     binary.parent.mkdir(parents=True)
                     embedded = client_id if target != ignored_by else ''
@@ -48,6 +51,7 @@ class PublicReleaseInput(unittest.TestCase):
                      patch('build.source_identity'), patch('build.git', side_effect=[str(gitdir), '']), \
                      patch('build.shutil.which', return_value=str(tool)), \
                      patch('build.subprocess.check_output', return_value='rustc fixture'), \
+                     patch('build.cargo_identity', side_effect=graphs) as identity, \
                      patch('build.subprocess.run', side_effect=compile) as cross, \
                      patch('build.qualify', side_effect=lambda _binary, _target: {}):
                     if ignored_by is not None:
@@ -57,7 +61,15 @@ class PublicReleaseInput(unittest.TestCase):
                         continue
                     build.build(repo, release, output)
                 self.assertEqual(cross.call_count, 2)
+                self.assertEqual(identity.call_args_list, [
+                    call(repo, build.TARGETS[0], rm2_resident=True),
+                    call(repo, build.TARGETS[1], rm2_resident=False),
+                ])
                 provenance = build.verify_packages(output, release)
+                for target, revision in zip(build.TARGETS, revisions):
+                    artifact = provenance['artifacts'][target]
+                    self.assertEqual(artifact['remarkable_open_sdk_revision'], revision)
+                    self.assertIn('Cargo graph', artifact['build_backend'])
                 expected = {DRIVE_CLIENT_ID_ENV: client_id} if client_id else None
                 self.assertEqual(provenance['toolchain'].get('build_environment'), expected)
 
