@@ -259,7 +259,16 @@ pub(crate) fn drain_saves(
     events: &Inotify,
     relevant: impl Fn(&InotifyEvent) -> bool,
 ) -> Result<bool> {
-    let mut saved = false;
+    Ok(drain_save_events(events, relevant, false)? == Some(true))
+}
+
+/// The last completed save or removal of the matching directory entry.
+pub(crate) fn drain_save_events(
+    events: &Inotify,
+    relevant: impl Fn(&InotifyEvent) -> bool,
+    follow_replacement: bool,
+) -> Result<Option<bool>> {
+    let mut saved = None;
     // Each nonblocking read is bounded by nix's inotify buffer.
     for _ in 0..8 {
         let batch = match events.read_events() {
@@ -279,13 +288,20 @@ pub(crate) fn drain_saves(
                 "Reader save event continuity lost"
             );
             if relevant(&event) {
-                ensure!(
-                    event
+                let complete = (!follow_replacement || !event.mask.contains(Event::IN_ISDIR))
+                    && event
                         .mask
-                        .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO),
+                        .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO);
+                ensure!(
+                    complete
+                        || (follow_replacement
+                            && !event.mask.contains(Event::IN_ISDIR)
+                            && event
+                                .mask
+                                .intersects(Event::IN_MOVED_FROM | Event::IN_DELETE)),
                     "Reader save scene was removed"
                 );
-                saved = true;
+                saved = Some(complete);
             }
         }
     }
