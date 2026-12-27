@@ -66,6 +66,9 @@ fn original_policy(unit: &str) -> Result<BTreeMap<&'static str, &'static str>> {
     } else {
         fields.insert("WatchdogUSec", "0");
     }
+    // Read this transient counter on every policy sample. Never persist a
+    // zero as transferable evidence in the shared service snapshot.
+    fields.insert("NRestarts", "0");
     restart::extend_policy(unit, &mut fields);
     Ok(fields)
 }
@@ -98,7 +101,20 @@ fn verified_owner(
     Ok(value)
 }
 
-fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<OriginalPair> {
+// A direct editor restart can leave the older sync active and still owning
+// the broker name. Check order even when automatic restart counters are clear.
+fn check_start_order(
+    (editor_id, editor_start): (&str, u64),
+    (sync_id, sync_start): (&str, u64),
+) -> Result<()> {
+    ensure!(
+        editor_id != sync_id && editor_start != 0 && editor_start < sync_start,
+        "inconsistent original service starts"
+    );
+    Ok(())
+}
+
+fn capture_loaded(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<OriginalPair> {
     stage("RM1 platform unavailable");
     platform(deadline)?;
     let mount = Path::new("/sys/fs/cgroup");
@@ -108,6 +124,12 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
     let sync = ServiceBaseline::capture_loaded(mount, UNIT, deadline)?;
     let pid = sync.group().parent().pid;
     ensure!(pid != editor.group().parent().pid, "shared process");
+    stage("RM1 original service starts inconsistent");
+    let (e, s) = (editor.original(), sync.original());
+    check_start_order(
+        (e.invocation(), e.start_micros()),
+        (s.invocation(), s.start_micros()),
+    )?;
     stage("RM1 original service policy mismatch");
     let restart = check_loaded(&editor, &sync, deadline)?;
     stage("RM1 sync owner unavailable");
@@ -116,6 +138,43 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
         pid,
         None,
     )?;
+    Ok(OriginalPair {
+        editor,
+        sync,
+        owner,
+        restart,
+    })
+}
+
+impl OriginalPair {
+    fn current_loaded(&self, deadline: Instant) -> Result<()> {
+        ensure!(
+            check_loaded(&self.editor, &self.sync, deadline)? == self.restart,
+            "RM1 completion policy changed"
+        );
+        verified_owner(
+            companion::observe_owner(deadline, &mut || before(deadline))?,
+            self.sync.group().parent().pid,
+            Some(&self.owner),
+        )?;
+        self.sync.current_loaded(deadline)?;
+        self.editor.current_loaded(deadline)?;
+        platform(deadline)
+    }
+}
+
+/// Retain the loaded pair across one local Reader observation. File pinning
+/// stays with inspection and handoff. Each check uses fresh, bounded reads.
+pub(crate) fn reader_guard() -> Result<impl Fn() -> Result<()>> {
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let initial = deadline();
+    let pair = capture_loaded(|_| {}, initial)?;
+    pair.current_loaded(initial)?;
+    Ok(move || pair.current_loaded(deadline()))
+}
+
+fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<OriginalPair> {
+    let pair = capture_loaded(&mut stage, deadline)?;
     stage("RM1 original files unavailable");
     let pins = ARTIFACTS
         .into_iter()
@@ -123,7 +182,7 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
         .collect::<Result<Vec<_>>>()?;
     stage("RM1 running editor mismatch");
     verify_process(
-        editor.group().parent(),
+        pair.editor.group().parent(),
         EDITOR,
         digest(EDITOR_SHA),
         &[EDITOR, "--system"],
@@ -131,34 +190,19 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
     )?;
     stage("RM1 running sync mismatch");
     verify_process(
-        sync.group().parent(),
+        pair.sync.group().parent(),
         EXE,
         digest(SYNC_SHA),
         &[EXE],
         deadline,
     )?;
     stage("RM1 original pair changed");
-    ensure!(
-        check_loaded(&editor, &sync, deadline)? == restart,
-        "RM1 completion policy changed"
-    );
-    verified_owner(
-        companion::observe_owner(deadline, &mut || before(deadline))?,
-        pid,
-        Some(&owner),
-    )?;
-    sync.current_loaded(deadline)?;
-    editor.current_loaded(deadline)?;
+    pair.current_loaded(deadline)?;
     for pin in &pins {
         pin.current()?;
     }
     platform(deadline)?;
-    Ok(OriginalPair {
-        editor,
-        sync,
-        owner,
-        restart,
-    })
+    Ok(pair)
 }
 
 /// Return a fixed result. No service snapshots, process data or error chains
@@ -195,6 +239,23 @@ mod tests {
         );
         assert_ne!(KERNEL, RM2_QT_PLATFORM.1);
         assert!(platform(Instant::now()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rm1_refuses_a_restarted_editor_with_surviving_sync() -> Result<()> {
+        // Monotonic microseconds from an isolated direct-restart rehearsal.
+        let sync = ("sync", 2_059_462);
+        check_start_order(("editor", 2_055_733), sync)?;
+        for editor in [
+            ("new-editor", 3_166_488),
+            ("editor", sync.1),
+            ("editor", 0),
+            ("sync", 2_055_733),
+        ] {
+            assert!(check_start_order(editor, sync).is_err());
+        }
+        assert!(check_start_order(("editor", 1), ("sync", 0)).is_err());
         Ok(())
     }
 

@@ -5,6 +5,7 @@ use super::{
     require_rm1_profile, stock_reader,
     touch::TriggerCorner,
 };
+use crate::workflow::resident_supervisor::service::vendor::rm1::reader_guard;
 use anyhow::{ensure, Result};
 use remarkable_open_sdk::navigation::{
     gesture::{plan_navigation_input, NavigationInputPlan, Orientation, PageButton, TabletModel},
@@ -89,6 +90,8 @@ pub fn observe(seconds: u8) -> Result<&'static str> {
     ensure!(seconds <= 60, "RM1 wait outside 0..60 seconds");
     let profile = || require_rm1_profile().map_err(|_| anyhow::anyhow!("RM1 profile refused"));
     profile()?;
+    let services =
+        reader_guard().map_err(|_| anyhow::anyhow!("RM1 original services unavailable"))?;
     let mut input = if seconds == 0 {
         RequestInput::new(TriggerCorner::LowerRight, None)
             .map_err(|_| anyhow::anyhow!("RM1 input unavailable"))?
@@ -96,7 +99,7 @@ pub fn observe(seconds: u8) -> Result<&'static str> {
         wait_for_release(seconds).map_err(|_| anyhow::anyhow!("RM1 Reader release not observed"))?
     };
     profile()?;
-    stock_reader::observe_rm1_source(&mut input)
+    stock_reader::observe_rm1_source(&mut input, services)
         .map_err(|_| anyhow::anyhow!("RM1 saved source unavailable"))?;
     profile()?;
     Ok(if seconds == 0 { SNAPSHOT } else { RELEASE })

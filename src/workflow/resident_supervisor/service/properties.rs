@@ -112,6 +112,8 @@ fn property(key: &str, value: OwnedVariant) -> Result<String> {
         "NeedDaemonReload" | "Delegate" | "DefaultDependencies" | "SendSIGKILL" => {
             Ok(if decode::<bool>(value)? { "yes" } else { "no" }.into())
         }
+        #[cfg(feature = "development-rm1-observation")]
+        "NRestarts" => Ok(decode::<u32>(value)?.to_string()),
         "MainPID" | "ControlPID" | "ExecMainPID" => Ok(decode::<u32>(value)?.to_string()),
         "ExecMainStartTimestampMonotonic" => Ok(decode::<u64>(value)?.to_string()),
         "Nice" | "KillSignal" | "FinalKillSignal" => Ok(decode::<i32>(value)?.to_string()),
@@ -278,6 +280,10 @@ mod tests {
             ("UMask", Variant::U32(0o22), "0022"),
             #[cfg(feature = "development-rm1-observation")]
             ("FailureAction", Variant::from("none"), "none"),
+            #[cfg(feature = "development-rm1-observation")]
+            ("NRestarts", Variant::U32(0), "0"),
+            #[cfg(feature = "development-rm1-observation")]
+            ("NRestarts", Variant::U32(1), "1"),
             (
                 "RestartForceExitStatus",
                 Variant::Structure(restart_status),
@@ -307,6 +313,10 @@ mod tests {
             ("User", Variant::from("root\r")),
             #[cfg(feature = "development-rm1-observation")]
             ("FailureAction", Variant::U32(0)),
+            #[cfg(feature = "development-rm1-observation")]
+            ("NRestarts", Variant::U64(0)),
+            #[cfg(feature = "development-rm1-observation")]
+            ("NRestarts", Variant::from("0")),
         ] {
             let fields = HashMap::from([(key, value)]);
             assert!(selected(fields, &[key], &mut 0).is_err());

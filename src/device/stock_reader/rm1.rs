@@ -3,7 +3,10 @@
 use super::*;
 use crate::retrieval::notebook::saved_render::render_rm1_observation;
 
-pub(in crate::device) fn observe_rm1_source(input: &mut RequestInput) -> Result<()> {
+pub(in crate::device) fn observe_rm1_source(
+    input: &mut RequestInput,
+    services: impl Fn() -> Result<()>,
+) -> Result<()> {
     crate::device::require_rm1_profile()?;
     input.require_quiet()?;
     let proc = Path::new("/proc");
@@ -16,6 +19,7 @@ pub(in crate::device) fn observe_rm1_source(input: &mut RequestInput) -> Result<
     observe(
         &notebook,
         &session,
+        services,
         || {
             crate::device::require_rm1_profile()?;
             ensure!(
@@ -47,7 +51,8 @@ fn supported_content(value: &serde_json::Value) -> bool {
 fn observe(
     notebook: &Notebook,
     session: &str,
-    mut check: impl FnMut() -> Result<()>,
+    mut services: impl FnMut() -> Result<()>,
+    mut input: impl FnMut() -> Result<()>,
     render_page: impl FnOnce(&[u8], bool) -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -82,6 +87,12 @@ fn observe(
                 notebook.read_scene(page)?.context("RM1 saved scene absent")
             },
         )
+    };
+    // Inspect the pair retained before input, then drain any events
+    // queued during those reads before accepting this boundary.
+    let mut check = || {
+        services()?;
+        input()
     };
     check()?;
     let before = capture()?;
@@ -177,6 +188,7 @@ mod tests {
         observe(
             &fixture.notebook,
             "17:2",
+            || Ok(()),
             || {
                 checks += 1;
                 Ok(())
@@ -189,7 +201,7 @@ mod tests {
         )?;
         assert_eq!(checks, 4);
         fs::write(&fixture.scene, b"truncated")?;
-        assert!(observe(&fixture.notebook, "17:2", || Ok(()), render).is_err());
+        assert!(observe(&fixture.notebook, "17:2", || Ok(()), || Ok(()), render).is_err());
         Ok(())
     }
 
@@ -244,6 +256,7 @@ mod tests {
                 &fixture.notebook,
                 "17:2",
                 || Ok(()),
+                || Ok(()),
                 |_, _| { panic!("unsupported page reached rendering") }
             )
             .is_err());
@@ -276,6 +289,7 @@ mod tests {
                 &fixture.notebook,
                 "17:2",
                 || Ok(()),
+                || Ok(()),
                 |_, _| {
                     edit(&fixture)?;
                     changed = true;
@@ -288,27 +302,34 @@ mod tests {
     }
 
     #[test]
-    fn rm1_drops_the_observation_if_the_guard_fails_at_any_boundary() -> Result<()> {
+    fn rm1_refuses_service_or_input_loss_at_each_saved_source_boundary() -> Result<()> {
+        use std::cell::Cell;
         let fixture = Fixture::new()?;
-        for lost_at in 1..=4 {
-            let mut checks = 0;
+        // A service sample must precede each quiet-input check, even after
+        // rendering and the final scene comparison. No retry on either loss.
+        for lost_at in 1..=8 {
+            let samples = Cell::new(0);
+            let sample = |service: bool| {
+                let n = samples.get() + 1;
+                samples.set(n);
+                assert_eq!(service, n % 2 == 1);
+                ensure!(n != lost_at, "lost service or input");
+                Ok(())
+            };
             let mut rendered = false;
             let result = observe(
                 &fixture.notebook,
                 "17:2",
-                || {
-                    checks += 1;
-                    ensure!(checks != lost_at, "lost input or session");
-                    Ok(())
-                },
+                || sample(true),
+                || sample(false),
                 |_, _| {
                     rendered = true;
                     Ok(())
                 },
             );
             assert!(result.is_err());
-            assert_eq!(checks, lost_at);
-            assert_eq!(rendered, lost_at > 2);
+            assert_eq!(samples.get(), lost_at);
+            assert_eq!(rendered, lost_at > 4);
         }
         Ok(())
     }

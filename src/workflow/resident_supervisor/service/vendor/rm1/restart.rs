@@ -133,7 +133,13 @@ mod tests {
                 .map(|(k, v)| format!("{k}={v}\n"))
                 .collect::<String>();
             check_policy(raw.as_bytes(), &fields)?;
+            assert_eq!(fields["NRestarts"], "0");
+            for invalid in ["1", "00", "", "-1", "4294967295"] {
+                let changed = raw.replace("NRestarts=0\n", &format!("NRestarts={invalid}\n"));
+                assert!(check_policy(changed.as_bytes(), &fields).is_err());
+            }
             for key in ACTIONS.into_iter().chain([
+                "NRestarts",
                 "OnSuccess",
                 "OnFailure",
                 "OnSuccessJobMode",
