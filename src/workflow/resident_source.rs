@@ -4300,7 +4300,6 @@ impl ResidentSourceOwner {
             .is_some_and(|opened| opened.prefix.is_some());
         #[cfg(not(feature = "installed-resident-output"))]
         let append = false;
-        #[cfg(feature = "installed-resident-output")]
         let showing_title = already_open && !append && text.is_empty();
         #[cfg(feature = "installed-resident-output")]
         let reopened = opened
@@ -4412,11 +4411,20 @@ impl ResidentSourceOwner {
             return Ok(Outcome::ReusedWithoutWrite);
         }
         let target_ready = Instant::now();
-        let observed = self.output_observe(health, end)?;
-        if already_open && observed != target {
-            self.foreground_interrupted = true;
-        }
-        exact(&observed, &target)?;
+        let check_setup_target = |owner: &mut Self, health: &mut ServiceHealth| {
+            // Recognition just selected and bound this blank page. Setting up
+            // its heading doesn't type or claim the scene. The first lease
+            // step observes the live page before either can happen.
+            if showing_title {
+                return Ok(());
+            }
+            let observed = owner.output_observe(health, end)?;
+            if already_open && observed != target {
+                owner.foreground_interrupted = true;
+            }
+            exact(&observed, &target)
+        };
+        check_setup_target(self, health)?;
         if !append && !bound_reply {
             before_effect()?;
         }
@@ -4540,14 +4548,7 @@ impl ResidentSourceOwner {
             &mut || admitted_progress(end, || self.progress(health)),
         )?;
         admitted_progress(end, || self.progress(health))?;
-        // Non-cloneable scoped lease borrows the REAL retained owner and guard.
-        // Every lower effect takes full admission + fresh native Observe before
-        // contact and checks owned input/runtime/deadline throughout and after.
-        let final_target = self.output_observe(health, end)?;
-        if already_open && final_target != target {
-            self.foreground_interrupted = true;
-        }
-        exact(&final_target, &target)?;
+        check_setup_target(self, health)?;
         if already_open {
             self.check_opened_binding(
                 ledger,
