@@ -2781,12 +2781,29 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
     const REFINED: &str = "# Note\n\nOnly the refined wording.";
     const SAVE: &str = "save that note";
 
-    for (has_draft, edited) in [(true, false), (true, true), (false, false)] {
+    enum View {
+        Current,
+        Edited,
+        NoDraft,
+        StockCurrent,
+        StockPrevious,
+        StockNotice,
+        DepartedWithoutReadback,
+    }
+    for view in [
+        View::Current,
+        View::Edited,
+        View::NoDraft,
+        View::StockCurrent,
+        View::StockPrevious,
+        View::StockNotice,
+        View::DepartedWithoutReadback,
+    ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
         let (conversation, owner, ..) = seed_conversation(&ledger, 1)?;
         let destination = Arc::new(crate::writer_flow::tests::Destination::default());
-        let earlier = if has_draft {
+        let earlier = if !matches!(view, View::NoDraft) {
             let initial = submit_modeled_note(
                 &ledger,
                 conversation,
@@ -2803,7 +2820,12 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
                 &[r#"{"kind":"conversation-refinement"}"#, REFINED],
             )?;
             assert_eq!(refined.delivery?, TypedReplyDelivery::Confirmed);
-            Some((initial.operation, refined.operation))
+            Some((
+                initial.operation,
+                refined.operation,
+                initial.visible,
+                refined.visible,
+            ))
         } else {
             None
         };
@@ -2811,26 +2833,51 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
         drop(ledger);
 
         let mut correlation = None;
-        let can_export = has_draft && !edited;
+        let can_export = matches!(view, View::Current | View::StockCurrent);
+        let departed = matches!(view, View::DepartedWithoutReadback);
         for attempt in 0..if can_export { 2 } else { 1 } {
             let ledger = files.open()?;
             let mut page = modeled_note_page(&ledger, conversation, owner.clone())?;
-            if let Some((_, refined)) = earlier.filter(|_| edited) {
-                let id = writer::stage(refined, "draft");
-                let visible = page
-                    .state
-                    .content
-                    .exchanges
-                    .iter_mut()
-                    .flat_map(|exchange| &mut exchange.turns)
-                    .find(|turn| turn.id == id)
-                    .context("refined draft missing from modeled page")?;
-                visible.text = "User-edited draft text.".into();
-                page.state.seal = "user-edited scene".into();
+            if let Some((_, refined, initial_text, refined_text)) = &earlier {
+                // In the stock editor only the new exchange has turn IDs.
+                // The rest was read back as text when the command was cleared.
+                if matches!(
+                    view,
+                    View::StockCurrent | View::StockPrevious | View::StockNotice
+                ) {
+                    let mut history = String::from("Q: What is two plus two?\n\nA: Four.\n");
+                    if !matches!(view, View::StockPrevious) {
+                        let answer = if matches!(view, View::StockNotice) {
+                            crate::conversation_feedback::SAVED_DRAFT_NOTICE
+                        } else {
+                            refined_text.as_str()
+                        };
+                        history.push_str(&format!("Q: Make it shorter.\n\nA: {answer}\n"));
+                    }
+                    history.push_str(&format!("Q: Make a note.\n\nA: {initial_text}\n"));
+                    page.state.content.exchanges.clear();
+                    page.state.content.unrelated = history;
+                }
+                if matches!(view, View::Edited) {
+                    let id = writer::stage(*refined, "draft");
+                    let visible = page
+                        .state
+                        .content
+                        .exchanges
+                        .iter_mut()
+                        .flat_map(|exchange| &mut exchange.turns)
+                        .find(|turn| turn.id == id)
+                        .context("refined draft missing from modeled page")?;
+                    visible.text = "User-edited draft text.".into();
+                    page.state.seal = "user-edited scene".into();
+                }
             }
             let source = page.observe_source()?;
             let request = scope(&ledger, conversation, &source)?;
             let submitted = submit_typed_question(&ledger, &request, SAVE)?;
+            if departed {
+                page.state.owner.page = Uuid::new_v4();
+            }
             let user = submitted.turn().id;
             let operation = submitted.turn().exchange;
             let config = Config::default();
@@ -2840,7 +2887,11 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
             assert_eq!(
                 dispatch
                     .answer_typed_followup(&ledger, &mut model, submitted, source, &mut page)?,
-                TypedReplyDelivery::Confirmed
+                if departed {
+                    TypedReplyDelivery::AwaitingPage
+                } else {
+                    TypedReplyDelivery::Confirmed
+                }
             );
             assert!(model.seen.is_empty(), "saving a draft called the model");
             let records = ledger.inspect(conversation, false)?;
@@ -2891,10 +2942,14 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
             } else {
                 assert!(exports.is_empty());
                 assert_eq!(destination.counts(), (0, 0, 0));
-                assert_eq!(page.state.content.status, "Which draft should I export?");
+                if departed {
+                    assert_eq!(page.calls, 0);
+                } else {
+                    assert_eq!(page.state.content.status, "Which draft should I export?");
+                }
             }
-            if let Some((initial, refined)) = earlier {
-                for (operation, markdown) in [(initial, ORIGINAL), (refined, REFINED)] {
+            if let Some((initial, refined, ..)) = &earlier {
+                for (operation, markdown) in [(*initial, ORIGINAL), (*refined, REFINED)] {
                     assert_eq!(
                         ledger
                             .writer_turn(writer::stage(operation, "draft"), conversation)?

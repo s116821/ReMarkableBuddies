@@ -143,6 +143,13 @@ pub trait PageBackend {
 pub trait SubmittedReaderPage: PageBackend {
     fn observe_source(&mut self) -> Result<SourceObservation>;
 
+    /// Original page verified when the editor cleared the submitted command.
+    /// A later departure can prevent feedback without invalidating that review.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn cleared_page(&self) -> Option<&PageState> {
+        None
+    }
+
     /// Only model progress may accept a subsequent Submit. Rendering also
     /// observes the page, sometimes while holding the store's write lock.
     fn observe_answer_progress(

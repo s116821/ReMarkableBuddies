@@ -288,7 +288,7 @@ impl Workflow {
                 let plain = writer_draft_text(markdown, None)?;
                 stock_draft_matches(history, question, &rendered, &plain)
             } else {
-                true
+                false
             }
         } else {
             false
