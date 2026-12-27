@@ -97,6 +97,18 @@ fn rm1_imported_ink_requires_complete_visible_fields_and_no_partial_size() -> Re
             assert!(render_rm1_observation(&with_info(&info[..end]), false).is_err());
         }
     }
+    let mut blank = HEADER.to_vec();
+    record(&mut blank, 13, 1, visible);
+    append_layer(&mut blank, 2, [0, 3], [0, 0]);
+    assert!(rm1_ink_scene(&blank).is_err());
+    let mut deleted = vec![0x1f, 0, 2, 0x2f, 0, 4, 0x3f, 0, 0, 0x4f, 0, 0, 0x54];
+    deleted.extend(1_u32.to_le_bytes());
+    record(&mut blank, 5, 2, &deleted);
+    assert!(rm1_ink_scene(&blank).is_err());
+    let mut sized = scene(None);
+    rm1_ink_scene(&sized)?;
+    record(&mut sized, 5, 2, &deleted);
+    rm1_ink_scene(&sized)?;
     let mut hidden = visible.to_vec();
     *hidden.last_mut().unwrap() = 0;
     let mut conflict = info.to_vec();

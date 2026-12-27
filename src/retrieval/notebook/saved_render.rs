@@ -105,7 +105,7 @@ pub(crate) fn render_stock_reader_page(
 pub(crate) fn render_rm1_observation(bytes: &[u8], default_text_layout: bool) -> Result<Vec<u8>> {
     let (scene, height) = match stock_text::scene(bytes, default_text_layout)? {
         Some(scene) => (scene, DEFAULT_HEIGHT),
-        None => saved_scene_with_geometry(bytes, rm1_ink_geometry)?,
+        None => rm1_ink_scene(bytes)?,
     };
     render_portrait(&scene, height, None, None)
 }
@@ -348,7 +348,7 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
 /// Assemble the flat, fully accounted scene once, in the tablet's paint order.
 fn saved_scene_with_geometry(
     bytes: &[u8],
-    geometry: fn(&mut Reader<'_>) -> Result<()>,
+    mut geometry: impl FnMut(&mut Reader<'_>) -> Result<()>,
 ) -> Result<(Page, u32)> {
     ensure!(
         bytes.len() <= MAX_SCENE_BYTES,
@@ -528,7 +528,21 @@ fn portrait_scene_info(body: &mut Reader<'_>) -> Result<()> {
 }
 
 #[cfg(feature = "development-rm1-observation")]
-fn rm1_ink_geometry(body: &mut Reader<'_>) -> Result<()> {
+fn rm1_ink_scene(bytes: &[u8]) -> Result<(Page, u32)> {
+    let mut inferred = false;
+    let (page, height) = saved_scene_with_geometry(bytes, |body| {
+        inferred = rm1_ink_uses_metadata(body)?;
+        Ok(())
+    })?;
+    ensure!(
+        !inferred || page.layers.iter().any(|layer| !layer.lines.is_empty()),
+        "RM1 paper inference requires surviving ink"
+    );
+    Ok((page, height))
+}
+
+#[cfg(feature = "development-rm1-observation")]
+fn rm1_ink_uses_metadata(body: &mut Reader<'_>) -> Result<bool> {
     // Imported v1 SceneInfo can end after three complete LWW fields.
     // Check their inner bounds too, so an oversized flag cannot swallow
     // a contradictory or truncated size field.
@@ -545,9 +559,10 @@ fn rm1_ink_geometry(body: &mut Reader<'_>) -> Result<()> {
         );
     }
     if body.is_eof() {
-        return Ok(());
+        return Ok(true);
     }
-    portrait_size(body)
+    portrait_size(body)?;
+    Ok(false)
 }
 
 fn portrait_size(body: &mut Reader<'_>) -> Result<()> {
