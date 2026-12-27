@@ -1281,7 +1281,7 @@ fn process_start(pid: u32) -> Result<u64> {
     ensure!(value != 0, "empty process incarnation");
     Ok(value)
 }
-fn boot_ms() -> Result<u64> {
+pub(super) fn boot_ms() -> Result<u64> {
     let mut value = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
