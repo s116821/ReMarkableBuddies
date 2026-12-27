@@ -97,6 +97,39 @@ impl ResidentRuntime {
     ) -> Result<Reply> {
         self.request_read_only_inner(operation, request, deadline, admission, false)
     }
+    /// The Observe reply check is also the admission for an immediate capture.
+    /// No page facts or permission to dispatch escape between the two reads.
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn read_opening_source(
+        &mut self,
+        observation: OperationId,
+        capture: OperationId,
+        end: Instant,
+        admission: &mut dyn ReadOnlyAdmission,
+    ) -> Result<(Reply, Option<Reply>)> {
+        ensure!(observation != capture, "source operation IDs must differ");
+        let deadline = || end.min(Instant::now() + Duration::from_secs(10));
+        let observed = {
+            let _timing = crate::measurement::Span::new("resident.source_observe");
+            self.request_read_only(observation, ReadOnlyRequest::Observe, deadline(), admission)?
+        };
+        let Reply::Observed(facts) = &observed else {
+            return Ok((observed, None));
+        };
+        if facts.order().len() > remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES {
+            // The owner reports the same limit as for an independent read.
+            return Ok((observed, None));
+        }
+        let _timing = crate::measurement::Span::new("resident.source_pixels");
+        let pixels = self.dispatch_read_only(
+            capture,
+            ReadOnlyRequest::CaptureSource(facts.clone()),
+            deadline(),
+            admission,
+            false,
+        )?;
+        Ok((observed, Some(pixels)))
+    }
     /// Development capture has a separate bounded reconnect. Charge the actual
     /// request its own ten seconds only after fresh pre-dispatch admission, still
     /// capped by the caller's original setup/overall deadline.
@@ -134,6 +167,24 @@ impl ResidentRuntime {
         } else {
             self.read_only_boundary(deadline, admission)?;
         }
+        self.dispatch_read_only(
+            operation,
+            request,
+            deadline,
+            admission,
+            fresh_capture_budget,
+        )
+    }
+
+    fn dispatch_read_only(
+        &mut self,
+        operation: OperationId,
+        request: ReadOnlyRequest,
+        deadline: Instant,
+        admission: &mut dyn ReadOnlyAdmission,
+        fresh_capture_budget: bool,
+    ) -> Result<Reply> {
+        before(deadline)?;
         self.pulse()?;
         admission.pulse(deadline)?;
         ensure!(

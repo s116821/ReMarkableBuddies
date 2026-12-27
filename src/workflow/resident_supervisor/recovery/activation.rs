@@ -816,6 +816,28 @@ impl Session {
             .exit
             .finish_request(resident_request::finish(&mut self.runtime, result))
     }
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn read_opening_source(
+        &mut self,
+        health: &mut ServiceHealth,
+        input: &mut RequestInput,
+        observation: OperationId,
+        capture: OperationId,
+        end: Instant,
+    ) -> std::result::Result<(Reply, Option<Reply>), RequestFailure> {
+        let mut guard = SourceAdmission {
+            pending: &self.pending,
+            identity: self.runtime.identity().clone(),
+            health,
+            input,
+        };
+        let result = self
+            .runtime
+            .read_opening_source(observation, capture, end, &mut guard);
+        self.pending
+            .exit
+            .finish_request(resident_request::finish(&mut self.runtime, result))
+    }
     pub(crate) fn source_reconnect(
         &mut self,
         health: &mut ServiceHealth,

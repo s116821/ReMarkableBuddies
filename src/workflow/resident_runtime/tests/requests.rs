@@ -509,7 +509,10 @@ impl ReadOnlyAdmission for ReadOnlyProbe {
     fn boundary(&mut self, deadline: Instant) -> Result<()> {
         self.boundaries += 1;
         self.pulse(deadline)?;
-        if self.fail == "policy" || (self.received && self.fail == "reply-policy") {
+        if self.fail == "policy"
+            || (self.received && self.fail == "reply-policy")
+            || (self.closing.len() == 2 && self.fail == "capture-policy")
+        {
             return Err(resident_request::authority_error(anyhow::anyhow!(
                 "changed loaded policy"
             )));
@@ -627,6 +630,65 @@ fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention
         );
     }
 }
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn opening_source_shares_only_the_boundary_between_observation_and_capture() {
+    for (fault, boundaries, calls) in [
+        ("none", 3, 2),
+        ("policy", 1, 0),
+        ("reply-policy", 2, 1),
+        ("capture-policy", 3, 2),
+        ("refused", 2, 1),
+        ("oversized", 2, 1),
+    ] {
+        let fixture = Fixture::new();
+        if fault == "refused" {
+            fixture.temporary_source(StoreUuid::new_v4(), &[StoreUuid::new_v4()], true);
+        } else if fault == "oversized" {
+            let pages: Vec<_> = (0..=remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES)
+                .map(|_| StoreUuid::new_v4())
+                .collect();
+            fixture.temporary_source(StoreUuid::new_v4(), &pages, false);
+        }
+        let mut runtime = fixture
+            .start(
+                "reconnect-source-handoff-open-first",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let mut guard = ReadOnlyProbe {
+            boundaries: 0,
+            pulses: 0,
+            inflate: 1000,
+            fail: fault,
+            prepared: false,
+            received: false,
+            closing: vec![],
+        };
+        let result = runtime.read_opening_source(
+            OperationId(nonce()),
+            OperationId(nonce()),
+            end(),
+            &mut guard,
+        );
+        match fault {
+            "none" => assert!(matches!(
+                result.unwrap(),
+                (Reply::Observed(_), Some(Reply::Captured(_)))
+            )),
+            "refused" => assert!(matches!(result.unwrap(), (Reply::Rejected(_), None))),
+            "oversized" => assert!(matches!(result.unwrap(), (Reply::Observed(_), None))),
+            _ => {
+                let failure = resident_request::finish(&mut runtime, result).unwrap_err();
+                assert_eq!(failure.kind, FailureKind::Integrity);
+            }
+        }
+        assert_eq!(guard.boundaries, boundaries, "{fault}");
+        assert_eq!(guard.closing, vec![(true, true); calls], "{fault}");
+        assert!(runtime.shutdown(end()).reaped);
+    }
+}
+
 #[test]
 fn read_only_actual_peer_poll_growth_never_multiplies_full_admission() {
     for inflate in [1, 1000] {
