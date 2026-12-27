@@ -1,6 +1,8 @@
 //! Read-only input ownership observation. No input grab, injection or device
 //! name based exclusion; caller supplies the exact owned uinput sysfs path.
 mod rm1;
+#[cfg(feature = "development-rm1-observation")]
+mod rm1_buttons;
 
 use super::{
     contact_frames::{ContactFrames, Observation, Slot},
