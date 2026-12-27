@@ -105,6 +105,14 @@ Both modes check the selected saved scene around an in-memory render. They emit 
 
 Use `reader-buddy --rm1-inspect-buttons` separately while the tablet is idle. It checks the five-key controller behind `/dev/input/event1` and confirms the SDK's portrait mapping of Next to right (106) and Previous to left (105). The command checks for held keys and pending input on the retained observer. It never sends a key, reads a document or determines the current orientation. A successful report cannot authorize a later page turn.
 
+### Isolated RM1 resident observation
+
+The Linux `rm1_qt_observation` example requires `development-rm1-observation` and the reviewed [ARM Qt fixture](https://github.com/s116821/ReMarkableOpenSDK/tree/d2a547c7b49d92476cceef2422e70692b0e9a599/native/rm1_qt_fixture). It is a supervised development check on 3.29.1.0. Keep it out of installed packages.
+
+Use a new private mode-0700 directory named `/home/root/rem62-qt-` followed by 20 random lowercase hexadecimal digits. Stage the example, `fixture`, `profile.json` and `generic/libbuddyobserve.so` with the reviewed hashes. Run the example without arguments. It creates its own store and Qt session under `work`, verifies both protocol and application readiness, requests one synthetic observation, checks all 20 pages and asks the child to verify its selection before closing. A successful report identifies synthetic page 18 and a clean exit. A timeout, a different artifact or an uncertain exit fails the check. Never reuse the working directory.
+
+Verify the original screen, documents and stock processes independently and confirm the owned processes have exited before removing the private stage. The example cannot establish the stock reader's foreground page, device input or service recovery.
+
 ### Screenshot Capture on reMarkable 2 and Paper Pro
 
 - Finds `xochitl` process PID

@@ -69,6 +69,11 @@ required-features = ["drive-slot-qualification"]
 test = true
 
 [[example]]
+name = "rm1_qt_observation"
+path = "docs/examples/rm1_qt_observation.rs"
+required-features = ["development-rm1-observation"]
+
+[[example]]
 name = "resident_bootstrap_control"
 path = "docs/examples/resident_bootstrap_control.rs"
 required-features = ["development-resident-bootstrap"]

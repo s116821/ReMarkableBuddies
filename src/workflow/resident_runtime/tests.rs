@@ -750,12 +750,84 @@ fn wrong_artifact_and_loader_environment_refuse_before_launch() {
     }
 }
 
+#[cfg(feature = "development-rm1-observation")]
+#[test]
+fn fixture_launch_rejects_overrides_before_creating_a_session() {
+    for kind in ["environment", "argument", "companion"] {
+        let fixture = Fixture::new();
+        let mut input = fixture.launch();
+        input.environment.clear();
+        match kind {
+            "environment" => {
+                input.environment.insert("LANG".into(), "C".into());
+            }
+            "argument" => input.arguments.push("--system".into()),
+            _ => input.companion = Some(fixture.companion_profile("term-report")),
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(Prepared::new(input, until, LaunchMode::Rm1Fixture).is_err());
+        assert!(!fixture.0.join("run").exists());
+    }
+}
+
+#[cfg(feature = "development-rm1-observation")]
+#[test]
+fn only_the_private_rehearsal_launch_selects_the_offscreen_observer() {
+    for mode in [LaunchMode::Rm1Fixture, LaunchMode::Ordinary] {
+        let fixture = Fixture::new();
+        let mut input = fixture.launch();
+        input.environment.clear();
+        let until = Instant::now() + Duration::from_secs(5);
+        let prepared = Prepared::new(input, until, mode).unwrap();
+        let command = &prepared.command;
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        let env: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        let run = fixture.0.join("run");
+        let root = run.to_str().unwrap();
+        match mode {
+            LaunchMode::Rm1Fixture => {
+                assert_eq!(
+                    arguments,
+                    ["--child", "-plugin", &format!("buddyobserve:{root}")]
+                );
+                assert_eq!(env["QT_PLUGIN_PATH"], root);
+                assert_eq!(env["QT_QPA_PLATFORM"], "offscreen");
+                assert_eq!(env["QT_QUICK_BACKEND"], "software");
+                assert_eq!(env["QML_DISABLE_DISK_CACHE"], "1");
+                assert!(!env.contains_key("LD_PRELOAD"));
+                assert!(!env.contains_key("RSDK_ACTIVATION_DIRECTORY"));
+                assert_eq!(
+                    prepared.artifacts[2].path,
+                    run.join("generic/libbuddyobserve.so")
+                );
+            }
+            LaunchMode::Ordinary => {
+                assert!(arguments.is_empty());
+                assert!(env.contains_key("LD_PRELOAD"));
+                assert!(env.keys().all(|key| !key.starts_with("QT_")));
+                assert_eq!(prepared.artifacts[2].path, run.join("adapter.so"));
+            }
+        }
+    }
+}
+
 #[test]
 fn source_replacement_after_copy_cannot_change_launched_bytes() {
     let fixture = Fixture::new();
     let input = fixture.launch();
     let adapter_hash = input.adapter.sha256;
-    let mut prepared = Prepared::new(input, Instant::now() + Duration::from_secs(5)).unwrap();
+    let mut prepared = Prepared::new(
+        input,
+        Instant::now() + Duration::from_secs(5),
+        LaunchMode::Ordinary,
+    )
+    .unwrap();
     fs::rename(fixture.0.join("adapter"), fixture.0.join("old-adapter")).unwrap();
     fs::write(fixture.0.join("adapter"), b"replacement").unwrap();
     prepared.current(false).unwrap();
