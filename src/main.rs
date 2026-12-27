@@ -280,6 +280,19 @@ fn logging(level: Option<log::LevelFilter>, environment: Option<&str>) -> env_lo
     builder
 }
 
+// The development observers discard all source errors. Do not let main's
+// Debug formatter append a backtrace to their fixed refusal messages.
+#[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+fn report_rm1(result: Result<&'static str>) {
+    match result {
+        Ok(report) => println!("{report}"),
+        Err(reason) => {
+            eprintln!("Error: {reason}");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     if let Some(result) = remarkable_reader_buddy::retrieval::pdf_worker::dispatch() {
@@ -290,13 +303,14 @@ fn main() -> Result<()> {
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     if args.rm1_inspect_services {
         use remarkable_reader_buddy::workflow::resident_supervisor::service::vendor::rm1;
-        println!("{}", rm1::inspect()?);
+        report_rm1(rm1::inspect());
         return Ok(());
     }
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     if let Some(seconds) = args.rm1_preflight {
-        let result = remarkable_reader_buddy::device::rm1_preflight::observe(seconds)?;
-        println!("{result}");
+        report_rm1(remarkable_reader_buddy::device::rm1_preflight::observe(
+            seconds,
+        ));
         return Ok(());
     }
     if let Some(operation) = args.shared_preferences_operation {
