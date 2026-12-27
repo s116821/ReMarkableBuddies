@@ -5029,6 +5029,8 @@ pub(crate) mod tests {
     #[cfg(feature = "installed-resident-output")]
     pub(super) struct Followup {
         pub text: &'static str,
+        pub after_commit: bool,
+        pub queued: Option<remarkable_open_sdk::native_adapter::Reply>,
         pub document: ConversationId,
         pub observed_page: PathBuf,
         pub events: Events,

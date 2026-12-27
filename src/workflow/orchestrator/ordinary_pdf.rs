@@ -871,6 +871,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             ledger,
                             dispatch.config,
                             *root,
+                            None,
                         )?;
                     }
                 }
@@ -915,7 +916,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         if let Some(owner) = self.workflow.resident_source.as_mut() {
             owner.clear_reader_progress();
         }
-        if source.book.is_none() {
+        if source.book.is_none() && answer.is_err() {
             self.workflow.end_next_message_wait();
         }
         let opened = self.workflow.opened_submission().is_some();
@@ -1008,8 +1009,26 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             let body =
                 Workflow::with_source_description(result.answer.clone(), result.about.as_deref());
-            attempt.generated_from_pdf(ledger, &mut evidence, body)
+            attempt.generated_from_pdf(ledger, &mut evidence, body)?;
+            // A Return may have reached the saved question's listener during
+            // the commit. Consume it before claiming any answer page output.
+            if opened && source.book.is_none() {
+                if let (Some(&question), Some(&answer)) =
+                    (root.0.first(), evidence.root().0.first())
+                {
+                    self.workflow.check_handwritten_submit(
+                        ledger,
+                        dispatch.config,
+                        question,
+                        Some(answer),
+                    )?;
+                }
+            }
+            Ok(())
         })();
+        if source.book.is_none() {
+            self.workflow.end_next_message_wait();
+        }
         published.map_err(|error| guard_failure(error, root))?;
         self.place_answer(attempt, result, None, true, &mut |ledger| {
             source.check_file()?;

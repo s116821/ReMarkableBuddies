@@ -649,7 +649,7 @@ impl ResidentSourceOwner {
                 return Ok(false);
             };
             #[cfg(test)]
-            if let Some(probe) = &self.editor.scripted_followup {
+            if let Some(probe) = &mut self.editor.scripted_followup {
                 let (peer, reply) = crate::workflow::resident_client::DraftExchange::start(
                     &Ledger::new(self.store.clone()),
                     binding,
@@ -660,6 +660,10 @@ impl ResidentSourceOwner {
                 )?;
                 probe.events.borrow_mut().push("draft offered");
                 self.editor.pending_draft = Some(Box::new(peer));
+                if probe.after_commit {
+                    probe.queued = Some(reply);
+                    return Ok(false);
+                }
                 // Sample input once when receiving the offer and again before retention.
                 let input = RequestInput::scripted(vec![Ok(vec![]), Ok(vec![])]);
                 return self.receive_offer(input, Some(reply));
@@ -672,6 +676,16 @@ impl ResidentSourceOwner {
                 active_until,
             )?;
             return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(reply) = self
+            .editor
+            .scripted_followup
+            .as_mut()
+            .and_then(|probe| probe.queued.take())
+        {
+            let input = RequestInput::scripted(vec![Ok(vec![]), Ok(vec![])]);
+            return self.receive_offer(input, Some(reply));
         }
         // Leave the offer on the original peer until the saved page agrees.
         if self.editor.baseline.is_none()
@@ -759,6 +773,7 @@ impl ResidentSourceOwner {
         ledger: &Ledger,
         config: &crate::config::Config,
         root: Uuid,
+        generated_root: Option<Uuid>,
     ) -> Result<()> {
         if !self.editor.enabled() || self.fatal || self.canceled {
             return Ok(());
@@ -766,7 +781,11 @@ impl ResidentSourceOwner {
         let Some(opened) = &mut self.opened_output else {
             return Ok(());
         };
+        let binding_revision = opened.association.binding_revision();
         if self.editor.subscription.is_none() {
+            if generated_root.is_some() {
+                return Ok(());
+            }
             let Some(save) = opened
                 .prefix
                 .as_mut()
@@ -786,13 +805,23 @@ impl ResidentSourceOwner {
             let armed = StockTypedBaseline::native_arm(
                 ledger,
                 save.observation.clone(),
-                opened.association.binding_revision(),
+                binding_revision,
                 root,
                 page,
             )?;
             // WaitForDraftWithProgress now owns the heading on the new peer.
             self.clear_reader_progress();
             self.editor.stage(Some(armed));
+        }
+        #[cfg(test)]
+        if generated_root.is_none()
+            && self
+                .editor
+                .scripted_followup
+                .as_ref()
+                .is_some_and(|probe| probe.queued.is_some())
+        {
+            return Ok(());
         }
         if self.poll_editor(health, DraftWait::Answering)? {
             self.captured_progress(health)?;
@@ -806,6 +835,9 @@ impl ResidentSourceOwner {
             #[cfg(test)]
             let probe = self.editor.scripted_followup.take();
             self.accept_next(ledger, config, |armed| {
+                if let Some(answer) = generated_root {
+                    armed.advance_question(binding_revision, root, answer)?;
+                }
                 let expected = armed.observation();
                 #[cfg(test)]
                 if let Some(probe) = probe {
@@ -1074,13 +1106,16 @@ impl Workflow {
         ledger: &Ledger,
         config: &crate::config::Config,
         root: Uuid,
+        generated_root: Option<Uuid>,
     ) -> Result<()> {
         let (Some(owner), Some(health)) = (&mut self.resident_source, &mut self.service_health)
         else {
             return Ok(());
         };
         if !owner.editor.has_successor() {
-            if let Err(error) = owner.watch_handwritten_question(health, ledger, config, root) {
+            if let Err(error) =
+                owner.watch_handwritten_question(health, ledger, config, root, generated_root)
+            {
                 owner.cancel_editor();
                 owner.captured_progress(health)?;
                 log::warn!("Handwritten follow-up listener unavailable: {error:#}");
@@ -1241,7 +1276,11 @@ impl Workflow {
                 .and_then(|identity| {
                     owner.accept_next(ledger, config, |armed| {
                         if let Some((binding, root)) = generated {
-                            armed.advance_question(binding, root)?;
+                            armed.advance_question(
+                                binding.binding_revision(),
+                                binding.root_revision(),
+                                root,
+                            )?;
                         }
                         StockTypedBaseline::submitted_page(notebook, &identity, armed.observation())
                             .map(|_| ())

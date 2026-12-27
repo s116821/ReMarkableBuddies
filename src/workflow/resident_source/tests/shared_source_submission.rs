@@ -2861,7 +2861,9 @@ enum SubmissionFailure {
     MissingResearchKey {
         has_reference: bool,
     },
-    SupersededAnswer,
+    SupersededAnswer {
+        after_commit: bool,
+    },
     SourceReadback(usize),
     UnclearSelection,
     UnclearWebIntent,
@@ -3609,14 +3611,16 @@ fn installed_reader_discovers_and_removes_a_settled_deleted_conversation() -> Re
 #[test]
 fn installed_reader_leaves_later_submit_current_when_its_answer_is_superseded() -> Result<()> {
     check_ordinary_submissions(
-        [(
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(SubmissionFailure::SupersededAnswer),
-            None,
-        )],
+        [false, true].map(|after_commit| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::SupersededAnswer { after_commit }),
+                None,
+            )
+        }),
         false,
         Some(SavedReadback::DuringRender),
     )
@@ -4762,11 +4766,14 @@ fn check_ordinary_submissions(
                 .borrow_mut()
                 .push("interrupt before observing insertion");
         }
-        let submit_during_answer = matches!(failure, Some(SubmissionFailure::SupersededAnswer));
-        if submit_during_answer {
+        let submit_during_answer =
+            matches!(failure, Some(SubmissionFailure::SupersededAnswer { .. }));
+        if let Some(SubmissionFailure::SupersededAnswer { after_commit }) = failure {
             owner.editor.enable_shortcut_fixture();
             owner.editor.scripted_followup = Some(Followup {
                 text: "double that",
+                after_commit,
+                queued: None,
                 document,
                 observed_page: observed_open_page.clone(),
                 events: events.clone(),
@@ -5110,7 +5117,7 @@ fn check_ordinary_submissions(
             std::fs::remove_dir_all(base)?;
             continue;
         }
-        if matches!(failure, Some(SubmissionFailure::SupersededAnswer)) {
+        if let Some(SubmissionFailure::SupersededAnswer { after_commit }) = failure {
             result?;
             assert_eq!(
                 steps.get(),
@@ -5136,20 +5143,30 @@ fn check_ordinary_submissions(
                     _ => None,
                 })
                 .collect();
-            assert_eq!(
-                turns,
-                [
-                    (&Role::User, Some(QUESTION)),
-                    (&Role::User, Some("double that"))
-                ]
-            );
+            let mut expected = vec![(&Role::User, Some(QUESTION))];
+            if after_commit {
+                expected.push((&Role::Assistant, Some("Four.")));
+                assert!(records.iter().any(|record| matches!(record,
+                    Record::Turn(turn) if turn.role == Role::Assistant
+                        && turn.outcome == Outcome::Generated && turn.completion.is_none()
+                )));
+            }
+            expected.push((&Role::User, Some("double that")));
+            assert_eq!(turns, expected);
             assert!(!written.borrow().iter().any(|write| write.contains("A:")));
             let owner = workflow.resident_source.as_mut().unwrap();
             assert!(
                 owner.native_reply_identity().is_some(),
                 "old request still active"
             );
-            assert!(events.borrow().contains(&"draft offered"));
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|e| **e == "draft offered")
+                    .count(),
+                1
+            );
             assert!(!events.borrow().contains(&"session closed after offer"));
             let peer = owner
                 .editor
@@ -5164,7 +5181,7 @@ fn check_ordinary_submissions(
                 &config,
                 submitted,
                 visit,
-                Some((QUESTION, None)),
+                Some((QUESTION, after_commit.then_some(("Four.", "generated")))),
                 None,
                 None,
             )?;
