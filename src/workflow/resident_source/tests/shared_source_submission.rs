@@ -3236,6 +3236,19 @@ impl ResidentRenderer for SavedSceneOutput {
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
+        if let Some(opened) = &lease.owner.opened_output {
+            if opened.prefix.is_some() {
+                assert!(matches!(lease.cursor, StockCursor::AfterOwnedPrefix));
+            } else if !self.newly_created
+                && matches!(text, ResidentOutputText::ReaderQuestion { .. })
+            {
+                assert!(
+                    matches!(lease.cursor, StockCursor::AfterHeading(steps)
+                        if steps == "ReMarkableBuddies\n\n".chars().count()),
+                    "a reused question must start between the input line and older exchanges"
+                );
+            }
+        }
         if let ResidentOutputText::ReaderQuestion { question, .. } = text {
             let records = self.ledger.inspect(self.conversation, false)?;
             let request = records

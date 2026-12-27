@@ -2559,28 +2559,45 @@ impl ResidentRenderer for Renderer {
                 .text_for_keyboard(self.new, text, |value| keyboard.supports_text(value))
                 .context("development text/keyboard repertoire bound")?
         };
-        lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
-            pulse()?;
-            self.pin.current()?;
-            if let Some(scene) = &self.first_notebook {
-                let current = NativeOutputBackend::blank_notebook_revision(
-                    Path::new(NATIVE_ROOT),
-                    &scene.target,
-                    (0, 0),
-                    true,
-                )?;
-                ensure!(
-                    scene.revision == UNWRITTEN_SCENE || current == scene.revision,
-                    "first notebook scene changed before typing"
-                );
+        #[cfg(feature = "installed-resident-output")]
+        use crate::workflow::orchestrator::stock_reader::StockCursor;
+        #[cfg(feature = "installed-resident-output")]
+        let cursor = lease.cursor;
+        #[cfg(feature = "installed-resident-output")]
+        let prepare = !matches!(cursor, StockCursor::AfterOwnedPrefix);
+        #[cfg(not(feature = "installed-resident-output"))]
+        let prepare = true;
+        if prepare {
+            lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
                 pulse()?;
-            }
-            let primary = self.keyboard.borrow_mut().key_cmd_body();
-            let release = self.keyboard.borrow_mut().release_all();
-            primary?;
-            release?;
-            pulse()
-        })?;
+                self.pin.current()?;
+                #[cfg(feature = "installed-resident-output")]
+                if let StockCursor::AfterHeading(steps) = cursor {
+                    return self
+                        .keyboard
+                        .try_borrow_mut()?
+                        .move_after_stock_heading(steps, pulse);
+                }
+                if let Some(scene) = &self.first_notebook {
+                    let current = NativeOutputBackend::blank_notebook_revision(
+                        Path::new(NATIVE_ROOT),
+                        &scene.target,
+                        (0, 0),
+                        true,
+                    )?;
+                    ensure!(
+                        scene.revision == UNWRITTEN_SCENE || current == scene.revision,
+                        "first notebook scene changed before typing"
+                    );
+                    pulse()?;
+                }
+                let primary = self.keyboard.borrow_mut().key_cmd_body();
+                let release = self.keyboard.borrow_mut().release_all();
+                primary?;
+                release?;
+                pulse()
+            })?;
+        }
         let mut released = false;
         let closing = lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
             let installed = matches!(self.pin.as_ref(), OutputPin::Installed(_));

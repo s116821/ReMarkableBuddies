@@ -1593,7 +1593,7 @@ struct StockScene {
 }
 
 #[derive(Clone, Copy)]
-enum StockCursor {
+pub(in crate::workflow) enum StockCursor {
     Body,
     AfterHeading(usize),
     AfterOwnedPrefix,
