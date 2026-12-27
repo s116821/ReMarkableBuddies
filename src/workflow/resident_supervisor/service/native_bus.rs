@@ -15,6 +15,33 @@ const SYSTEMD: &str = "org.freedesktop.systemd1";
 const MANAGER: &str = "org.freedesktop.systemd1.Manager";
 const MANAGER_PATH: &str = "/org/freedesktop/systemd1";
 
+#[derive(Clone, Copy)]
+enum UnitLookup {
+    Load,
+    #[cfg(feature = "development-rm1-observation")]
+    AlreadyLoaded,
+}
+
+impl UnitLookup {
+    fn method(self) -> &'static str {
+        match self {
+            // An inactive recovery unit may need loading before we can read it.
+            Self::Load => "LoadUnit",
+            #[cfg(feature = "development-rm1-observation")]
+            Self::AlreadyLoaded => "GetUnit",
+        }
+    }
+
+    #[cfg(feature = "development-rm1-observation")]
+    fn stock_pair(unit: &str) -> Result<Self> {
+        ensure!(
+            matches!(unit, "xochitl.service" | "rm-sync.service"),
+            "unexpected RM1 observation unit"
+        );
+        Ok(Self::AlreadyLoaded)
+    }
+}
+
 pub(super) struct Bus {
     connection: Connection,
     runtime: Runtime,
@@ -135,17 +162,16 @@ impl Bus {
         )
     }
 
-    async fn fields(&self, unit: &str) -> zbus::Result<Message> {
-        // A stopped recovery unit need not be loaded. LoadUnit obtains its
-        // object without starting a job. GetAll with an empty interface is
-        // systemd's combined view of Unit and Service properties.
+    async fn fields(&self, unit: &str, lookup: UnitLookup) -> zbus::Result<Message> {
+        // A missing GetUnit result must end the sample without a LoadUnit retry.
+        // GetAll with an empty interface combines Unit and Service properties.
         let path: OwnedObjectPath = self
             .connection
             .call_method(
                 Some(SYSTEMD),
                 MANAGER_PATH,
                 Some(MANAGER),
-                "LoadUnit",
+                lookup.method(),
                 &unit,
             )
             .await?
@@ -189,6 +215,7 @@ pub(super) fn with_sample_progress<T>(
 }
 
 fn sample(
+    lookup: UnitLookup,
     units: &[&str],
     deadline: Instant,
     progress: &mut dyn FnMut(SamplePoint) -> Result<()>,
@@ -207,7 +234,9 @@ fn sample(
                 deadline,
                 limit,
                 progress,
-                futures_util::future::try_join_all(units.iter().map(|unit| bus.fields(unit))),
+                futures_util::future::try_join_all(
+                    units.iter().map(|unit| bus.fields(unit, lookup)),
+                ),
             )
         })?;
         for reply in replies {
@@ -234,7 +263,7 @@ pub(super) fn observe_many(
 ) -> Result<Vec<properties::Selected>> {
     let mut records = Vec::with_capacity(units.len());
     let mut size = 0;
-    sample(units, deadline, progress, |body| {
+    sample(UnitLookup::Load, units, deadline, progress, |body| {
         records.push(properties::selected(body.deserialize()?, keys, &mut size)?);
         Ok(())
     })?;
@@ -243,9 +272,27 @@ pub(super) fn observe_many(
 
 // The single-unit maintenance and startup consumers still use text records.
 pub(super) fn observe(unit: &str, keys: &[&'static str], deadline: Instant) -> Result<Vec<u8>> {
+    observe_text(UnitLookup::Load, unit, keys, deadline)
+}
+
+#[cfg(feature = "development-rm1-observation")]
+pub(super) fn observe_loaded(
+    unit: &str,
+    keys: &[&'static str],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    observe_text(UnitLookup::stock_pair(unit)?, unit, keys, deadline)
+}
+
+fn observe_text(
+    lookup: UnitLookup,
+    unit: &str,
+    keys: &[&'static str],
+    deadline: Instant,
+) -> Result<Vec<u8>> {
     use std::fmt::Write;
     let mut output = String::new();
-    sample(&[unit], deadline, &mut |_| Ok(()), |body| {
+    sample(lookup, &[unit], deadline, &mut |_| Ok(()), |body| {
         for (key, value) in properties::selected(body.deserialize()?, keys, &mut 0)? {
             writeln!(output, "{key}={value}")?;
         }
@@ -260,10 +307,16 @@ pub(super) fn observe_fields(
     deadline: Instant,
 ) -> Result<std::collections::HashMap<String, zbus::OwnedVariant>> {
     let mut result = None;
-    sample(&[unit], deadline, &mut |_| Ok(()), |body| {
-        result = Some(body.deserialize()?);
-        Ok(())
-    })?;
+    sample(
+        UnitLookup::Load,
+        &[unit],
+        deadline,
+        &mut |_| Ok(()),
+        |body| {
+            result = Some(body.deserialize()?);
+            Ok(())
+        },
+    )?;
     result.ok_or_else(|| anyhow::anyhow!("missing service properties"))
 }
 
@@ -323,6 +376,18 @@ fn verify_job(path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "development-rm1-observation")]
+    #[test]
+    fn already_loaded_lookup_is_limited_to_the_stock_pair() {
+        assert_eq!(UnitLookup::Load.method(), "LoadUnit");
+        for unit in ["xochitl.service", "rm-sync.service"] {
+            assert_eq!(UnitLookup::stock_pair(unit).unwrap().method(), "GetUnit");
+        }
+        for unit in ["reader-buddy.service", "xochitl.service ", "other.service"] {
+            assert!(UnitLookup::stock_pair(unit).is_err());
+        }
+    }
 
     #[test]
     fn stock_jobs_require_an_actual_pid1_job_reply() {

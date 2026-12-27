@@ -104,6 +104,10 @@ pub struct Args {
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     #[arg(long, exclusive = true, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(0..=60))]
     rm1_preflight: Option<u8>,
+    /// Inspect the existing RM1 editor and sync services without loading or starting either.
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    #[arg(long, exclusive = true)]
+    rm1_inspect_services: bool,
     /// Installed stock notebook Reader for reMarkable 2 firmware 3.29.2.1.
     #[arg(long, exclusive = true)]
     stock_notebook_reader: bool,
@@ -283,6 +287,12 @@ fn main() -> Result<()> {
     }
 
     let args = Args::parse();
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    if args.rm1_inspect_services {
+        use remarkable_reader_buddy::workflow::resident_supervisor::service::vendor::rm1;
+        println!("{}", rm1::inspect()?);
+        return Ok(());
+    }
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     if let Some(seconds) = args.rm1_preflight {
         let result = remarkable_reader_buddy::device::rm1_preflight::observe(seconds)?;
@@ -1191,6 +1201,27 @@ mod tests {
     }
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     #[test]
+    fn rm1_service_inspection_is_exclusive() {
+        const FLAG: &str = "--rm1-inspect-services";
+        assert!(
+            Args::try_parse_from(["reader-buddy", FLAG])
+                .unwrap()
+                .rm1_inspect_services
+        );
+        for other in [
+            "--resident-stock-recovery",
+            "--stock-notebook-reader",
+            "--rm1-preflight=0",
+            "--writer-note",
+            "--simulate",
+        ] {
+            assert!(Args::try_parse_from(["reader-buddy", FLAG, other]).is_err());
+            assert!(Args::try_parse_from(["reader-buddy", other, FLAG]).is_err());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    #[test]
     fn rm1_preflight_is_bounded_and_exclusive() {
         for seconds in [0u8, 1, 60] {
             let value = seconds.to_string();
@@ -1277,6 +1308,8 @@ mod tests {
                 "resident-stock-recovery",
                 "restore-input",
                 "restore-operation",
+                #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+                "rm1-inspect-services",
                 #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
                 "rm1-preflight",
                 "shared-preferences-input",

@@ -21,14 +21,37 @@ struct Record {
     group: GroupBaseline,
 }
 
+#[cfg(feature = "development-rm1-observation")]
+fn loaded_snapshot(unit: &str, deadline: Instant) -> Result<Snapshot> {
+    observe_with(unit, deadline, native_bus::observe_loaded)
+}
+
 impl ServiceBaseline {
     pub fn capture(mount: &Path, unit: &str, deadline: Instant) -> Result<Self> {
+        Self::capture_with(mount, unit, deadline, observe)
+    }
+
+    #[cfg(feature = "development-rm1-observation")]
+    pub(in crate::workflow::resident_supervisor) fn capture_loaded(
+        mount: &Path,
+        unit: &str,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::capture_with(mount, unit, deadline, loaded_snapshot)
+    }
+
+    fn capture_with(
+        mount: &Path,
+        unit: &str,
+        deadline: Instant,
+        read: fn(&str, Instant) -> Result<Snapshot>,
+    ) -> Result<Self> {
         before(deadline)?;
-        let original = observe(unit, deadline)?;
+        let original = read(unit, deadline)?;
         let group = GroupBaseline::capture_process(mount, unit, original.main_pid())?;
         let result = Self { original, group };
-        result.validate()?;
-        result.current(deadline)?;
+        // Keep the same lookup policy on both sides of the process check.
+        result.current_with(deadline, read)?;
         Ok(result)
     }
 
@@ -55,15 +78,31 @@ impl ServiceBaseline {
     }
 
     pub fn current(&self, deadline: Instant) -> Result<()> {
+        self.current_with(deadline, observe)
+    }
+
+    #[cfg(feature = "development-rm1-observation")]
+    pub(in crate::workflow::resident_supervisor) fn current_loaded(
+        &self,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.current_with(deadline, loaded_snapshot)
+    }
+
+    fn current_with(
+        &self,
+        deadline: Instant,
+        read: fn(&str, Instant) -> Result<Snapshot>,
+    ) -> Result<()> {
         self.validate()?;
         before(deadline)?;
         ensure!(
-            observe(self.group.unit(), deadline)?.same_observation(&self.original),
+            read(self.group.unit(), deadline)?.same_observation(&self.original),
             "original service changed"
         );
         self.group.current_process()?;
         ensure!(
-            observe(self.group.unit(), deadline)?.same_observation(&self.original),
+            read(self.group.unit(), deadline)?.same_observation(&self.original),
             "service changed across process observation"
         );
         before(deadline)
@@ -286,6 +325,23 @@ pub(in crate::workflow::resident_supervisor) fn stopped_snapshot(
     } else {
         TerminalIdentity::Cleared
     }))
+}
+
+#[cfg(all(test, feature = "development-rm1-observation"))]
+#[test]
+fn loaded_capture_refuses_unrelated_units_and_expired_samples_before_inspection() {
+    let mount = Path::new("/sys/fs/cgroup");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert!(matches!(
+        ServiceBaseline::capture_loaded(mount, "reader-buddy.service", deadline),
+        Err(error) if error.to_string() == "unexpected RM1 observation unit"
+    ));
+    for unit in ["xochitl.service", "rm-sync.service"] {
+        assert!(matches!(
+            ServiceBaseline::capture_loaded(mount, unit, Instant::now()),
+            Err(error) if error.to_string() == "service baseline deadline expired"
+        ));
+    }
 }
 
 #[cfg(test)]
