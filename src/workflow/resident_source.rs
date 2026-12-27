@@ -370,6 +370,11 @@ pub(crate) enum ResidentReply<'a> {
         text: super::resident_output::ResidentOutputText<'a>,
         root: crate::storage::Uuid,
     },
+    #[cfg(feature = "installed-resident-output")]
+    FailureNotice {
+        body: &'a str,
+        root: crate::storage::Uuid,
+    },
 }
 
 impl<'a> From<super::resident_output::ResidentOutputText<'a>> for ResidentReply<'a> {
@@ -3382,11 +3387,14 @@ impl ResidentSourceOwner {
             .prefix
             .take()
             .context("Reader prefix was not submitted")?;
-        let confirmed = if wait {
+        // A failure notice may outlive the request. Only wait for a save
+        // within the original budget, then require an already saved prefix.
+        let wait_end = end.min(opened.request_deadline);
+        let confirmed = if wait && Instant::now() < wait_end {
             shown
                 .watch
-                .confirm_question(&shown.typed, end, &mut || {
-                    admitted_progress(end, || self.progress(health))
+                .confirm_question(&shown.typed, wait_end, &mut || {
+                    admitted_progress(wait_end, || self.progress(health))
                 })
                 .map(|()| true)
         } else {
@@ -4308,8 +4316,19 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let opened: Option<(PlacedOutput, crate::conversation::HistoricalPageAssociation)> = None;
         let already_open = opened.is_some();
-        let (text, retained_root): (_, Option<crate::storage::Uuid>) = match reply.into() {
+        let reply = reply.into();
+        #[cfg(feature = "installed-resident-output")]
+        let failure_notice = matches!(&reply, ResidentReply::FailureNotice { .. });
+        let (text, retained_root): (_, Option<crate::storage::Uuid>) = match reply {
             ResidentReply::Text(text) => (text, None),
+            #[cfg(feature = "installed-resident-output")]
+            ResidentReply::FailureNotice { body, root } => {
+                ensure!(
+                    already_open && !body.is_empty(),
+                    "Missing failure notice or page"
+                );
+                (ResidentOutputText::Plain(body), Some(root))
+            }
             #[cfg(feature = "installed-resident-output")]
             ResidentReply::Retained { text, root } => {
                 ensure!(
@@ -4345,8 +4364,11 @@ impl ResidentSourceOwner {
             !reopened || bound_input || (showing_title && self.opened_page_is_new()),
             "upgraded page requires a Reader exchange"
         );
+        // A stored failure is final. Give it the same bounded page write as
+        // a notice with no prefix, even if the model used its whole budget.
+        // Do not renew the request or allow a late answer through.
         #[cfg(feature = "installed-resident-output")]
-        let end = if showing_title || showing_question || append {
+        let end = if showing_title || showing_question || (append && !failure_notice) {
             end.min(
                 self.opened_output
                     .as_ref()
@@ -7160,6 +7182,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         fail_after_answer_input: bool,
         #[cfg(feature = "installed-resident-output")]
+        expire_after_question: bool,
+        #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
         #[cfg(feature = "installed-resident-output")]
         stage_early_title: bool,
@@ -8433,6 +8457,7 @@ pub(crate) mod tests {
                         ledger: Ledger::new(_ledger.store().clone()),
                         conversation: _conversation,
                         fail_after_answer_input: self.fail_after_answer_input,
+                        expire_after_question: self.expire_after_question,
                         fail_title_input: self.fail_title_input,
                         edit_at_release: self.saved_reader_procedure
                             == Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
