@@ -104,6 +104,10 @@ pub struct Args {
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     #[arg(long, exclusive = true, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(0..=60))]
     rm1_preflight: Option<u8>,
+    /// Verify idle RM1 page buttons and both portrait SDK plans without turning a page.
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    #[arg(long, exclusive = true)]
+    rm1_inspect_buttons: bool,
     /// Inspect the existing RM1 editor and sync services without loading or starting either.
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     #[arg(long, exclusive = true)]
@@ -300,6 +304,11 @@ fn main() -> Result<()> {
     }
 
     let args = Args::parse();
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    if args.rm1_inspect_buttons {
+        report_rm1(remarkable_reader_buddy::device::rm1_preflight::inspect_buttons());
+        return Ok(());
+    }
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     if args.rm1_inspect_services {
         use remarkable_reader_buddy::workflow::resident_supervisor::service::vendor::rm1;
@@ -1215,6 +1224,28 @@ mod tests {
     }
     #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
     #[test]
+    fn rm1_button_inspection_is_exclusive() {
+        const FLAG: &str = "--rm1-inspect-buttons";
+        assert!(
+            Args::try_parse_from(["reader-buddy", FLAG])
+                .unwrap()
+                .rm1_inspect_buttons
+        );
+        for other in [
+            "--rm1-inspect-services",
+            "--resident-stock-recovery",
+            "--stock-notebook-reader",
+            "--rm1-preflight=0",
+            "--writer-note",
+            "--simulate",
+        ] {
+            assert!(Args::try_parse_from(["reader-buddy", FLAG, other]).is_err());
+            assert!(Args::try_parse_from(["reader-buddy", other, FLAG]).is_err());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    #[test]
     fn rm1_service_inspection_is_exclusive() {
         const FLAG: &str = "--rm1-inspect-services";
         assert!(
@@ -1322,6 +1353,8 @@ mod tests {
                 "resident-stock-recovery",
                 "restore-input",
                 "restore-operation",
+                #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+                "rm1-inspect-buttons",
                 #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
                 "rm1-inspect-services",
                 #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]

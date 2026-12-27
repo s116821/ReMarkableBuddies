@@ -97,6 +97,7 @@ fn invalid_normal_config_fails_before_device_access_and_does_not_echo_keys() {
 #[test]
 fn rm1_refusals_omit_backtraces_and_source_details() {
     for (command, refusal) in [
+        ("--rm1-inspect-buttons", "RM1 button inspection unavailable"),
         ("--rm1-inspect-services", "RM1 platform unavailable"),
         ("--rm1-preflight=0", "RM1 profile refused"),
         ("--rm1-preflight=1", "RM1 profile refused"),

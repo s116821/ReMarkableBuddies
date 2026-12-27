@@ -103,6 +103,8 @@ For the actual Reader input handoff and saved notebook renderer, build the ARMv7
 
 Both modes check the selected saved scene around an in-memory render. They emit no source text, document identity or image. Neither report establishes foreground view, visual completion or a successful model turn.
 
+Use `reader-buddy --rm1-inspect-buttons` separately while the tablet is idle. It checks the five-key controller behind `/dev/input/event1` and confirms the SDK's portrait mapping of Next to right (106) and Previous to left (105). The command checks for held keys and pending input on the retained observer. It never sends a key, reads a document or determines the current orientation. A successful report cannot authorize a later page turn.
+
 ### Screenshot Capture on reMarkable 2 and Paper Pro
 
 - Finds `xochitl` process PID

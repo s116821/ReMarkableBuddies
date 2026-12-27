@@ -6,11 +6,46 @@ use super::{
     touch::TriggerCorner,
 };
 use anyhow::{ensure, Result};
+use remarkable_open_sdk::navigation::{
+    gesture::{plan_navigation_input, NavigationInputPlan, Orientation, PageButton, TabletModel},
+    LogicalDirection,
+};
 use std::time::{Duration, Instant};
 
 const SNAPSHOT: &str = r#"{"observation":"saved-notebook","trigger":"snapshot","rendered":true}"#;
 const RELEASE: &str =
     r#"{"observation":"saved-notebook","trigger":"reader-release","rendered":true}"#;
+
+fn check_button_plans(
+    mut inspect: impl FnMut() -> Result<()>,
+    plan: impl Fn(LogicalDirection) -> Option<NavigationInputPlan>,
+) -> Result<()> {
+    inspect()?;
+    for (direction, expected, code) in [
+        (LogicalDirection::Next, PageButton::Right, 106),
+        (LogicalDirection::Previous, PageButton::Left, 105),
+    ] {
+        ensure!(
+            matches!(plan(direction), Some(NavigationInputPlan::PageButton(button))
+                if button == expected && button.linux_key_code() == code),
+            "unexpected RM1 portrait plan"
+        );
+    }
+    inspect()
+}
+
+/// Check a requested geometry only. No live orientation, page or dispatch
+/// authority is inferred from the button device or the SDK's plans.
+pub fn inspect_buttons() -> Result<&'static str> {
+    let measure = || -> Result<()> {
+        let inspect = InputObserver::rm1_button_inspector()?;
+        check_button_plans(inspect, |direction| {
+            plan_navigation_input(TabletModel::Remarkable1, Orientation::Portrait, direction).ok()
+        })
+    };
+    measure().map_err(|_| anyhow::anyhow!("RM1 button inspection unavailable"))?;
+    Ok(r#"{"observation":"idle-page-buttons","portrait_next":106,"portrait_previous":105}"#)
+}
 
 fn remaining(deadline: Instant, now: Instant) -> Result<Duration> {
     ensure!(now < deadline, "RM1 Reader wait expired");
@@ -71,6 +106,64 @@ pub fn observe(seconds: u8) -> Result<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_portrait_button_plans_require_two_current_inspections() {
+        let plan = |direction| {
+            plan_navigation_input(TabletModel::Remarkable1, Orientation::Portrait, direction).ok()
+        };
+        for fail_at in [1, 2, 3] {
+            let mut calls = 0;
+            let result = check_button_plans(
+                || {
+                    calls += 1;
+                    ensure!(calls != fail_at, "lost input");
+                    Ok(())
+                },
+                plan,
+            );
+            assert_eq!(calls, fail_at.min(2));
+            assert_eq!(result.is_ok(), fail_at == 3);
+        }
+    }
+
+    #[test]
+    fn missing_wrong_and_swipe_plans_never_qualify() {
+        for bad_direction in [LogicalDirection::Next, LogicalDirection::Previous] {
+            for invalid in [
+                None,
+                Some(NavigationInputPlan::PageButton(match bad_direction {
+                    LogicalDirection::Next => PageButton::Left,
+                    LogicalDirection::Previous => PageButton::Right,
+                })),
+                Some(
+                    plan_navigation_input(
+                        TabletModel::Remarkable2,
+                        Orientation::Portrait,
+                        bad_direction,
+                    )
+                    .unwrap(),
+                ),
+            ] {
+                let result = check_button_plans(
+                    || Ok(()),
+                    |direction| {
+                        if direction == bad_direction {
+                            invalid.clone()
+                        } else {
+                            plan_navigation_input(
+                                TabletModel::Remarkable1,
+                                Orientation::Portrait,
+                                direction,
+                            )
+                            .ok()
+                        }
+                    },
+                );
+                assert!(result.is_err());
+            }
+        }
+    }
 
     #[test]
     fn deadline_does_not_qualify_a_release() {
