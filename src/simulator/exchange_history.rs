@@ -84,6 +84,11 @@ fn source_observation(page: &PageState, order_revision: Option<&str>) -> SourceO
 }
 
 impl SubmittedReaderPage for ModeledPage {
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    fn cleared_page(&self) -> Option<&PageState> {
+        (self.calls == 0 && self.state.content.exchanges.is_empty()).then_some(&self.state)
+    }
+
     #[cfg(test)]
     fn supports_typed_answer(&self, answer: &str) -> bool {
         self.supports_answer.is_none_or(|supports| supports(answer))

@@ -2834,7 +2834,6 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
 
         let mut correlation = None;
         let can_export = matches!(view, View::Current | View::StockCurrent);
-        let departed = matches!(view, View::DepartedWithoutReadback);
         for attempt in 0..if can_export { 2 } else { 1 } {
             let ledger = files.open()?;
             let mut page = modeled_note_page(&ledger, conversation, owner.clone())?;
@@ -2875,7 +2874,19 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
             let source = page.observe_source()?;
             let request = scope(&ledger, conversation, &source)?;
             let submitted = submit_typed_question(&ledger, &request, SAVE)?;
-            if departed {
+            // Leave after the clear on the first stock Save, then repeat
+            // from the same page to check that only one note was created.
+            let left_after_clear = matches!(view, View::StockCurrent) && attempt == 0;
+            let departed = left_after_clear || matches!(view, View::DepartedWithoutReadback);
+            if left_after_clear {
+                page.on_source_read = Some(Box::new(|state, _| {
+                    Err(anyhow::Error::msg(
+                        crate::workflow::conversation_dispatch::LeftSubmittedPage(
+                            state.owner.clone(),
+                        ),
+                    ))
+                }));
+            } else if departed {
                 page.state.owner.page = Uuid::new_v4();
             }
             let user = submitted.turn().id;
@@ -2894,6 +2905,9 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
                 }
             );
             assert!(model.seen.is_empty(), "saving a draft called the model");
+            if departed {
+                assert_eq!(page.calls, 0);
+            }
             let records = ledger.inspect(conversation, false)?;
             let user_turns: Vec<_> = records
                 .iter()
@@ -2925,6 +2939,8 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
                 assert_eq!(destination.remote_note_count(), 1);
                 if attempt == 0 {
                     assert_eq!(destination.counts().2, 1);
+                }
+                if !departed && attempt == 0 {
                     assert_eq!(
                         page.state.content.status,
                         "Saved to your configured note destination."
@@ -2942,9 +2958,7 @@ fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<
             } else {
                 assert!(exports.is_empty());
                 assert_eq!(destination.counts(), (0, 0, 0));
-                if departed {
-                    assert_eq!(page.calls, 0);
-                } else {
+                if !departed {
                     assert_eq!(page.state.content.status, "Which draft should I export?");
                 }
             }
