@@ -1,5 +1,7 @@
 //! Inspect the retained portrait RM1 GPIO reader without draining any events.
-use super::{descriptor_identity, inventory, DeviceModel, Identity, InputObserver};
+use super::{
+    descriptor_identity, inventory, DescriptorIdentity, DeviceModel, Identity, InputObserver,
+};
 use anyhow::{ensure, Context, Result};
 use nix::{
     libc,
@@ -29,6 +31,18 @@ fn button_node(path: &Path, identity: &Identity, name: Option<&str>) -> Result<b
         "Unexpected or ambiguous RM1 GPIO source"
     );
     Ok(expected)
+}
+
+fn check_reader(identity: &Identity, opened: DescriptorIdentity, flags: libc::c_int) -> Result<()> {
+    ensure!(
+        opened.inode == identity.inode && opened.device == identity.device,
+        "RM1 input descriptor changed"
+    );
+    ensure!(
+        flags >= 0 && flags & (libc::O_ACCMODE | libc::O_PATH) == libc::O_RDONLY,
+        "Expected a read-only RM1 input descriptor"
+    );
+    Ok(())
 }
 
 fn check_maps(
@@ -78,20 +92,11 @@ impl InputObserver {
         // RM1 open retains every source in inventory order, with no exclusions.
         let mut buttons = None;
         for ((path, identity), source) in self.inventory.iter().zip(&self.sources) {
+            ensure!(identity == &source.identity, "RM1 input source changed");
             let fd = source.device.as_fd();
-            let opened = descriptor_identity(fd)?;
-            ensure!(
-                identity == &source.identity
-                    && opened.inode == identity.inode
-                    && opened.device == identity.device,
-                "RM1 input descriptor changed"
-            );
             // SAFETY: F_GETFL only queries flags on this borrowed, live fd.
             let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-            ensure!(
-                flags >= 0 && flags & (libc::O_ACCMODE | libc::O_PATH) == libc::O_RDONLY,
-                "Expected a read-only RM1 input descriptor"
-            );
+            check_reader(identity, descriptor_identity(fd)?, flags)?;
             if button_node(path, identity, source.device.name())? {
                 ensure!(!source.touch && buttons.is_none(), "Ambiguous RM1 buttons");
                 buttons = Some(fd);
@@ -115,6 +120,28 @@ impl InputObserver {
 mod tests {
     use super::*;
     use nix::errno::Errno;
+
+    #[test]
+    fn stale_writable_or_path_only_descriptors_are_refused() {
+        let identity = Identity {
+            inode: 42,
+            device: libc::makedev(13, 65),
+            sysfs: SYSFS.into(),
+        };
+        let mut opened = DescriptorIdentity {
+            inode: identity.inode,
+            device: identity.device,
+        };
+        check_reader(&identity, opened, libc::O_RDONLY | libc::O_NONBLOCK).unwrap();
+        for flags in [-1, libc::O_WRONLY, libc::O_RDWR, libc::O_PATH] {
+            assert!(check_reader(&identity, opened, flags).is_err());
+        }
+        opened.inode += 1;
+        assert!(check_reader(&identity, opened, libc::O_RDONLY).is_err());
+        opened.inode = identity.inode;
+        opened.device = libc::makedev(13, 66);
+        assert!(check_reader(&identity, opened, libc::O_RDONLY).is_err());
+    }
 
     #[test]
     fn only_event1_can_match_any_gpio_identifier() {
