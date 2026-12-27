@@ -93,7 +93,7 @@ def run(argv,cwd,env=None,timeout=120,stdout_limit=16384,combined_limit=16384,re
    if not block: closed.add(channel);continue
    # Metadata can be larger than diagnostics; both are bounded while reading.
    limit=stdout_limit if channel==0 else 16*1024
-   require(len(buffers[channel])+len(block)<=limit,'build/tool output bound')
+   require(len(buffers[channel])+len(block)<=limit,'build/tool output bound: '+('stdout' if channel==0 else 'stderr'))
    require(combined_limit is None or sum(len(value) for value in buffers)+len(block)<=combined_limit,'build/tool combined diagnostic bound')
    buffers[channel].extend(block)
   require(guard.exit_status(deadline)==0,'actual build/tool command failed')
@@ -428,7 +428,8 @@ def cargo_identity(repo,target,sdk_tag=None,private_observations=None,rm2_reside
  require(sdk_tag is None or sdk_tag_source is not None,'--sdk-tag requires --sdk-tag-source (independent SDK release Git source)')
  require(sdk_tag is None or stable(sdk_tag),'SDK release proof requires an exact stable tag')
  feature_args=['--features',RM2_FEATURE] if rm2_resident else []
- data=json.loads(run(['cargo','metadata','--locked','--format-version','1','--filter-platform',target,*feature_args],repo,stdout_limit=16*1024*1024,combined_limit=None))
+ # Cold runners can emit a progress line for each crate before the JSON arrives.
+ data=json.loads(run(['cargo','metadata','--quiet','--locked','--format-version','1','--filter-platform',target,*feature_args],repo,stdout_limit=16*1024*1024,combined_limit=None))
  if private_observations is not None: private_observations.append(data)
  resolve=data.get('resolve') or {};root_id=resolve.get('root')
  by_id={node['id']:node for node in resolve.get('nodes',[])}
