@@ -1731,19 +1731,34 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let editor_order = session.supports_editor_order();
         let input = self.input.as_mut().unwrap();
-        let observed = {
-            let _timing = crate::measurement::Span::new("resident.source_observe");
-            session.request(
-                health,
-                input,
-                observation,
-                Request::Observe,
-                deadline.min(Instant::now() + Duration::from_secs(10)),
-            )
+        // Only acquire_for_opening retains the peer. It has no work between
+        // observation and capture. Book preparation and checked reads must
+        // instead admit the second request after their callbacks.
+        #[cfg(feature = "installed-resident-output")]
+        let paired = if retain_peer && !prepare_source {
+            session.editor().map(|editor| {
+                editor.read_opening_source(health, input, observation, capture, deadline)
+            })
+        } else {
+            None
         };
-        let facts = match observed {
-            Ok(Reply::Observed(facts)) => facts,
-            Ok(other) => {
+        #[cfg(not(feature = "installed-resident-output"))]
+        let paired: Option<std::result::Result<(Reply, Option<Reply>), RequestFailure>> = None;
+        let observed = paired.unwrap_or_else(|| {
+            let _timing = crate::measurement::Span::new("resident.source_observe");
+            session
+                .request(
+                    health,
+                    input,
+                    observation,
+                    Request::Observe,
+                    deadline.min(Instant::now() + Duration::from_secs(10)),
+                )
+                .map(|reply| (reply, None))
+        });
+        let (facts, pixels) = match observed {
+            Ok((Reply::Observed(facts), pixels)) => (facts, pixels),
+            Ok((other, _)) => {
                 #[cfg(all(
                     feature = "development-resident-bootstrap",
                     feature = "development-input-diagnostics"
@@ -1809,7 +1824,9 @@ impl ResidentSourceOwner {
         before(deadline)?;
         let session = self.session.as_mut().context("Resident Session absent")?;
         let input = self.input.as_mut().unwrap();
-        let reply = {
+        let reply = if let Some(pixels) = pixels {
+            Ok(pixels)
+        } else {
             let _timing = crate::measurement::Span::new("resident.source_pixels");
             session.request(
                 health,
