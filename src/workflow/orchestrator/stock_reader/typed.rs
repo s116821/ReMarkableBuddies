@@ -167,12 +167,12 @@ impl StockTypedBaseline {
 
     pub(in crate::workflow) fn advance_question(
         &mut self,
-        binding: &HistoricalPageAssociation,
+        binding_revision: Uuid,
+        question_root: Uuid,
         generated_root: Uuid,
     ) -> Result<()> {
         ensure!(
-            self.binding_revision == binding.binding_revision()
-                && self.root_revision == Some(binding.root_revision()),
+            self.binding_revision == binding_revision && self.root_revision == Some(question_root),
             "Queued Submit belongs to a different question"
         );
         // Only the ledger advanced. retain_live still requires this exact
