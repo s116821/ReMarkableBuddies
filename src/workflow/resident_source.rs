@@ -4584,6 +4584,11 @@ impl ResidentSourceOwner {
         )?;
         admitted_progress(end, || self.progress(health))?;
         check_setup_target(self, health)?;
+        // Check the binding once after reading back the heading or question.
+        // Even a pending save must not hide a changed conversation.
+        #[cfg(feature = "installed-resident-output")]
+        let prefix_ready =
+            !append || self.confirm_displayed_prefix(health, end, !showing_question)?;
         if already_open {
             self.check_opened_binding(
                 ledger,
@@ -4594,14 +4599,9 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         if append {
             // A slower title save must not delay dispatch of the answer request.
-            if !self.confirm_displayed_prefix(health, end, !showing_question)? {
+            if !prefix_ready {
                 return Ok(Outcome::Unavailable);
             }
-            self.check_opened_binding(
-                ledger,
-                association.context("opened output binding absent")?,
-                retained_root,
-            )?;
             if !bound_reply {
                 before_effect()?;
             }
