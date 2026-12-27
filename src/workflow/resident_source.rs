@@ -16,6 +16,8 @@ mod selected_first_page;
 mod selected_typed;
 
 #[cfg(feature = "installed-resident-output")]
+use super::orchestrator::stock_reader::StockCursor;
+#[cfg(feature = "installed-resident-output")]
 use super::resident_output::{runtime_session, StockAppendSource};
 #[cfg(test)]
 use super::resident_runtime::ReadOnlyAdmission;
@@ -4172,6 +4174,7 @@ impl ResidentSourceOwner {
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
             selected_target: true,
+            cursor: StockCursor::Body,
             reply_save: if blank_heading || first_answer {
                 ReplySavePhase::Typing
             } else {
@@ -4444,10 +4447,10 @@ impl ResidentSourceOwner {
         }
         let target_ready = Instant::now();
         let check_setup_target = |owner: &mut Self, health: &mut ServiceHealth| {
-            // Recognition just selected and bound this blank page. Setting up
-            // its heading doesn't type or claim the scene. The first lease
-            // step observes the live page before either can happen.
-            if showing_title {
+            // The opening already bound this page. Heading setup and appending
+            // to an acknowledged prefix only look up that binding. The lease
+            // observes the live page before any claim or keyboard action.
+            if showing_title || append {
                 return Ok(());
             }
             let observed = owner.output_observe(health, end)?;
@@ -4605,10 +4608,6 @@ impl ResidentSourceOwner {
         }
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
-        if let Some(opened) = &mut self.opened_output {
-            opened.render_started = true;
-        }
-        #[cfg(feature = "installed-resident-output")]
         let mut scene_claim = if let Some(binding) = association.filter(|binding| {
             !append
                 && (binding.receipt().persisted_revision
@@ -4628,8 +4627,24 @@ impl ResidentSourceOwner {
             None
         };
         #[cfg(feature = "installed-resident-output")]
-        // First-display input revalidates the pinned blank revision in the renderer.
-        let mut verify_reopened_scene = reopened && !append && !initial_display;
+        // A swipe can leave the caret anywhere in an earlier conversation.
+        // Position once, then continue at the end of our own verified text.
+        let cursor = if append {
+            StockCursor::AfterOwnedPrefix
+        } else if let Some(previous) = watch
+            .as_ref()
+            .filter(|_| bound_input && !initial_display)
+            .and_then(|watch| watch.prior_transcript())
+        {
+            let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+            ensure!(previous.starts_with(&heading), "Reader heading changed");
+            StockCursor::AfterHeading(heading.chars().count())
+        } else {
+            StockCursor::Body
+        };
+        #[cfg(feature = "installed-resident-output")]
+        let verify_scene = (reopened && !append && !initial_display)
+            || matches!(cursor, StockCursor::AfterHeading(_));
         #[cfg(feature = "installed-resident-output")]
         let check_before_input = bound_input || scene_claim.is_some();
         #[cfg(feature = "installed-resident-output")]
@@ -4644,10 +4659,10 @@ impl ResidentSourceOwner {
                 admitted_progress(end, &mut *before_effect)?;
             }
             #[cfg(feature = "installed-resident-output")]
-            if std::mem::take(&mut verify_reopened_scene) {
+            if verify_scene {
                 watch
                     .as_mut()
-                    .context("upgraded Reader scene watch unavailable")?
+                    .context("Reader scene watch unavailable")?
                     .verify_prewrite()?;
             }
             #[cfg(feature = "installed-resident-output")]
@@ -4666,6 +4681,8 @@ impl ResidentSourceOwner {
             before_input: check_before_input.then_some(&mut check_input),
             observe_after_first_claim: false,
             selected_target: false,
+            #[cfg(feature = "installed-resident-output")]
+            cursor,
             reply_save: if watched_reply {
                 ReplySavePhase::Typing
             } else {
@@ -4787,6 +4804,8 @@ pub struct DevelopmentTargetLease<'a> {
     before_input: Option<&'a mut dyn FnMut() -> Result<()>>,
     observe_after_first_claim: bool,
     selected_target: bool,
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) cursor: StockCursor,
     reply_save: ReplySavePhase,
 }
 impl DevelopmentTargetLease<'_> {
@@ -4889,6 +4908,14 @@ impl DevelopmentTargetLease<'_> {
         }
         super::resident_output::exact(&observed, &self.target)?;
         self.current()?;
+        #[cfg(feature = "installed-resident-output")]
+        if !self.selected_target && self.steps == 0 {
+            // Leaving before this first observation is still a clean departure.
+            // Once we can claim input, an interrupted edit may have taken effect.
+            if let Some(opened) = &mut self.owner.opened_output {
+                opened.render_started = true;
+            }
+        }
         if let Some(check) = self.before_input.as_mut() {
             check()?;
             self.current()?;
