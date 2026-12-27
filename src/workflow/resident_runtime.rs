@@ -3,6 +3,9 @@
 //! independent stock recovery. Protocol Ready confers no Reader/write capability.
 mod read_only;
 pub use read_only::{ReadOnlyAdmission, ReadOnlyRequest};
+#[cfg(feature = "development-rm1-observation")]
+#[doc(hidden)]
+pub mod rm1_fixture;
 
 use super::resident_client::{self, ConnectionFailure, ResidentConnection};
 use super::resident_request::{self, integrity};
@@ -33,6 +36,14 @@ const CLEANUP: Duration = Duration::from_secs(2);
 
 mod companion;
 pub use companion::Profile as CompanionProfile;
+
+// Ordinary Launch fields cannot select the isolated test application.
+#[derive(Clone, Copy)]
+enum LaunchMode {
+    Ordinary,
+    #[cfg(feature = "development-rm1-observation")]
+    Rm1Fixture,
+}
 
 /// Broker queries, draft subscription sends and offer reads use ownership
 /// pulses inside the exchange. Both edges and all edit checks stay full.
@@ -199,7 +210,24 @@ impl ResidentRuntime {
         input: Launch,
         deadline: Instant,
         decorate: impl FnOnce(&mut Command),
+        admit: impl FnMut(Instant, bool) -> Result<()>,
+    ) -> std::result::Result<Self, StartupFailure> {
+        Self::launch_selected(
+            store,
+            input,
+            deadline,
+            decorate,
+            admit,
+            LaunchMode::Ordinary,
+        )
+    }
+    fn launch_selected(
+        store: Arc<Store>,
+        input: Launch,
+        deadline: Instant,
+        decorate: impl FnOnce(&mut Command),
         mut admit: impl FnMut(Instant, bool) -> Result<()>,
+        mode: LaunchMode,
     ) -> std::result::Result<Self, StartupFailure> {
         let path = input.directory.clone();
         let prepare = || -> Result<Prepared> {
@@ -209,7 +237,7 @@ impl ResidentRuntime {
             resident_client::ordinary_close::require_unused(&store)?;
             #[cfg(feature = "development-native-close")]
             resident_client::ordinary_reopen::require_unused(&store)?;
-            Prepared::new(input, deadline)
+            Prepared::new(input, deadline, mode)
         };
         let mut prepared = prepare().map_err(|error| StartupFailure {
             directory: path.clone(),
@@ -631,12 +659,28 @@ impl Drop for ResidentRuntime {
 }
 
 impl Prepared {
-    fn new(input: Launch, deadline: Instant) -> Result<Self> {
+    fn new(input: Launch, deadline: Instant, mode: LaunchMode) -> Result<Self> {
         before(deadline)?;
         ensure!(
             deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(60),
             "resident startup bound exceeds 60 seconds"
         );
+        let qt_plugin = match mode {
+            LaunchMode::Ordinary => input.companion.as_ref().and_then(|profile| {
+                use crate::workflow::resident_supervisor::service::vendor::CompanionIdentity;
+                (profile.identity == CompanionIdentity::QtEditorPreview).then_some("buddyeditor")
+            }),
+            #[cfg(feature = "development-rm1-observation")]
+            LaunchMode::Rm1Fixture => {
+                ensure!(
+                    input.companion.is_none()
+                        && input.environment.is_empty()
+                        && input.arguments.is_empty(),
+                    "RM1 fixture requires an isolated launch"
+                );
+                Some("buddyobserve")
+            }
+        };
         let environment = environment(&input.environment)?;
         ensure!(
             input.arguments.len() <= 16,
@@ -694,13 +738,10 @@ impl Prepared {
         );
         // Qt discovers generic plugins below a search root. Give only this
         // editor the new private session directory, never a global plugin path.
-        let qt_editor = input.companion.as_ref().is_some_and(|profile| {
-            profile.identity == crate::workflow::resident_supervisor::service::vendor::CompanionIdentity::QtEditorPreview
-        });
-        let adapter_path = if qt_editor {
+        let adapter_path = if let Some(key) = qt_plugin {
             let generic = input.directory.join("generic");
             DirBuilder::new().mode(0o700).create(&generic)?;
-            generic.join("libbuddyeditor.so")
+            generic.join(format!("lib{key}.so"))
         } else {
             input.directory.join("adapter.so")
         };
@@ -776,7 +817,21 @@ impl Prepared {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        if qt_editor {
+        #[cfg(feature = "development-rm1-observation")]
+        if matches!(mode, LaunchMode::Rm1Fixture) {
+            command
+                .stdin(Stdio::piped())
+                .arg("--child")
+                .env("PATH", "/usr/bin:/bin")
+                .env("LANG", "C.UTF-8")
+                .env("HOME", parent.join("home"))
+                .env("TMPDIR", parent.join("tmp"))
+                .env("XDG_RUNTIME_DIR", parent.join("run"))
+                .env("QT_QPA_PLATFORM", "offscreen")
+                .env("QT_QUICK_BACKEND", "software")
+                .env("QML_DISABLE_DISK_CACHE", "1");
+        }
+        if let Some(key) = qt_plugin {
             let path = input
                 .directory
                 .to_str()
@@ -784,7 +839,7 @@ impl Prepared {
             command
                 .env("QT_PLUGIN_PATH", &input.directory)
                 .arg("-plugin")
-                .arg(format!("buddyeditor:{path}"));
+                .arg(format!("{key}:{path}"));
         } else {
             command
                 .env("LD_PRELOAD", &artifacts[2].path)
