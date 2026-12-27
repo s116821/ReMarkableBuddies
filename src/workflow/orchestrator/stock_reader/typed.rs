@@ -445,12 +445,13 @@ impl<M: LLMEngine> Orchestrator<M> {
         offer: crate::workflow::resident_source::editor::Offer,
     ) -> Result<EditorReply> {
         let draft = offer.draft;
+        let expected = offer.armed.observation().clone();
         self.deliver_native_typed_followup(
             dispatch,
             Uuid::from_bytes(*draft.0.as_bytes()),
-            offer.armed.observation(),
+            &expected,
             offer.input,
-            Some((&offer.armed, offer.text, offer.retained)),
+            Some((offer.armed, offer.text, offer.retained)),
             |workflow, input, conversation, _, _| {
                 workflow.clear_editor_draft(input, conversation, draft)
             },
@@ -463,7 +464,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         operation: Uuid,
         expected: &SourceObservation,
         input: RequestInput,
-        live: Option<(&StockTypedBaseline, String, Option<AcceptedTyped>)>,
+        live: Option<(StockTypedBaseline, String, Option<AcceptedTyped>)>,
         clear_if_current: impl FnOnce(
             &mut Workflow,
             &mut RequestInput,
@@ -487,7 +488,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 let editor = format!("{}:{}", identity.pid, identity.start_ticks);
                 let selected = StockTypedBaseline::submitted_page(&notebook, identity, expected)?;
                 input.require_quiet()?;
-                let (accepted, cleared, scene) = if let Some((armed, text, retained)) = live {
+                let (accepted, cleared, saved) = if let Some((armed, text, retained)) = live {
                     let accepted = match retained {
                         Some(turn) => turn,
                         None => AcceptedTyped {
@@ -512,7 +513,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                             },
                         )
                         .context("Typed turn saved but draft clearing unconfirmed")?;
-                    (accepted, cleared, scene)
+                    // The stable clear read just matched the entire armed page.
+                    // Keep the actual saved bytes for later edit checks.
+                    (accepted, cleared, (scene, armed.page))
                 } else {
                     let preference = dispatch.config.request_personalization()?;
                     let (user, cleared, scene) = StockTypedBaseline::submit_native(
@@ -530,15 +533,18 @@ impl<M: LLMEngine> Orchestrator<M> {
                             clear_if_current(workflow, input, conversation, current, draft)
                         },
                     )?;
-                    (AcceptedTyped { preference, user }, cleared, scene)
+                    let accepted = AcceptedTyped { preference, user };
+                    let previous = native_text::read(&scene)?;
+                    (accepted, cleared, (scene, previous))
                 };
+                let (scene, previous) = saved;
                 let conversation = accepted.user.turn().conversation;
                 let mut page = StockTypedPage::new(
                     notebook,
                     workflow,
                     input,
                     &cleared,
-                    &scene,
+                    (&scene, previous),
                     operation,
                     TypedVisit::Native {
                         config: dispatch.config,
@@ -769,7 +775,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut self.workflow,
             &mut input,
             &cleared,
-            cleared_scene,
+            (cleared_scene, native_text::read(cleared_scene)?),
             submitted.turn().exchange,
             TypedVisit::Stock,
         )?;
@@ -957,11 +963,10 @@ impl<'a> StockTypedPage<'a> {
         workflow: &'a mut Workflow,
         input: &'a mut RequestInput,
         cleared: &SourceObservation,
-        cleared_scene: &'a [u8],
+        (cleared_scene, previous): (&'a [u8], native_text::NativeText),
         exchange: Uuid,
         visit: TypedVisit<'a>,
     ) -> Result<Self> {
-        let previous = native_text::read(cleared_scene)?;
         history_heading_steps(&previous)?;
         let text = previous.text();
         let (header, history) = text
@@ -983,7 +988,12 @@ impl<'a> StockTypedPage<'a> {
                 unrelated: history.to_owned(),
                 exchanges: Vec::new(),
             },
-            seal: digest(cleared_scene),
+            // draft_scene computes this from the saved bytes. The stock
+            // entry point checks the supplied revision against its bytes.
+            seal: cleared
+                .content_revision
+                .clone()
+                .context("Cleared scene revision absent")?,
         };
         Ok(Self {
             notebook,
