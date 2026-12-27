@@ -1,4 +1,4 @@
-//! Bounded rendering for saved RM2 notebook pages admitted by the source owner.
+//! Bounded rendering for saved notebook pages admitted by the source owner.
 use super::{OrderedNotebookImages, PatternedPaper, MAX_ORDERED_NOTEBOOK_PAGES};
 use crate::storage::Uuid;
 use anyhow::{bail, ensure, Context, Result};
@@ -96,6 +96,27 @@ pub(crate) fn render_stock_reader_page(
         Some(scene) => (scene, DEFAULT_HEIGHT),
         None => saved_scene(bytes)?,
     };
+    render_portrait(&scene, height, svg, png)
+}
+
+/// The RM1 observer pins the complete Blank notebook geometry before and
+/// after this call. Text and mixed scenes still require an explicit size.
+#[cfg(feature = "development-rm1-observation")]
+pub(crate) fn render_rm1_observation(bytes: &[u8], default_text_layout: bool) -> Result<Vec<u8>> {
+    let (scene, height) = match stock_text::scene(bytes, default_text_layout)? {
+        Some(scene) => (scene, DEFAULT_HEIGHT),
+        None => saved_scene_with_geometry(bytes, rm1_ink_geometry)?,
+    };
+    render_portrait(&scene, height, None, None)
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn render_portrait(
+    scene: &Page,
+    height: u32,
+    svg: Option<&[u8]>,
+    png: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     ensure!(
         height == DEFAULT_HEIGHT,
         "saved scene extends outside the portrait page"
@@ -106,7 +127,7 @@ pub(crate) fn render_stock_reader_page(
         None
     };
     let image = remarkable_rm::render_page_with_background(
-        &scene,
+        scene,
         RenderOptions {
             width: DEFAULT_WIDTH,
             height,
@@ -320,8 +341,15 @@ impl NotebookRaster {
     }
 }
 
-/// Assemble the flat, fully accounted scene once, in the tablet's paint order.
 fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
+    saved_scene_with_geometry(bytes, portrait_scene_info)
+}
+
+/// Assemble the flat, fully accounted scene once, in the tablet's paint order.
+fn saved_scene_with_geometry(
+    bytes: &[u8],
+    geometry: fn(&mut Reader<'_>) -> Result<()>,
+) -> Result<(Page, u32)> {
     ensure!(
         bytes.len() <= MAX_SCENE_BYTES,
         "saved scene exceeds byte budget"
@@ -398,7 +426,7 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
             }
             (BlockType::SceneInfo, 1) => {
                 ensure!(!has_size, "ambiguous saved scene geometry");
-                portrait_scene_info(&mut body)?;
+                geometry(&mut body)?;
                 has_size = true;
             }
             _ => bail!("saved scene record or version is outside the supported profile"),
@@ -496,6 +524,33 @@ fn portrait_scene_info(body: &mut Reader<'_>) -> Result<()> {
         body.read_lww_bool(2)?.value && body.read_lww_bool(3)?.value,
         "saved paper or scene is hidden"
     );
+    portrait_size(body)
+}
+
+#[cfg(feature = "development-rm1-observation")]
+fn rm1_ink_geometry(body: &mut Reader<'_>) -> Result<()> {
+    // Imported v1 SceneInfo can end after three complete LWW fields.
+    // Check their inner bounds too, so an oversized flag cannot swallow
+    // a contradictory or truncated size field.
+    let mut selection = body.read_subblock(1)?;
+    selection.read_id(1)?;
+    selection.read_id(2)?;
+    ensure!(selection.is_eof(), "unexpected saved selection data");
+    for index in [2, 3] {
+        let mut flag = body.read_subblock(index)?;
+        flag.read_id(1)?;
+        ensure!(
+            flag.read_byte(2)? == 1 && flag.is_eof(),
+            "unsupported saved visibility"
+        );
+    }
+    if body.is_eof() {
+        return Ok(());
+    }
+    portrait_size(body)
+}
+
+fn portrait_size(body: &mut Reader<'_>) -> Result<()> {
     let mut size = body.read_subblock(5)?;
     ensure!(
         size.read_u32()? == DEFAULT_WIDTH && size.read_u32()? == DEFAULT_HEIGHT && size.is_eof(),

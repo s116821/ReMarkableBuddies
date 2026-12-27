@@ -5,22 +5,24 @@ pub(crate) const WHITE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" vie
 const NONWHITE: &[u8] =
     br##"<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#000"/></svg>"##;
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn blocks(scene: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut rest = &scene[HEADER.len()..];
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let (record, next) = rest.split_at(8 + size);
+        rest = next;
+        Some(record)
+    })
+}
+
 /// Combine the published pen scene with the short stock text and its
 /// matching PageInfo counters. Keep the same text when omitting the ink.
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) fn stock_text_scene(with_ink: bool) -> Vec<u8> {
-    fn blocks(scene: &[u8]) -> impl Iterator<Item = &[u8]> {
-        let mut rest = &scene[HEADER.len()..];
-        std::iter::from_fn(move || {
-            if rest.is_empty() {
-                return None;
-            }
-            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-            let (record, next) = rest.split_at(8 + size);
-            rest = next;
-            Some(record)
-        })
-    }
     let ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
     let text = include_bytes!("../../../../tests/fixtures/native-history/tagged-deleted.rm");
     let mut scene = HEADER.to_vec();
@@ -69,6 +71,79 @@ fn scene_with_samples(stroke: Option<(f32, u32, &[f32])>) -> Vec<u8> {
         .append(&mut scene, y, samples);
     }
     scene
+}
+
+#[cfg(feature = "development-rm1-observation")]
+#[test]
+fn rm1_imported_ink_requires_complete_visible_fields_and_no_partial_size() -> Result<()> {
+    let full = scene(Some((340.0, Pen::FinelinerV2 as u32)));
+    let start = HEADER.len() + 8;
+    let size = u32::from_le_bytes(full[start - 8..start - 4].try_into()?) as usize;
+    let info = &full[start..start + size];
+    let visible = &info[..info.len() - 13]; // Omit precisely the size subblock.
+    let with_info = |fields: &[u8]| {
+        let mut ink = HEADER.to_vec();
+        record(&mut ink, 13, 1, fields);
+        ink.extend_from_slice(&full[start + size..]);
+        ink
+    };
+    let imported = with_info(visible);
+    let standard = render_stock_reader_page(&full, None, None, false)?;
+    assert_eq!(render_rm1_observation(&imported, false)?, standard);
+    assert!(render_stock_reader_page(&imported, None, None, false).is_err());
+    assert!(saved_scene(&imported).is_err());
+    for end in 0..info.len() {
+        if end != visible.len() {
+            assert!(render_rm1_observation(&with_info(&info[..end]), false).is_err());
+        }
+    }
+    let mut hidden = visible.to_vec();
+    *hidden.last_mut().unwrap() = 0;
+    let mut conflict = info.to_vec();
+    *conflict.last_mut().unwrap() ^= 1;
+    let mut swallowed = info.to_vec();
+    swallowed[visible.len() - 9] += 13; // Last LWW length includes the size.
+    let mut duplicate = imported.clone();
+    record(&mut duplicate, 13, 1, visible);
+    let missing = [HEADER, &full[start + size..]].concat();
+    for invalid in [
+        with_info(&hidden),
+        with_info(&conflict),
+        with_info(&swallowed),
+        duplicate,
+        missing,
+    ] {
+        assert!(render_rm1_observation(&invalid, false).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+#[test]
+fn rm1_does_not_infer_the_paper_size_for_text_or_mixed_scenes() -> Result<()> {
+    for with_ink in [false, true] {
+        let full = stock_text_scene(with_ink);
+        render_rm1_observation(&full, true)?;
+        let mut shortened = HEADER.to_vec();
+        for block in blocks(&full) {
+            if block[7] == 13 {
+                let mut body = Reader::new(&block[8..]);
+                for index in 1..=3 {
+                    body.read_subblock(index)?;
+                }
+                record(
+                    &mut shortened,
+                    13,
+                    1,
+                    &block[8..block.len() - body.remaining()],
+                );
+            } else {
+                shortened.extend_from_slice(block);
+            }
+        }
+        assert!(render_rm1_observation(&shortened, true).is_err());
+    }
+    Ok(())
 }
 
 fn append_layer(scene: &mut Vec<u8>, layer_id: u8, group_id: [u8; 2], left: [u8; 2]) {

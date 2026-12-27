@@ -1,7 +1,7 @@
 //! Development-only observation of a saved page. Neither the snapshot nor the
 //! render establishes which view the stock editor is showing.
 use super::*;
-use crate::retrieval::notebook::saved_render::render_stock_reader_page;
+use crate::retrieval::notebook::saved_render::render_rm1_observation;
 
 pub(in crate::device) fn observe_rm1_source(input: &mut RequestInput) -> Result<()> {
     crate::device::require_rm1_profile()?;
@@ -29,10 +29,19 @@ pub(in crate::device) fn observe_rm1_source(input: &mut RequestInput) -> Result<
 }
 
 fn render(scene: &[u8], default_text_layout: bool) -> Result<()> {
-    // The normal Reader renderer bounds and validates the scene, including
-    // text layout if present. Discard its PNG without exposing any page data.
-    render_stock_reader_page(scene, None, None, default_text_layout)?;
+    // Discard the bounded in-memory render without exposing any page data.
+    render_rm1_observation(scene, default_text_layout)?;
     Ok(())
+}
+
+fn supported_content(value: &serde_json::Value) -> bool {
+    value["formatVersion"].as_u64() == Some(2)
+        && value["customZoomOrientation"] == "portrait"
+        && value["customZoomPageWidth"].as_f64() == Some(1404.0)
+        && value["customZoomPageHeight"].as_f64() == Some(1872.0)
+        && value["customZoomCenterX"].as_f64() == Some(0.0)
+        && value["customZoomCenterY"].as_f64() == Some(936.0)
+        && value["customZoomScale"].as_f64() == Some(1.0)
 }
 
 fn observe(
@@ -56,9 +65,8 @@ fn observe(
                 let value = Rc::new(read_stock_metadata(path, limit)?);
                 if path.extension().is_some_and(|ext| ext == "content") {
                     ensure!(
-                        value["formatVersion"].as_u64() == Some(2)
-                            && value["customZoomOrientation"] == "portrait",
-                        "Unsupported RM1 notebook format or orientation"
+                        supported_content(&value),
+                        "Unsupported RM1 notebook format or viewport"
                     );
                     let (original_path, original) =
                         pinned.get_or_insert_with(|| (path.to_owned(), Rc::clone(&value)));
@@ -133,6 +141,8 @@ mod tests {
                     "fileType": "notebook", "formatVersion": 2, "pageCount": 2,
                     "orientation": "portrait", "zoomMode": "bestFit",
                     "customZoomOrientation": "portrait", "lineHeight": -1,
+                    "customZoomPageWidth": 1404, "customZoomPageHeight": 1872,
+                    "customZoomCenterX": 0, "customZoomCenterY": 936, "customZoomScale": 1,
                     "cPages": {
                         "lastOpened": {"value": page, "timestamp": "1:3"},
                         "pages": [
@@ -180,6 +190,34 @@ mod tests {
         assert_eq!(checks, 4);
         fs::write(&fixture.scene, b"truncated")?;
         assert!(observe(&fixture.notebook, "17:2", || Ok(()), render).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rm1_viewport_requires_each_exact_numeric_field() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let mut content: Value = serde_json::from_slice(&fs::read(&fixture.content)?)?;
+        assert!(supported_content(&content));
+        for (field, expected) in [
+            ("customZoomPageWidth", 1404.0),
+            ("customZoomPageHeight", 1872.0),
+            ("customZoomCenterX", 0.0),
+            ("customZoomCenterY", 936.0),
+            ("customZoomScale", 1.0),
+        ] {
+            content.as_object_mut().unwrap().remove(field);
+            assert!(!supported_content(&content));
+            for invalid in [
+                Value::Null,
+                json!(expected.to_string()),
+                json!(expected + 0.001),
+            ] {
+                content[field] = invalid;
+                assert!(!supported_content(&content));
+            }
+            content[field] = json!(expected);
+            assert!(supported_content(&content));
+        }
         Ok(())
     }
 
