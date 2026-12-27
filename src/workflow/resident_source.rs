@@ -4444,10 +4444,10 @@ impl ResidentSourceOwner {
         }
         let target_ready = Instant::now();
         let check_setup_target = |owner: &mut Self, health: &mut ServiceHealth| {
-            // Recognition just selected and bound this blank page. Setting up
-            // its heading doesn't type or claim the scene. The first lease
-            // step observes the live page before either can happen.
-            if showing_title {
+            // The opening already bound this page. Heading setup and appending
+            // to an acknowledged prefix only look up that binding. The lease
+            // observes the live page before any claim or keyboard action.
+            if showing_title || append {
                 return Ok(());
             }
             let observed = owner.output_observe(health, end)?;
@@ -4604,10 +4604,6 @@ impl ResidentSourceOwner {
             }
         }
         admitted_progress(end, || self.progress(health))?;
-        #[cfg(feature = "installed-resident-output")]
-        if let Some(opened) = &mut self.opened_output {
-            opened.render_started = true;
-        }
         #[cfg(feature = "installed-resident-output")]
         let mut scene_claim = if let Some(binding) = association.filter(|binding| {
             !append
@@ -4889,6 +4885,14 @@ impl DevelopmentTargetLease<'_> {
         }
         super::resident_output::exact(&observed, &self.target)?;
         self.current()?;
+        #[cfg(feature = "installed-resident-output")]
+        if !self.selected_target && self.steps == 0 {
+            // Leaving before this first observation is still a clean departure.
+            // Once we can claim input, an interrupted edit may have taken effect.
+            if let Some(opened) = &mut self.owner.opened_output {
+                opened.render_started = true;
+            }
+        }
         if let Some(check) = self.before_input.as_mut() {
             check()?;
             self.current()?;
