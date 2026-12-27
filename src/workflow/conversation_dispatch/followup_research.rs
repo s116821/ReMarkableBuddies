@@ -135,9 +135,14 @@ pub(in crate::workflow) fn lookup_required(
     progress: &mut dyn FnMut() -> Result<()>,
     handoff: &mut ModelHandoff<'_>,
 ) -> Result<FrozenResearchContext> {
-    let models = search
-        .resolve(config)
-        .map_err(|_| ResearchRefusal::Unavailable)?;
+    let models = search.resolve(config).map_err(|error| {
+        let refused = anyhow::Error::new(ResearchRefusal::Unavailable);
+        if error.is::<crate::config::researched_reader::ResearchKeyUnavailable>() {
+            refused.context(crate::config::researched_reader::ResearchKeyUnavailable)
+        } else {
+            refused
+        }
+    })?;
     let (model, endpoint, credential) = models
         .required_search()
         .map_err(|_| ResearchRefusal::Unavailable)?;
