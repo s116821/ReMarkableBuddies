@@ -150,7 +150,7 @@ pub trait SubmittedReaderPage: PageBackend {
         None
     }
 
-    /// Only model progress may accept a subsequent Submit. Rendering also
+    /// Listen for a subsequent Submit while the provider works. Rendering also
     /// observes the page, sometimes while holding the store's write lock.
     fn observe_answer_progress(
         &mut self,
@@ -160,7 +160,16 @@ pub trait SubmittedReaderPage: PageBackend {
         self.observe_source()
     }
 
-    fn finish_answer_progress(&mut self) {}
+    /// Retire the listener outside the write lock. A Submit queued during the
+    /// answer commit can still supersede presentation at that exact revision.
+    fn finish_answer_progress(
+        &mut self,
+        _ledger: &Ledger,
+        _binding: &crate::conversation::HistoricalPageAssociation,
+        _generated_root: Option<Uuid>,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// A failed reply was saved after leaving a confirmed question. Only the
     /// original editor may offer it again, and only before any feedback edit.
