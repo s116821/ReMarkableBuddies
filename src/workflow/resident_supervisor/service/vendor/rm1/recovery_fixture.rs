@@ -3,6 +3,8 @@
 //! proof of completion, so neither can clear a claim or advance recovery.
 use super::restart::Risk;
 
+mod interruption;
+
 // Absolute ticks on one simulated clock. The two groups can drain serially.
 const ADMISSION_END: u32 = 10;
 const RECOVERY_END: u32 = 240;
