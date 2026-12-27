@@ -7,6 +7,7 @@ use crate::workflow::resident_supervisor::{
 };
 use anyhow::{ensure, Context, Result};
 use nix::libc;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, Metadata},
     io::{Read, Write},
@@ -44,6 +45,33 @@ fn check_record(identity: &Identity, links: u64, len: u64) -> Result<()> {
         "untrusted RM1 handoff record"
     );
     Ok(())
+}
+
+// The external receipt identifies the published object across process exits.
+// Use fixed-width fields and a domain tag so it cannot be confused with the
+// raw content checksum. Reads can change atime, so it is deliberately omitted.
+fn receipt(stage: &Identity, file: &Metadata, bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"buddy:rm1:original-pair:v1\0");
+    for value in [stage.device, stage.inode, file.dev(), file.ino()] {
+        hash.update(value.to_be_bytes());
+    }
+    hash.update(file.ctime().to_be_bytes());
+    hash.update(file.ctime_nsec().to_be_bytes());
+    hash.update(bytes);
+    format!("{:x}", hash.finalize())
+}
+
+pub(super) struct RecordPin<'a> {
+    stage: &'a Stage,
+    reader: File,
+    original: Metadata,
+}
+
+impl RecordPin<'_> {
+    pub(super) fn current(&self) -> Result<()> {
+        self.stage.check_named(&self.reader, &self.original)
+    }
 }
 
 pub(super) struct Stage {
@@ -107,7 +135,7 @@ impl Stage {
         self.current()
     }
 
-    pub(super) fn publish(&self, bytes: &[u8]) -> Result<()> {
+    pub(super) fn publish(&self, bytes: &[u8]) -> Result<String> {
         ensure!(
             (1..=LIMIT).contains(&(bytes.len() as u64)),
             "invalid RM1 handoff size"
@@ -131,18 +159,32 @@ impl Stage {
             .take(bytes.len() as u64 + 1)
             .read_to_end(&mut saved)?;
         ensure!(saved == bytes, "RM1 handoff publication incomplete");
-        self.check_named(&writer, &original)
+        self.check_named(&writer, &original)?;
+        Ok(receipt(&self.identity, &original, bytes))
     }
 
-    pub(super) fn read(&self, deadline: Instant) -> Result<(Pinned, Vec<u8>)> {
+    pub(super) fn read(
+        &self,
+        expected: &str,
+        deadline: Instant,
+    ) -> Result<(RecordPin<'_>, Vec<u8>)> {
         before(deadline)?;
         self.current()?;
         let reader = open_at(&self.directory, RECORD, false, false)?;
         let original = reader.metadata()?;
         check_record(&Identity::of(&original), original.nlink(), original.len())?;
-        let mut pin = Pinned::open(&self.path.join(RECORD))?;
-        let bytes = pin.bytes(LIMIT, deadline)?;
-        self.check_named(&reader, &original)?;
+        let mut bytes = Vec::with_capacity(original.len() as usize);
+        (&reader).take(original.len() + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 == original.len()
+                && receipt(&self.identity, &original, &bytes) == expected,
+            "unexpected RM1 handoff publication"
+        );
+        let pin = RecordPin {
+            stage: self,
+            reader,
+            original,
+        };
         pin.current()?;
         before(deadline)?;
         Ok((pin, bytes))
@@ -174,6 +216,28 @@ mod tests {
         ] {
             assert!(stage_nonce(Path::new(&changed)).is_err());
         }
+    }
+
+    #[test]
+    fn external_receipt_distinguishes_identical_copies_and_stages() {
+        let dir = std::env::temp_dir().join(format!("rm1-handoff-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let mut stage = Identity::of(&dir.metadata().unwrap());
+        let bytes = b"same bytes";
+        let publish = |name: &str| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            path.metadata().unwrap()
+        };
+        let original = publish("original");
+        let copy = publish("copy");
+        fs::remove_dir_all(&dir).unwrap();
+        let expected = receipt(&stage, &original, bytes);
+        assert_eq!(receipt(&stage, &original, bytes), expected);
+        assert_ne!(receipt(&stage, &copy, bytes), expected);
+        assert_ne!(receipt(&stage, &original, b"changed"), expected);
+        stage.inode += 1;
+        assert_ne!(receipt(&stage, &original, bytes), expected);
     }
 
     #[test]

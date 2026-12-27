@@ -6,7 +6,6 @@ use super::{before, measure, platform, OriginalPair};
 use crate::workflow::resident_runtime::boot_ms;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use stage::Stage;
 use std::{
     fs,
@@ -75,15 +74,8 @@ impl Record {
     }
 }
 
-fn checksum(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
-}
-
-fn decode(bytes: &[u8], expected: &str) -> Result<Record> {
-    ensure!(
-        bytes.len() as u64 <= LIMIT && checksum(bytes) == expected,
-        "unexpected handoff bytes"
-    );
+fn decode(bytes: &[u8]) -> Result<Record> {
+    ensure!(bytes.len() as u64 <= LIMIT, "oversized handoff");
     let record: Record = serde_json::from_slice(bytes)?;
     ensure!(
         serde_json::to_vec(&record)? == bytes,
@@ -98,19 +90,16 @@ fn capture(stage: &Stage, deadline: Instant) -> Result<String> {
     let record = Record::capture(pair, stage.nonce(), started)?;
     let bytes = serde_json::to_vec(&record)?;
     before(deadline)?;
-    stage.publish(&bytes)?;
-    let (pin, published) = stage.read(deadline)?;
-    ensure!(published == bytes, "handoff changed during publication");
+    let digest = stage.publish(&bytes)?;
     record.validate(stage.nonce(), boot_ms()?)?;
-    pin.current()?;
     stage.current()?;
     before(deadline)?;
-    Ok(checksum(&bytes))
+    Ok(digest)
 }
 
 fn verify(stage: &Stage, expected: &str, deadline: Instant) -> Result<String> {
-    let (pin, bytes) = stage.read(deadline)?;
-    let record = decode(&bytes, expected)?;
+    let (pin, bytes) = stage.read(expected, deadline)?;
+    let record = decode(&bytes)?;
     record.validate(stage.nonce(), boot_ms()?)?;
     // Require a completed handoff. Even a recycled recorder PID is refused.
     ensure!(
@@ -121,7 +110,6 @@ fn verify(stage: &Stage, expected: &str, deadline: Instant) -> Result<String> {
     let current = measure(|_| {}, deadline)?;
     record.compare(&current)?;
     pin.current()?;
-    stage.current()?;
     record.validate(stage.nonce(), boot_ms()?)?;
     before(deadline)?;
     Ok(MATCH.into())
@@ -183,11 +171,9 @@ mod tests {
     }
 
     #[test]
-    fn exact_external_digest_and_bounded_canonical_record_are_required() {
+    fn bounded_canonical_record_is_required() {
         let bytes = serde_json::to_vec(&sample()).unwrap();
-        let expected = checksum(&bytes);
-        decode(&bytes, &expected).unwrap();
-        assert!(decode(&bytes, &checksum(b"other")).is_err());
+        decode(&bytes).unwrap();
         let mut longer = bytes.clone();
         longer.push(b' ');
         for invalid in [
@@ -195,13 +181,12 @@ mod tests {
             longer,
             vec![0u8; LIMIT as usize + 1],
         ] {
-            assert!(decode(&invalid, &expected).is_err());
-            assert!(decode(&invalid, &checksum(&invalid)).is_err());
+            assert!(decode(&invalid).is_err());
         }
         let raw = String::from_utf8(bytes).unwrap();
         for field in [r#""version":1,"#, r#""extra":1,"#] {
             let invalid = raw.replacen('{', &format!("{{{field}"), 1);
-            assert!(decode(invalid.as_bytes(), &checksum(invalid.as_bytes())).is_err());
+            assert!(decode(invalid.as_bytes()).is_err());
         }
     }
 }
