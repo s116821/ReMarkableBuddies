@@ -229,11 +229,13 @@ impl Opened {
         engine: &mut impl LLMEngine,
     ) -> Result<Option<ReaderInput>> {
         let operation = Uuid::new_v4();
-        let intent = match self.interpret(workflow, &policy, reader, capture, engine) {
+        let mut first = self.take_first_page();
+        let intent = match self.interpret(workflow, &policy, reader, capture, engine, &mut first) {
             Ok(intent) => intent,
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<super::feedback::RequestFailure>() {
-                    if let Some(page) = self.take_reader_page(workflow, reader)? {
+                    let page = self.take_reader_page(workflow, reader, first)?;
+                    if self.first || page.is_some() {
                         let failed = self.retain_recognition_failure(
                             &policy,
                             reader,
@@ -242,10 +244,12 @@ impl Opened {
                             timestamp,
                             failure.0.clone(),
                         )?;
-                        if super::feedback::present(workflow, &policy, reader, page, failed)
-                            .is_err()
-                        {
-                            log::debug!("Selected Reader failure retained without page output");
+                        if let Some(page) = page {
+                            if super::feedback::present(workflow, &policy, reader, page, failed)
+                                .is_err()
+                            {
+                                log::debug!("Selected Reader failure retained without page output");
+                            }
                         }
                     }
                 }
@@ -253,8 +257,8 @@ impl Opened {
             }
         };
         let (writer_request, page) = match &intent {
-            Intent::Writer { request, .. } => (Some(request.clone()), None),
-            Intent::Reader(_) => (None, self.take_reader_page(workflow, reader)?),
+            Intent::Writer { request, .. } => (Some(request.clone()), first),
+            Intent::Reader(_) => (None, self.take_reader_page(workflow, reader, first)?),
         };
         let (token, acknowledgment) = self.publish(
             workflow,
@@ -271,7 +275,8 @@ impl Opened {
                 Ok(Some((policy, token, acknowledgment, Some(*reading))))
             }
             Intent::Writer { request, guidance } => {
-                self.draft(
+                Self::draft(
+                    page,
                     workflow,
                     reader,
                     &policy,
@@ -294,22 +299,40 @@ impl Opened {
         policy: &ReaderPreferences,
         reader: &Arc<SelectedAdmission>,
     ) -> Result<()> {
-        use crate::{
-            conversation::{Record, SelectedDomainProjection},
-            storage::Namespace,
-            workflow::resident_output::ResidentOutputText,
-        };
-
         let page = self.take_first_page();
         let owner = workflow
             .resident_source
             .as_mut()
             .context("selected source owner absent")?;
         ensure!(owner.blank_start_requested(), "Blank Start gesture absent");
-        let Some(page) = page else {
+        let Some(mut page) = page else {
             owner.revisit_shared_blank();
             return Ok(());
         };
+        let blank = resident_source::SelectedSave::Blank {
+            reader: reader.clone(),
+            binding: Box::new(page.binding.clone()),
+        };
+        Self::show_heading(workflow, policy, reader, &mut page, Some(blank))
+    }
+
+    fn show_heading(
+        workflow: &mut Workflow,
+        policy: &ReaderPreferences,
+        reader: &SelectedAdmission,
+        page: &mut FirstAnswerPage,
+        mut blank_start: Option<resident_source::SelectedSave>,
+    ) -> Result<()> {
+        use crate::{
+            conversation::{Record, SelectedDomainProjection},
+            storage::Namespace,
+            workflow::resident_output::ResidentOutputText,
+        };
+
+        let owner = workflow
+            .resident_source
+            .as_mut()
+            .context("selected source owner absent")?;
         let health = workflow
             .service_health
             .as_mut()
@@ -319,7 +342,7 @@ impl Opened {
         let store_owner = reader.writer_store();
         let [catalog, preference] = policy.gates();
         let mut pin = None;
-        owner.render_selected_first_answer(
+        owner.render_selected_first_output(
             health,
             page,
             ResidentOutputText::Plain(""),
@@ -328,7 +351,7 @@ impl Opened {
                 ensure!(
                     target.conversation() == receipt.conversation
                         && target.source() == &receipt.source,
-                    "Blank Start output differs from the opened page"
+                    "heading target differs from the opened page"
                 );
                 let mut reads = policy.reads(ReaderPhase::Result)?;
                 pin = Some(SelectedAdmission::with_gates(
@@ -352,7 +375,7 @@ impl Opened {
                                                 receipt.observed_document, receipt.observed_page,
                                             ))
                                 ),
-                            "Blank Start requires its unchanged empty conversation"
+                            "first heading requires its unchanged empty conversation"
                         );
                         store_owner.pin_selected_effect(
                             binding.selection(),
@@ -362,10 +385,8 @@ impl Opened {
                         )
                     },
                 )?);
-                Ok(Some(resident_source::SelectedSave::Blank {
-                    reader: reader.clone(),
-                    binding: Box::new(binding.clone()),
-                }))
+                // Only Blank Start should arm the editor from the heading.
+                Ok(blank_start.take())
             },
         )?;
         drop(pin);
@@ -378,9 +399,10 @@ impl Opened {
         &mut self,
         workflow: &Workflow,
         reader: &SelectedAdmission,
+        first: Option<FirstAnswerPage>,
     ) -> Result<Option<FirstAnswerPage>> {
         if !self.owns_reused_page(reader) {
-            return Ok(self.take_first_page());
+            return Ok(first);
         }
         let mut backend = self
             .backend
@@ -477,6 +499,7 @@ impl Opened {
         reader: &SelectedAdmission,
         capture: &ResidentSourceCapture,
         engine: &mut M,
+        first: &mut Option<FirstAnswerPage>,
     ) -> Result<Intent> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -494,6 +517,7 @@ impl Opened {
             .map(crate::handwriting::ConfirmedContext::selected_owner)
             .transpose()?;
         let workflow = RefCell::new(workflow);
+        let first = RefCell::new(first);
         let submitted = std::cell::Cell::new(false);
         let progress_failed = std::cell::Cell::new(false);
         let submit = |send: &mut dyn FnMut() -> Result<()>| {
@@ -515,7 +539,22 @@ impl Opened {
                 submitted.set(true);
                 Ok(())
             })?;
-            if self.owns_reused_page(reader) {
+            drop(reads);
+            // The transport is running and the submission gates are released.
+            // Offer the heading without waiting for a save or an interpretation.
+            let mut first = first.borrow_mut();
+            if let Some(page) = first.as_mut() {
+                let workflow = &mut **workflow.borrow_mut();
+                if let Err(error) = Self::show_heading(workflow, policy, reader, page, None) {
+                    if workflow.runtime_failed() {
+                        return Err(error);
+                    }
+                    // A key may already have landed. Preserve the model result
+                    // in history without retrying output on this visit.
+                    first.take();
+                    log::debug!("Shared heading could not be confirmed: {error:#}");
+                }
+            } else if self.owns_reused_page(reader) {
                 let workflow = &mut **workflow.borrow_mut();
                 if let (Some(owner), Some(health)) =
                     (&mut workflow.resident_source, &mut workflow.service_health)
@@ -666,7 +705,7 @@ impl Opened {
 
     #[allow(clippy::too_many_arguments)]
     fn draft(
-        &mut self,
+        first: Option<FirstAnswerPage>,
         workflow: &mut Workflow,
         reader: &SelectedAdmission,
         policy: &ReaderPreferences,
@@ -724,7 +763,7 @@ impl Opened {
             matches!(report.report.status, crate::writer::Status::Generated),
             "selected Writer ended without a generated draft"
         );
-        let Some(page) = self.take_first_page() else {
+        let Some(page) = first else {
             // A returning page may contain earlier exchanges or user edits.
             return Ok(());
         };

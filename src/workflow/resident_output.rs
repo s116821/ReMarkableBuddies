@@ -578,6 +578,15 @@ pub trait ResidentRenderer {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()>;
 
     #[cfg(feature = "installed-resident-output")]
+    fn render_after_heading(
+        &mut self,
+        _text: ResidentOutputText<'_>,
+        _lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
+        anyhow::bail!("first heading continuation unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn render_reader_tail(
         &mut self,
         _text: &str,

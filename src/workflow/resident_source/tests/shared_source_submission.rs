@@ -3175,9 +3175,22 @@ impl SavedScene {
             return self.observe_original_prefix(expected);
         }
         let scene = self.scene.borrow();
-        let Some(saved) = scene.last().filter(|saved| *saved != &self.previous) else {
+        let full_scene;
+        let saved = if self.immediate_writes {
+            full_scene = scene.concat();
+            Some(&full_scene)
+        } else {
+            scene.last()
+        };
+        let Some(saved) = saved.filter(|saved| *saved != &self.previous) else {
             return Ok(None);
         };
+        if self.immediate_writes
+            && saved.len() < expected.len()
+            && expected.starts_with(saved.as_str())
+        {
+            return Ok(None);
+        }
         let bytes = staged_question_scene(saved);
         let mut baseline = native_text::read(&bytes)?;
         TopInsertion::Draft.project(

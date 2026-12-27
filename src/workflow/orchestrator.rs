@@ -1677,7 +1677,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                         let saved = page
                             .prefix
                             .as_ref()
-                            .filter(|prefix| prefix.question == result.question)
+                            .filter(|prefix| {
+                                prefix.question.as_deref() == Some(result.question.as_str())
+                            })
                             .and_then(|prefix| prefix.saved_question())
                             .cloned();
                         let mut started = false;
@@ -2286,7 +2288,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         let progress_page = self
             .selected_first_answer
             .as_ref()
-            .filter(|page| page.prefix.is_some())
+            .filter(|page| {
+                page.prefix
+                    .as_ref()
+                    .is_some_and(|shown| shown.question.is_some())
+            })
             .map(|page| page.target.page());
         let progress_check = self.answer_progress_check(require_answer);
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

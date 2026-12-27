@@ -38,9 +38,13 @@ pub(in crate::workflow) fn present(
     };
 
     let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
-    let text = if let Some(prefix) = &page.prefix {
+    let text = if let Some(question) = page
+        .prefix
+        .as_ref()
+        .and_then(|shown| shown.question.as_deref())
+    {
         ensure!(
-            failed.question.as_deref() == Some(prefix.question.as_str()),
+            failed.question.as_deref() == Some(question),
             "selected failure belongs to another staged question"
         );
         format_answer_after_question(message)
