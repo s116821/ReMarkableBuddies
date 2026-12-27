@@ -413,6 +413,8 @@ struct PlacedOutput {
     recovered: bool,
     #[cfg(feature = "installed-resident-output")]
     stock_append: Option<crate::storage::Uuid>,
+    #[cfg(feature = "installed-resident-output")]
+    selected_neighbor: Option<Box<crate::conversation::HistoricalPageAssociation>>,
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -2541,9 +2543,12 @@ impl ResidentSourceOwner {
         protect_source: bool,
         pixels: Option<&HistoricalCapture>,
         end: Instant,
-    ) -> Result<super::resident_output::PageUse> {
+    ) -> Result<(
+        super::resident_output::PageUse,
+        Option<Box<crate::conversation::HistoricalPageAssociation>>,
+    )> {
         let runtime = self.session.as_ref().unwrap().identity();
-        let role = backend.classify(
+        let (role, binding) = backend.classify_with_binding(
             ledger,
             conversation,
             &runtime,
@@ -2559,7 +2564,7 @@ impl ResidentSourceOwner {
                 "Writer source page cannot be used for draft placement"
             );
         }
-        Ok(role)
+        Ok((role, binding))
     }
     fn output_navigate<DispatchGuard>(
         &mut self,
@@ -2943,7 +2948,7 @@ impl ResidentSourceOwner {
         } else {
             self.acquisition_current(health)?
         };
-        let placement = self
+        let mut placement = self
             .place_output(
                 health,
                 backend,
@@ -2990,13 +2995,28 @@ impl ResidentSourceOwner {
         } else {
             admitted_progress(end, || self.progress(health))?;
         }
-        let document =
-            crate::storage::Uuid::from_bytes(*placement.target.page().document.as_bytes());
-        let page = crate::storage::Uuid::from_bytes(*placement.target.page().page.as_bytes());
-        let HistoricalCandidate(binding) =
-            ledger.inspect_page_association(placement.conversation, document, page)?
-        else {
-            anyhow::bail!("opened Buddy page binding unavailable");
+        // A reused neighbor was just classified after verifying the live page and
+        // order. Take that snapshot once, never the one from before the swipe.
+        let target = placement.target.page();
+        let binding = if let Some(selected) = placement.selected_neighbor.take() {
+            let receipt = selected.receipt();
+            ensure!(
+                receipt.conversation == placement.conversation
+                    && receipt.observed_document.as_bytes() == target.document.as_bytes()
+                    && receipt.observed_page.as_bytes() == target.page.as_bytes(),
+                "selected Buddy binding does not match its destination"
+            );
+            selected
+        } else {
+            let HistoricalCandidate(binding) = ledger.inspect_page_association(
+                placement.conversation,
+                crate::storage::Uuid::from_bytes(*target.document.as_bytes()),
+                crate::storage::Uuid::from_bytes(*target.page.as_bytes()),
+            )?
+            else {
+                anyhow::bail!("opened Buddy page binding unavailable");
+            };
+            binding
         };
         // This post-selection snapshot also supplies the root for the new turn.
         ensure!(
@@ -3619,7 +3639,7 @@ impl ResidentSourceOwner {
             return Ok(Err(Outcome::Unresolved));
         }
         let blank_start_source = self.blank_start_requested();
-        let current = {
+        let (current, _) = {
             let captured;
             let source_capture = match purpose {
                 #[cfg(feature = "installed-resident-output")]
@@ -3696,9 +3716,12 @@ impl ResidentSourceOwner {
                 conversation,
                 recovered: true,
                 stock_append: None,
+                selected_neighbor: None,
             }));
         }
         let mut newly_created = false;
+        #[cfg(feature = "installed-resident-output")]
+        let mut selected_neighbor = None;
         let target = if current == PageUse::RelevantBuddy {
             if plan_from_capture {
                 // Current-page reuse involves neither an insertion nor a swipe.
@@ -3785,7 +3808,7 @@ impl ResidentSourceOwner {
                         binding.receipt().observed_page.as_bytes()
                             == expected.page().page.as_bytes()
                     });
-                let role = {
+                let (role, _binding) = {
                     let capture = if bound {
                         None
                     } else {
@@ -3804,6 +3827,10 @@ impl ResidentSourceOwner {
                     )?
                 };
                 if role == PageUse::RelevantBuddy {
+                    #[cfg(feature = "installed-resident-output")]
+                    if bound {
+                        selected_neighbor = _binding;
+                    }
                     reuse = Some(expected);
                 } else {
                     self.return_from_neighbor(
@@ -3886,6 +3913,7 @@ impl ResidentSourceOwner {
                         conversation,
                         recovered: false,
                         stock_append: Some(operation),
+                        selected_neighbor: None,
                     }));
                 }
                 let target = Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID");
@@ -3917,7 +3945,7 @@ impl ResidentSourceOwner {
             }
         };
         if let Some(expected) = association {
-            // Open checks the revision in open_submission_page's fresh read.
+            // Open checks the revision in the post-selection snapshot.
             // Direct rendering still has to check it here before writing.
             if expected.receipt().observed_page.as_bytes() != target.page().page.as_bytes()
                 || (!opening && !association_current()?)
@@ -3935,6 +3963,8 @@ impl ResidentSourceOwner {
             recovered: false,
             #[cfg(feature = "installed-resident-output")]
             stock_append: None,
+            #[cfg(feature = "installed-resident-output")]
+            selected_neighbor,
         }))
     }
 

@@ -1896,6 +1896,29 @@ impl ResidentOutputBackend for NativeOutputBackend {
         end: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PageUse> {
+        self.classify_with_binding(
+            ledger,
+            conversation,
+            runtime,
+            facts,
+            pixels,
+            blank_start_source,
+            end,
+            progress,
+        )
+        .map(|(role, _)| role)
+    }
+    fn classify_with_binding(
+        &mut self,
+        ledger: &Ledger,
+        conversation: Uuid,
+        runtime: &RuntimeIdentity,
+        facts: &ReaderFacts,
+        pixels: Option<&HistoricalCapture>,
+        blank_start_source: bool,
+        end: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(PageUse, Option<Box<HistoricalPageAssociation>>)> {
         progress()?;
         self.pin.current()?;
         ensure!(
@@ -1956,7 +1979,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
             stored(facts.page().document),
             stored(facts.page().page),
         )?;
-        match &association {
+        match association {
             HistoricalPageAssociationInspection::HistoricalCandidate(binding) => {
                 let receipt = binding.receipt();
                 let source = self.original.as_ref().context("missing request source")?;
@@ -1971,9 +1994,9 @@ impl ResidentOutputBackend for NativeOutputBackend {
                         facts.order().iter().copied().map(stored),
                     )
                 {
-                    return Ok(PageUse::RelevantBuddy);
+                    return Ok((PageUse::RelevantBuddy, Some(binding)));
                 }
-                return Ok(PageUse::Unresolved);
+                return Ok((PageUse::Unresolved, None));
             }
             HistoricalPageAssociationInspection::Unresolved(
                 crate::conversation::HistoricalPageAssociationUnresolved::OtherConversation
@@ -1981,12 +2004,12 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 | crate::conversation::HistoricalPageAssociationUnresolved::BindingTombstoned
                 | crate::conversation::HistoricalPageAssociationUnresolved::RootConflicted
                 | crate::conversation::HistoricalPageAssociationUnresolved::RootTombstoned,
-            ) => return Ok(PageUse::Unresolved),
+            ) => return Ok((PageUse::Unresolved, None)),
             _ => {}
         }
         let Some(capture) = pixels else {
             // A binding lost during navigation cannot authorize ordinary placement.
-            return Ok(PageUse::Unresolved);
+            return Ok((PageUse::Unresolved, None));
         };
         use crate::conversation::HistoricalPageAssociationUnresolved::BindingMissing;
         if plan.is_none_or(|plan| plan.recognize_plain_notebook || plan.recognize_original_pdf) {
@@ -2009,9 +2032,9 @@ impl ResidentOutputBackend for NativeOutputBackend {
             self.pin.current()?;
             if ordinary {
                 log::info!("Recognized ordinary page from native storage and capture");
-                return Ok(PageUse::ConfirmedNonBuddy);
+                return Ok((PageUse::ConfirmedNonBuddy, None));
             }
-            return Ok(PageUse::Unresolved);
+            return Ok((PageUse::Unresolved, None));
         }
         // The ONLY negative shortcut is an explicit fixture proof matched to real
         // fresh native pixels; an absent binding alone cannot identify an ordinary page.
@@ -2026,10 +2049,10 @@ impl ResidentOutputBackend for NativeOutputBackend {
             }),
         };
         if confirmed {
-            return Ok(PageUse::ConfirmedNonBuddy);
+            return Ok((PageUse::ConfirmedNonBuddy, None));
         }
         log::info!("Resident target unresolved: no qualified association or exact fixture proof");
-        Ok(PageUse::Unresolved)
+        Ok((PageUse::Unresolved, None))
     }
     fn needs_rendered_capture(&self) -> bool {
         matches!(self.pin.as_ref(), OutputPin::Fixture(_))

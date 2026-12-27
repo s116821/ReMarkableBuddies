@@ -502,6 +502,46 @@ pub trait ResidentOutputBackend {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PageUse>;
+    /// Only a bound neighbor omits pixels. Backends that already inspect its
+    /// binding during classification can return that same snapshot directly.
+    #[allow(clippy::too_many_arguments)]
+    fn classify_with_binding(
+        &mut self,
+        ledger: &Ledger,
+        conversation: Uuid,
+        runtime: &RuntimeIdentity,
+        facts: &ReaderFacts,
+        pixels: Option<&HistoricalCapture>,
+        blank_start_source: bool,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(PageUse, Option<Box<HistoricalPageAssociation>>)> {
+        let role = self.classify(
+            ledger,
+            conversation,
+            runtime,
+            facts,
+            pixels,
+            blank_start_source,
+            deadline,
+            progress,
+        )?;
+        if pixels.is_none() && role == PageUse::RelevantBuddy {
+            // Preserve the separate ledger check for role-only backends.
+            let crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(
+                binding,
+            ) = ledger.inspect_page_association(
+                conversation,
+                Uuid::from_bytes(*facts.page().document.as_bytes()),
+                Uuid::from_bytes(*facts.page().page.as_bytes()),
+            )?
+            else {
+                anyhow::bail!("opened Buddy page binding unavailable");
+            };
+            return Ok((role, Some(binding)));
+        }
+        Ok((role, None))
+    }
     #[cfg(feature = "installed-resident-output")]
     fn uses_stock_notebook_navigation(&self) -> Result<bool> {
         Ok(false)
