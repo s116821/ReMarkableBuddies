@@ -1427,6 +1427,24 @@ mod tests {
         }
     }
 
+    // Use valid values so these checks exercise argument conflicts instead
+    // of stopping early at an unrelated parser error.
+    fn conflict_value(argument: &clap::Arg, long: &str, fallback: &str) -> String {
+        argument
+            .get_value_parser()
+            .possible_values()
+            .and_then(|mut values| values.next())
+            .map(|v| v.get_name().to_owned())
+            .unwrap_or_else(|| {
+                match long {
+                    "log-level" => "info",
+                    "rm1-preflight" => "1",
+                    _ => fallback,
+                }
+                .to_owned()
+            })
+    }
+
     #[test]
     fn conversation_inventory_conflicts_with_every_existing_argument() {
         let command = Args::command();
@@ -1443,19 +1461,11 @@ mod tests {
                 format!("--{long}"),
             ];
             if argument.get_action().takes_values() {
-                let value = argument
-                    .get_value_parser()
-                    .possible_values()
-                    .and_then(|mut values| values.next())
-                    .map(|v| v.get_name().to_owned())
-                    .unwrap_or_else(|| {
-                        if long == "log-level" {
-                            "info".into()
-                        } else {
-                            "synthetic-inventory-conflict".into()
-                        }
-                    });
-                argv.push(value);
+                argv.push(conflict_value(
+                    argument,
+                    long,
+                    "synthetic-inventory-conflict",
+                ));
             }
             let error = Args::try_parse_from(argv)
                 .err()
@@ -1497,20 +1507,7 @@ mod tests {
                     format!("--{long}"),
                 ];
                 if argument.get_action().takes_values() {
-                    argv.push(
-                        argument
-                            .get_value_parser()
-                            .possible_values()
-                            .and_then(|mut values| values.next())
-                            .map(|v| v.get_name().to_owned())
-                            .unwrap_or_else(|| {
-                                if long == "log-level" {
-                                    "info".into()
-                                } else {
-                                    "PRIVATE_SCHEMA_INPUT".into()
-                                }
-                            }),
-                    );
+                    argv.push(conflict_value(argument, long, "PRIVATE_SCHEMA_INPUT"));
                 }
                 let error = Args::try_parse_from(argv)
                     .err()
@@ -1541,19 +1538,7 @@ mod tests {
                 format!("--{long}"),
             ];
             if argument.get_action().takes_values() {
-                let value = argument
-                    .get_value_parser()
-                    .possible_values()
-                    .and_then(|mut values| values.next())
-                    .map(|v| v.get_name().to_owned())
-                    .unwrap_or_else(|| {
-                        if long == "log-level" {
-                            "info".into()
-                        } else {
-                            "synthetic-conflict".into()
-                        }
-                    });
-                argv.push(value);
+                argv.push(conflict_value(argument, long, "synthetic-conflict"));
             }
             let error = Args::try_parse_from(argv)
                 .err()
