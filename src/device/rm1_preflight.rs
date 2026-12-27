@@ -38,18 +38,10 @@ fn check_button_plans(
 /// authority is inferred from the button device or the SDK's plans.
 pub fn inspect_buttons() -> Result<&'static str> {
     let measure = || -> Result<()> {
-        require_rm1_profile()?;
-        let observer = InputObserver::new(TriggerCorner::LowerRight, None)?;
-        check_button_plans(
-            || {
-                require_rm1_profile()?;
-                observer.verify_rm1_buttons()
-            },
-            |direction| {
-                plan_navigation_input(TabletModel::Remarkable1, Orientation::Portrait, direction)
-                    .ok()
-            },
-        )
+        let inspect = InputObserver::rm1_button_inspector()?;
+        check_button_plans(inspect, |direction| {
+            plan_navigation_input(TabletModel::Remarkable1, Orientation::Portrait, direction).ok()
+        })
     };
     measure().map_err(|_| anyhow::anyhow!("RM1 button inspection unavailable"))?;
     Ok(r#"{"observation":"idle-page-buttons","portrait_next":106,"portrait_previous":105}"#)

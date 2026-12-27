@@ -1,4 +1,4 @@
-//! Inspect the retained portrait RM1 GPIO reader without draining any events.
+//! Inspect the retained portrait RM1 GPIO reader with an independent event queue.
 use super::{
     descriptor_identity, inventory, DescriptorIdentity, DeviceModel, Identity, InputObserver,
 };
@@ -8,7 +8,11 @@ use nix::{
     poll::{poll, PollFd, PollFlags, PollTimeout},
 };
 use std::{
-    os::fd::{AsFd, AsRawFd},
+    fs::OpenOptions,
+    os::{
+        fd::{AsFd, AsRawFd, BorrowedFd},
+        unix::fs::OpenOptionsExt,
+    },
     path::Path,
 };
 
@@ -64,6 +68,12 @@ fn check_maps(
     Ok(())
 }
 
+fn check_fd(identity: &Identity, fd: BorrowedFd<'_>) -> Result<()> {
+    // SAFETY: F_GETFL only queries flags on this borrowed, live fd.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    check_reader(identity, descriptor_identity(fd)?, flags)
+}
+
 fn require_idle(result: nix::Result<libc::c_int>) -> Result<()> {
     // A ready descriptor includes POLLERR/HUP/NVAL. Even EINTR is a refusal.
     ensure!(result? == 0, "Pending input during RM1 button inspection");
@@ -71,7 +81,23 @@ fn require_idle(result: nix::Result<libc::c_int>) -> Result<()> {
 }
 
 impl InputObserver {
-    pub(in crate::device) fn verify_rm1_buttons(&self) -> Result<()> {
+    pub(in crate::device) fn rm1_button_inspector() -> Result<impl Fn() -> Result<()>> {
+        crate::device::require_rm1_profile()?;
+        // EVIOCGKEY can flush this client's queued EV_KEY events, including
+        // during observer seeding. Open a separate client first. A dup would
+        // share the queue. Never issue a state query or read on this client.
+        let witness = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(NODE)?;
+        let observer = Self::new(super::TriggerCorner::LowerRight, None)?;
+        Ok(move || {
+            crate::device::require_rm1_profile()?;
+            observer.verify_rm1_buttons(witness.as_fd())
+        })
+    }
+
+    fn verify_rm1_buttons(&self, witness: BorrowedFd<'_>) -> Result<()> {
         ensure!(
             self.model == DeviceModel::Remarkable1 && self.quiescent(),
             "Expected a quiet RM1 input observer"
@@ -85,6 +111,7 @@ impl InputObserver {
             .iter()
             .map(|source| PollFd::new(source.device.as_fd(), PollFlags::POLLIN))
             .collect::<Vec<_>>();
+        fds.push(PollFd::new(witness, PollFlags::POLLIN));
         let mut quiet = || require_idle(poll(&mut fds, PollTimeout::ZERO));
         quiet()?;
         ensure!(inventory()? == self.inventory, "RM1 inputs changed");
@@ -94,11 +121,10 @@ impl InputObserver {
         for ((path, identity), source) in self.inventory.iter().zip(&self.sources) {
             ensure!(identity == &source.identity, "RM1 input source changed");
             let fd = source.device.as_fd();
-            // SAFETY: F_GETFL only queries flags on this borrowed, live fd.
-            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-            check_reader(identity, descriptor_identity(fd)?, flags)?;
+            check_fd(identity, fd)?;
             if button_node(path, identity, source.device.name())? {
                 ensure!(!source.touch && buttons.is_none(), "Ambiguous RM1 buttons");
+                check_fd(identity, witness)?;
                 buttons = Some(fd);
             }
         }
