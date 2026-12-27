@@ -3,7 +3,7 @@
 //! or starting another gesture drops the subscription without touching text.
 use super::{operation, runtime_fingerprint, ResidentSourceOwner, ServiceHealth, Session};
 use crate::{
-    conversation::{Ledger, SelectedAdmission, SourceObservation},
+    conversation::{HistoricalPageAssociation, Ledger, SelectedAdmission, SourceObservation},
     device::{
         request_input::RequestInput,
         stock_reader::{Notebook, Selection, VisitEvents},
@@ -733,14 +733,14 @@ impl ResidentSourceOwner {
         &mut self,
         ledger: &Ledger,
         config: &crate::config::Config,
-        check_page: impl FnOnce(&SourceObservation) -> Result<()>,
+        check_page: impl FnOnce(&mut StockTypedBaseline) -> Result<()>,
     ) -> Result<()> {
         let offer = self
             .editor
             .offer
             .as_mut()
             .context("Missing submitted draft")?;
-        check_page(offer.armed.observation())?;
+        check_page(&mut offer.armed)?;
         if let Some(opened) = &self.opened_output {
             crate::workflow::resident_request::before(
                 opened.request_deadline,
@@ -805,7 +805,8 @@ impl ResidentSourceOwner {
                 .clone();
             #[cfg(test)]
             let probe = self.editor.scripted_followup.take();
-            self.accept_next(ledger, config, |expected| {
+            self.accept_next(ledger, config, |armed| {
+                let expected = armed.observation();
                 #[cfg(test)]
                 if let Some(probe) = probe {
                     let opened = std::fs::read_to_string(probe.observed_page)?;
@@ -1218,7 +1219,17 @@ impl Workflow {
         notebook: &Notebook,
         config: &crate::config::Config,
         question: Option<StockTypedBaseline>,
+        generated: Option<(&HistoricalPageAssociation, Uuid)>,
     ) -> Result<()> {
+        // At commit only consume a ready offer on the existing peer.
+        if generated.is_some()
+            && !self
+                .resident_source
+                .as_ref()
+                .is_some_and(|owner| owner.editor.subscription.is_some())
+        {
+            return Ok(());
+        }
         if self.poll_next_submit(question)? {
             let owner = self
                 .resident_source
@@ -1228,8 +1239,11 @@ impl Workflow {
                 .native_reply_identity()
                 .context("Editor visit ended")
                 .and_then(|identity| {
-                    owner.accept_next(ledger, config, |expected| {
-                        StockTypedBaseline::submitted_page(notebook, &identity, expected)
+                    owner.accept_next(ledger, config, |armed| {
+                        if let Some((binding, root)) = generated {
+                            armed.advance_question(binding, root)?;
+                        }
+                        StockTypedBaseline::submitted_page(notebook, &identity, armed.observation())
                             .map(|_| ())
                     })
                 });

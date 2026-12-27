@@ -222,7 +222,15 @@ impl Dispatch<'_> {
             &scope,
             &mut || page.observe_answer_progress(ledger, &binding),
         );
+        let generated_root = match &received {
+            Ok(super::ReceivedReply::Reader(output)) => output.root.0.first().copied(),
+            _ => None,
+        };
+        let queued = generated_root.map_or(Ok(()), |root| {
+            page.check_queued_submit(ledger, &binding, root)
+        });
         page.finish_answer_progress();
+        queued?;
         let received = match received {
             Ok(super::ReceivedReply::Reader(output)) => Ok(*output),
             Ok(super::ReceivedReply::Draft(writer)) => {

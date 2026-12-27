@@ -3429,6 +3429,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         BeforeAnswer,
         UnknownWrite,
         SamePageSubmit,
+        SubmitDuringCommit,
         ProviderFailedAway,
     }
 
@@ -3546,6 +3547,23 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             self.missed = Some((generation, root, binding.binding_revision()));
         }
 
+        fn check_queued_submit(
+            &mut self,
+            ledger: &Ledger,
+            binding: &HistoricalPageAssociation,
+            root: Uuid,
+        ) -> Result<()> {
+            if self.departure == Departure::SubmitDuringCommit && self.progress_finished == 0 {
+                assert_ne!(root, binding.root_revision());
+                let current =
+                    ledger.expected(Namespace::Conversation, binding.receipt().conversation)?;
+                assert_eq!(current.0.first(), Some(&root));
+                self.event_ready.set(true);
+                self.observe_answer_progress(ledger, binding)?;
+            }
+            Ok(())
+        }
+
         fn finish_answer_progress(&mut self) {
             self.progress_finished += 1;
         }
@@ -3588,7 +3606,10 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                     evidence.observation.evidence_procedure =
                         crate::conversation::STOCK_SUBMITTED_READBACK.into();
                     self.original_save = Some((**evidence).clone());
-                    self.departed = self.departure != Departure::SamePageSubmit;
+                    self.departed = !matches!(
+                        self.departure,
+                        Departure::SamePageSubmit | Departure::SubmitDuringCommit
+                    );
                 }
                 effect
             }))
@@ -3601,11 +3622,13 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         Departure::BeforeAnswer,
         Departure::UnknownWrite,
         Departure::SamePageSubmit,
+        Departure::SubmitDuringCommit,
         Departure::ProviderFailedAway,
     ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
-        let same_page_submit = departure == Departure::SamePageSubmit;
+        let queued = departure == Departure::SubmitDuringCommit;
+        let same_page_submit = departure == Departure::SamePageSubmit || queued;
         let (conversation, owner, ..) = seed(&ledger, usize::from(!same_page_submit))?;
         let history = project(&ledger, conversation, &owner, "draft still open")?.exchanges;
         let original = PageState {
@@ -3659,12 +3682,14 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         let mut model = Model {
             replies: if failed_away {
                 VecDeque::new()
+            } else if queued {
+                ["4".into(), "8".into()].into()
             } else if same_page_submit {
                 ["LATE".into(), "8".into()].into()
             } else {
                 [answer.to_owned()].into()
             },
-            after_execute: if same_page_submit || failed_away {
+            after_execute: if departure == Departure::SamePageSubmit || failed_away {
                 let ready = page.event_ready.clone();
                 Some(Box::new(move || {
                     // The user submits or switches notebooks during the call.
@@ -3702,6 +3727,22 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             let payload: Value = serde_json::from_str(&model.seen[1].0[1])?;
             assert_eq!(payload["request"], "double that");
             assert_eq!(payload["history"][0]["text"], "24 / 6");
+            if queued {
+                assert_eq!(payload["history"][1]["role"], "assistant");
+                assert_eq!(payload["history"][1]["text"], "4");
+                let prior = ledger
+                    .store()
+                    .value(
+                        Namespace::Conversation,
+                        writer::stage(exchange, "reader-draft"),
+                    )?
+                    .context("missing first answer")?;
+                let Record::Turn(prior) = Ledger::decode(&prior)? else {
+                    anyhow::bail!("expected a saved answer");
+                };
+                assert_eq!(prior.outcome, Outcome::Generated);
+                assert!(prior.completion.is_none());
+            }
             let content = &page.original.state.content;
             let [new, old] = content.exchanges.as_slice() else {
                 anyhow::bail!("expected only the two submitted exchanges");

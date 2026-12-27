@@ -165,6 +165,22 @@ impl StockTypedBaseline {
             .is_some_and(|(_, saved)| saved == text)
     }
 
+    pub(in crate::workflow) fn advance_question(
+        &mut self,
+        binding: &HistoricalPageAssociation,
+        generated_root: Uuid,
+    ) -> Result<()> {
+        ensure!(
+            self.binding_revision == binding.binding_revision()
+                && self.root_revision == Some(binding.root_revision()),
+            "Queued Submit belongs to a different question"
+        );
+        // Only the ledger advanced. retain_live still requires this exact
+        // revision and the editor must still confirm the original draft.
+        self.root_revision = Some(generated_root);
+        Ok(())
+    }
+
     pub(in crate::workflow) fn retain_live(
         &self,
         ledger: &Ledger,
@@ -1457,9 +1473,27 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     page,
                 });
             self.workflow
-                .next_editor_message(ledger, &self.notebook, config, question)?;
+                .next_editor_message(ledger, &self.notebook, config, question, None)?;
         }
         Ok(current)
+    }
+
+    fn check_queued_submit(
+        &mut self,
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+        generated_root: Uuid,
+    ) -> Result<()> {
+        let TypedVisit::Native { config, .. } = self.visit else {
+            return Ok(());
+        };
+        self.workflow.next_editor_message(
+            ledger,
+            &self.notebook,
+            config,
+            None,
+            Some((binding, generated_root)),
+        )
     }
 
     fn finish_answer_progress(&mut self) {
