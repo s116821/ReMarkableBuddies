@@ -548,15 +548,15 @@ mod tests {
             assert!(!guard.wait_for_swipe_release(end, &mut || Ok(())).unwrap());
         }
 
-        guard.observer.queue_request(true, corner_down(0, 10));
+        guard.observer.queue_split_touch(corner_down(0, 10), 3);
         assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
         assert!(!guard.observer.quiescent());
         guard
             .observer
-            .queue_request(true, vec![(3, 53, 1380), (0, 0, 0)]);
+            .queue_split_touch(vec![(3, 53, 1380), (0, 0, 0)], 1);
         assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
         assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
-        guard.observer.queue_request(true, CORNER_UP.to_vec());
+        guard.observer.queue_split_touch(CORNER_UP.to_vec(), 1);
         assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
         assert!(guard.observer.quiescent());
         assert_eq!(guard.first_interruption, None);
@@ -586,10 +586,24 @@ mod tests {
             assert_eq!(guard.poll().unwrap(), InputProgress::Canceled, "{case}");
         }
 
+        // Even if the finger lifts in the second read, its excursion counts.
+        let mut outside = released_reader_guard();
+        let mut touch = corner_down(0, 8);
+        touch.extend([(3, 53, 80), (0, 0, 0)]);
+        touch.extend(CORNER_UP);
+        outside.observer.queue_split_touch(touch, 3);
+        assert_eq!(outside.poll().unwrap(), InputProgress::Canceled);
+        assert_eq!(
+            outside.first_interruption,
+            Some(Interruption::ObservedAction)
+        );
+
         let mut guard = released_reader_guard();
         guard.observer.queue_request(true, corner_down(0, 8));
         assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
-        guard.observer.queue_request(true, vec![(0, 3, 0)]);
+        guard
+            .observer
+            .queue_split_touch(vec![(3, 53, 1380), (0, 3, 0)], 1);
         assert!(guard.poll().is_err());
         assert!(guard.poll().is_err());
         assert_eq!(guard.first_interruption, Some(Interruption::InputLost));

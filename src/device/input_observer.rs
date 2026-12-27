@@ -260,6 +260,7 @@ impl ReaderRepeat {
 #[derive(Default)]
 struct Replay {
     batches: Vec<(bool, Vec<super::owned_pen_window::Event>)>,
+    next_touch: Option<Vec<super::owned_pen_window::Event>>,
     pen: std::collections::VecDeque<Vec<super::owned_pen_window::Event>>,
 }
 
@@ -516,7 +517,14 @@ impl InputObserver {
     }
 
     pub(super) fn poll_request(&mut self) -> Result<Vec<Interaction>> {
-        self.poll_observer(true)
+        let events = self.poll_observer(true)?;
+        // A nonblocking read can end between the contact and SYN_REPORT.
+        // Take one more ready batch before judging a possible corner repeat.
+        // A still-incomplete frame remains nonquiet for the request guard.
+        if events.is_empty() && self.reader_repeat.is_some() && !self.frames.ready_for_timer() {
+            return self.poll_observer(true);
+        }
+        Ok(events)
     }
 
     fn poll_observer(&mut self, resident_request: bool) -> Result<Vec<Interaction>> {
@@ -766,6 +774,9 @@ impl InputObserver {
         #[cfg(test)]
         if let Some(replay) = self.replay.as_mut() {
             let batches = std::mem::take(&mut replay.batches);
+            if let Some(next) = replay.next_touch.take() {
+                replay.batches.push((true, next));
+            }
             for (touch, events) in batches {
                 self.feed_events(
                     touch,
@@ -918,6 +929,7 @@ impl InputObserver {
         observer.scripted_polls = None;
         observer.replay = Some(Replay {
             batches,
+            next_touch: None,
             pen: [vec![
                 (1, 320, 1),
                 (1, 330, 1),
@@ -1005,6 +1017,16 @@ impl InputObserver {
         events: Vec<super::owned_pen_window::Event>,
     ) {
         self.replay.as_mut().unwrap().batches.push((touch, events));
+    }
+
+    #[cfg(test)]
+    pub(super) fn queue_split_touch(
+        &mut self,
+        mut events: Vec<super::owned_pen_window::Event>,
+        at: usize,
+    ) {
+        self.replay.as_mut().unwrap().next_touch = Some(events.split_off(at));
+        self.queue_request(true, events);
     }
 
     #[cfg(test)]
