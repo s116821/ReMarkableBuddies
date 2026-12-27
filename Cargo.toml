@@ -59,6 +59,7 @@ development-input-diagnostics = []
 development-resident-bootstrap = ["dep:png"]
 development-native-close = ["development-resident-bootstrap", "remarkable-open-sdk/development-native-close"]
 installed-resident-output = ["development-resident-bootstrap", "development-input-diagnostics", "nix/inotify"]
+development-rm1-observation = ["installed-resident-output"]
 stock-pdf-qualification = ["installed-resident-output", "dep:hayro"]
 
 [[example]]

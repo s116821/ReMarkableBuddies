@@ -128,6 +128,14 @@ fn history_keys(action: &str, count: usize) -> Result<()> {
 #[cfg(target_os = "linux")]
 fn main() -> Result<()> {
     env_logger::init();
+    use remarkable_reader_buddy::device::DeviceModel;
+    anyhow::ensure!(
+        matches!(
+            DeviceModel::detect(),
+            DeviceModel::Remarkable2 | DeviceModel::RemarkablePaperPro
+        ),
+        "Generic hardware probe unavailable on this tablet"
+    );
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         #[cfg(feature = "development-input-diagnostics")]

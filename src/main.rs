@@ -100,6 +100,10 @@ pub struct Args {
     /// Fixed installed stock recovery; never starts ordinary application services
     #[arg(long, exclusive = true)]
     resident_stock_recovery: bool,
+    /// RM1 saved-page observation only. Zero checks an idle snapshot, 1..60 waits for a Reader release.
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    #[arg(long, exclusive = true, value_name = "SECONDS", value_parser = clap::value_parser!(u8).range(0..=60))]
+    rm1_preflight: Option<u8>,
     /// Installed stock notebook Reader for reMarkable 2 firmware 3.29.2.1.
     #[arg(long, exclusive = true)]
     stock_notebook_reader: bool,
@@ -279,6 +283,12 @@ fn main() -> Result<()> {
     }
 
     let args = Args::parse();
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    if let Some(seconds) = args.rm1_preflight {
+        let result = remarkable_reader_buddy::device::rm1_preflight::observe(seconds)?;
+        println!("{result}");
+        return Ok(());
+    }
     if let Some(operation) = args.shared_preferences_operation {
         let report = remarkable_reader_buddy::shared_preferences::run(
             operation,
@@ -1179,6 +1189,29 @@ mod tests {
         ])
         .is_ok());
     }
+    #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+    #[test]
+    fn rm1_preflight_is_bounded_and_exclusive() {
+        for seconds in [0u8, 1, 60] {
+            let value = seconds.to_string();
+            let args = Args::try_parse_from(["reader-buddy", "--rm1-preflight", &value]).unwrap();
+            assert_eq!(args.rm1_preflight, Some(seconds));
+        }
+        for invalid in ["-1", "61", "256", "1.5", ""] {
+            assert!(Args::try_parse_from(["reader-buddy", "--rm1-preflight", invalid]).is_err());
+        }
+        for other in [
+            "--stock-notebook-reader",
+            "--handwriting",
+            "--writer-note",
+            "--debug-dump",
+            "--resident-stock-recovery",
+        ] {
+            assert!(Args::try_parse_from(["reader-buddy", "--rm1-preflight", "0", other]).is_err());
+            assert!(Args::try_parse_from(["reader-buddy", other, "--rm1-preflight", "0"]).is_err());
+        }
+    }
+
     #[test]
     fn exact_requested_interface_and_defaults() {
         let mut names: Vec<_> = Args::command()
@@ -1244,6 +1277,8 @@ mod tests {
                 "resident-stock-recovery",
                 "restore-input",
                 "restore-operation",
+                #[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+                "rm1-preflight",
                 "shared-preferences-input",
                 "shared-preferences-operation",
                 "simulate",

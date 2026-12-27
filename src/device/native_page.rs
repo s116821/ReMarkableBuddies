@@ -1298,6 +1298,10 @@ mod tests {
             DeviceModel::RemarkablePaperPro,
             "IMG_VERSION=\"3.28.0.172\"\n"
         ));
+        assert!(!verified_contract(
+            DeviceModel::Remarkable1,
+            "IMG_VERSION=\"3.29.1.0\"\n"
+        ));
         assert!(!verified_contract(DeviceModel::Remarkable2, ""));
     }
 }
