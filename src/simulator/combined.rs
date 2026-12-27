@@ -3547,15 +3547,13 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             self.missed = Some((generation, root, binding.binding_revision()));
         }
 
-        fn finish_answer_progress(
+        fn check_queued_submit(
             &mut self,
             ledger: &Ledger,
             binding: &HistoricalPageAssociation,
-            generated_root: Option<Uuid>,
+            root: Uuid,
         ) -> Result<()> {
-            self.progress_finished += 1;
-            if self.departure == Departure::SubmitDuringCommit && self.progress_finished == 1 {
-                let root = generated_root.context("missing generated answer")?;
+            if self.departure == Departure::SubmitDuringCommit && self.progress_finished == 0 {
                 assert_ne!(root, binding.root_revision());
                 let current =
                     ledger.expected(Namespace::Conversation, binding.receipt().conversation)?;
@@ -3564,6 +3562,10 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                 self.observe_answer_progress(ledger, binding)?;
             }
             Ok(())
+        }
+
+        fn finish_answer_progress(&mut self) {
+            self.progress_finished += 1;
         }
 
         fn observe_typed_answer(
@@ -3728,6 +3730,18 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             if queued {
                 assert_eq!(payload["history"][1]["role"], "assistant");
                 assert_eq!(payload["history"][1]["text"], "4");
+                let prior = ledger
+                    .store()
+                    .value(
+                        Namespace::Conversation,
+                        writer::stage(exchange, "reader-draft"),
+                    )?
+                    .context("missing first answer")?;
+                let Record::Turn(prior) = Ledger::decode(&prior)? else {
+                    anyhow::bail!("expected a saved answer");
+                };
+                assert_eq!(prior.outcome, Outcome::Generated);
+                assert!(prior.completion.is_none());
             }
             let content = &page.original.state.content;
             let [new, old] = content.exchanges.as_slice() else {

@@ -160,16 +160,18 @@ pub trait SubmittedReaderPage: PageBackend {
         self.observe_source()
     }
 
-    /// Retire the listener outside the write lock. A Submit queued during the
-    /// answer commit can still supersede presentation at that exact revision.
-    fn finish_answer_progress(
+    /// Outside the write lock, accept a Submit queued during the answer
+    /// commit before retiring the listener or starting a page edit.
+    fn check_queued_submit(
         &mut self,
         _ledger: &Ledger,
         _binding: &crate::conversation::HistoricalPageAssociation,
-        _generated_root: Option<Uuid>,
+        _generated_root: Uuid,
     ) -> Result<()> {
         Ok(())
     }
+
+    fn finish_answer_progress(&mut self) {}
 
     /// A failed reply was saved after leaving a confirmed question. Only the
     /// original editor may offer it again, and only before any feedback edit.

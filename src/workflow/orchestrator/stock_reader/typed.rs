@@ -1478,27 +1478,28 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
         Ok(current)
     }
 
-    fn finish_answer_progress(
+    fn check_queued_submit(
         &mut self,
         ledger: &Ledger,
         binding: &HistoricalPageAssociation,
-        generated_root: Option<Uuid>,
+        generated_root: Uuid,
     ) -> Result<()> {
         let TypedVisit::Native { config, .. } = self.visit else {
             return Ok(());
         };
-        let result = match generated_root {
-            Some(root) => self.workflow.next_editor_message(
-                ledger,
-                &self.notebook,
-                config,
-                None,
-                Some((binding, root)),
-            ),
-            None => Ok(()),
-        };
-        self.workflow.end_next_message_wait();
-        result
+        self.workflow.next_editor_message(
+            ledger,
+            &self.notebook,
+            config,
+            None,
+            Some((binding, generated_root)),
+        )
+    }
+
+    fn finish_answer_progress(&mut self) {
+        if matches!(self.visit, TypedVisit::Native { .. }) {
+            self.workflow.end_next_message_wait();
+        }
     }
 
     fn observe_typed_answer(&mut self, evidence: &CompletionEvidence) -> Result<SourceObservation> {
