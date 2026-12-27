@@ -69,6 +69,11 @@ required-features = ["drive-slot-qualification"]
 test = true
 
 [[example]]
+name = "rm1_pair_handoff"
+path = "docs/examples/rm1_pair_handoff.rs"
+required-features = ["development-rm1-observation"]
+
+[[example]]
 name = "rm1_qt_observation"
 path = "docs/examples/rm1_qt_observation.rs"
 required-features = ["development-rm1-observation"]

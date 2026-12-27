@@ -113,6 +113,14 @@ Use a new private mode-0700 directory named `/home/root/rem62-qt-` followed by 2
 
 Verify the original screen, documents and stock processes independently and confirm the owned processes have exited before removing the private stage. The example cannot establish the stock reader's foreground page, device input or service recovery.
 
+### RM1 original service handoff
+
+The development example `rm1_pair_handoff` checks whether a second process can recognize the same running editor, sync companion and broker after the recorder exits. It cannot start or stop a unit. Use a fresh, root-owned mode-0700 directory named `/home/root/rem62-pair-` followed by 20 random lowercase hexadecimal digits. Place the verified example there under its original name.
+
+1. Run `./rm1_pair_handoff capture` once. Keep the returned SHA-256 with the supervising host. The example creates a private `pair.json` in that directory. Do not copy the record into logs.
+2. After the first process exits, run `./rm1_pair_handoff verify DIGEST` with the original digest. Both process observations must fit within three minutes from capture start. A different boot, service incarnation, group, policy, owner, file or record prevents success.
+3. Verify the original services and project documents independently. Confirm both commands have exited before removing the private stage. Never reuse a previous record or infer permission to restart the tablet from this result.
+
 ### Screenshot Capture on reMarkable 2 and Paper Pro
 
 - Finds `xochitl` process PID

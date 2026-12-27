@@ -2,6 +2,15 @@
 use super::*;
 use companion::BrokerOwner;
 
+#[doc(hidden)]
+pub mod handoff;
+
+struct OriginalPair {
+    editor: ServiceBaseline,
+    sync: ServiceBaseline,
+    owner: BrokerOwner,
+}
+
 const STOCK: &str = "xochitl.service";
 const EDITOR: &str = "/usr/bin/xochitl";
 const KERNEL: &str = "5.4.70-v1.6.4-rm10x";
@@ -81,7 +90,7 @@ fn verified_owner(
     Ok(value)
 }
 
-fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<()> {
+fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<OriginalPair> {
     stage("RM1 platform unavailable");
     platform(deadline)?;
     let mount = Path::new("/sys/fs/cgroup");
@@ -132,7 +141,12 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<()>
     for pin in &pins {
         pin.current()?;
     }
-    platform(deadline)
+    platform(deadline)?;
+    Ok(OriginalPair {
+        editor,
+        sync,
+        owner,
+    })
 }
 
 /// Return a fixed result. No service snapshots, process data or error chains
