@@ -51,6 +51,10 @@ pub(in crate::workflow) struct StockTypedBaseline {
 
 pub(in crate::workflow) mod exchange;
 mod replacement;
+#[cfg(feature = "development-rm1-observation")]
+mod rm1_inputs;
+#[cfg(feature = "development-rm1-observation")]
+pub(crate) use rm1_inputs::prepare_rm1_inputs;
 pub(crate) mod research;
 pub(in crate::workflow) mod revisit;
 mod selected;
@@ -1185,8 +1189,12 @@ impl StockSourceImages {
     fn from_blank_with_layout(scene: &[u8], default_text_layout: bool) -> Result<Self> {
         use crate::retrieval::notebook::saved_render::render_stock_reader_page;
         let png = render_stock_reader_page(scene, None, None, default_text_layout)?;
+        Self::from_blank_png(&png)
+    }
+
+    fn from_blank_png(png: &[u8]) -> Result<Self> {
         let pixels = image::DynamicImage::ImageRgba8(
-            image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8(),
+            image::load_from_memory_with_format(png, image::ImageFormat::Png)?.into_rgba8(),
         );
         let mut png = std::io::Cursor::new(Vec::new());
         pixels.write_to(&mut png, image::ImageFormat::Png)?;
@@ -1200,6 +1208,13 @@ impl StockSourceImages {
         let views = Screenshot::reader_images_from_owned_png(&png)?;
         Ok(Self { png, views })
     }
+}
+
+fn encode_stock_views(views: Vec<Vec<u8>>) -> Vec<String> {
+    views
+        .into_iter()
+        .map(|bytes| STANDARD.encode(bytes))
+        .collect()
 }
 
 fn stock_source_images(
@@ -2441,6 +2456,23 @@ mod tests {
         assert!(actual.png.as_slice() == saved.get_ref().as_slice());
         assert_eq!(actual.views.len(), 4);
         assert!(actual.views == expected);
+        #[cfg(feature = "development-rm1-observation")]
+        {
+            let mut encoded = encode_stock_views(actual.views);
+            rm1_inputs::check_views(&actual.png, &encoded)?;
+            encoded.swap(0, 1);
+            assert!(rm1_inputs::check_views(&actual.png, &encoded).is_err());
+            encoded.swap(0, 1);
+            // Keep the geometry and valid PNG encoding but alter one source pixel.
+            let mut strip = image::load_from_memory(&expected[1])?.into_rgba8();
+            strip.get_pixel_mut(0, 0).0[0] ^= 1;
+            let mut changed = std::io::Cursor::new(Vec::new());
+            strip.write_to(&mut changed, image::ImageFormat::Png)?;
+            encoded[1] = STANDARD.encode(changed.into_inner());
+            assert!(rm1_inputs::check_views(&actual.png, &encoded).is_err());
+            encoded[1] = STANDARD.encode(b"truncated");
+            assert!(rm1_inputs::check_views(&actual.png, &encoded).is_err());
+        }
         Ok(())
     }
 

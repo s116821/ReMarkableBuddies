@@ -12,9 +12,8 @@ use remarkable_open_sdk::navigation::{
 };
 use std::time::{Duration, Instant};
 
-const SNAPSHOT: &str = r#"{"observation":"saved-notebook","trigger":"snapshot","rendered":true}"#;
-const RELEASE: &str =
-    r#"{"observation":"saved-notebook","trigger":"reader-release","rendered":true}"#;
+const SNAPSHOT: &str = r#"{"observation":"saved-notebook","trigger":"snapshot","rendered":true,"views":4,"prepared":["reader","shared"]}"#;
+const RELEASE: &str = r#"{"observation":"saved-notebook","trigger":"reader-release","rendered":true,"views":4,"prepared":["reader","shared"]}"#;
 
 fn check_button_plans(
     mut inspect: impl FnMut() -> Result<()>,

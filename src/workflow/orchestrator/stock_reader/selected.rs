@@ -624,10 +624,7 @@ fn receive<M: LLMEngine>(
     let handwriting =
         capture_stock_handwriting(&page, &policy, &reader, opened.binding.selection())?;
     let StockSourceImages { png, views } = page;
-    let images = views
-        .into_iter()
-        .map(|bytes| STANDARD.encode(bytes))
-        .collect::<Vec<_>>();
+    let images = encode_stock_views(views);
     let mut display = Display {
         target: target.as_ref(),
         input: &mut input,
@@ -1610,10 +1607,7 @@ pub(crate) fn run_selected_stock_fixture(
     let page = StockSourceImages::from_blank(scene)?;
     let handwriting = capture_stock_handwriting(&page, &policy, &reader, binding.selection())?;
     let StockSourceImages { png, views } = page;
-    let images = views
-        .into_iter()
-        .map(|bytes| STANDARD.encode(bytes))
-        .collect::<Vec<_>>();
+    let images = encode_stock_views(views);
     let routed = if policy.config().admits_writer(false) {
         let submission::Routed::Reader(reading) = writer::recognize(
             &mut workflow,
