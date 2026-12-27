@@ -2456,6 +2456,23 @@ mod tests {
         assert!(actual.png.as_slice() == saved.get_ref().as_slice());
         assert_eq!(actual.views.len(), 4);
         assert!(actual.views == expected);
+        #[cfg(feature = "development-rm1-observation")]
+        {
+            let mut encoded = encode_stock_views(actual.views);
+            rm1_inputs::check_views(&actual.png, &encoded)?;
+            encoded.swap(0, 1);
+            assert!(rm1_inputs::check_views(&actual.png, &encoded).is_err());
+            encoded.swap(0, 1);
+            // Keep the geometry and valid PNG encoding but alter one source pixel.
+            let mut strip = image::load_from_memory(&expected[1])?.into_rgba8();
+            strip.get_pixel_mut(0, 0).0[0] ^= 1;
+            let mut changed = std::io::Cursor::new(Vec::new());
+            strip.write_to(&mut changed, image::ImageFormat::Png)?;
+            encoded[1] = STANDARD.encode(changed.into_inner());
+            assert!(rm1_inputs::check_views(&actual.png, &encoded).is_err());
+            encoded[1] = STANDARD.encode(b"truncated");
+            assert!(rm1_inputs::check_views(&actual.png, &encoded).is_err());
+        }
         Ok(())
     }
 
