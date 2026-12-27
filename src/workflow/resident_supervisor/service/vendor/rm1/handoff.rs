@@ -14,7 +14,6 @@ use std::{
 
 const LIMIT: u64 = 256 * 1024;
 const MAX_AGE_MS: u64 = 180_000;
-const MATCH: &str = r#"{"observation":"original-pair-unchanged"}"#;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,7 +111,7 @@ fn verify(stage: &Stage, expected: &str, deadline: Instant) -> Result<String> {
     pin.current()?;
     record.validate(stage.nonce(), boot_ms()?)?;
     before(deadline)?;
-    Ok(MATCH.into())
+    Ok(current.restart.report(true)?.into())
 }
 
 fn dispatch() -> Result<String> {

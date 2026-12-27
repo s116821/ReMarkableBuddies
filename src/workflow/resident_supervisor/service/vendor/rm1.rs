@@ -4,11 +4,15 @@ use companion::BrokerOwner;
 
 #[doc(hidden)]
 pub mod handoff;
+#[cfg(test)]
+mod recovery_fixture;
+mod restart;
 
 struct OriginalPair {
     editor: ServiceBaseline,
     sync: ServiceBaseline,
     owner: BrokerOwner,
+    restart: restart::Risk,
 }
 
 const STOCK: &str = "xochitl.service";
@@ -62,19 +66,23 @@ fn original_policy(unit: &str) -> Result<BTreeMap<&'static str, &'static str>> {
     } else {
         fields.insert("WatchdogUSec", "0");
     }
+    restart::extend_policy(unit, &mut fields);
     Ok(fields)
 }
 
-fn check_loaded(deadline: Instant) -> Result<()> {
-    for unit in [STOCK, UNIT] {
+fn check_loaded(
+    editor: &ServiceBaseline,
+    sync: &ServiceBaseline,
+    deadline: Instant,
+) -> Result<restart::Risk> {
+    let mut risk = restart::Risk::Neutral;
+    for (unit, service) in [(STOCK, editor), (UNIT, sync)] {
         let expected = original_policy(unit)?;
         let keys = expected.keys().copied().collect::<Vec<_>>();
-        check_policy(
-            &native_bus::observe_loaded(unit, &keys, deadline)?,
-            &expected,
-        )?;
+        let live = native_bus::observe_loaded(unit, &keys, deadline)?;
+        risk = risk.max(restart::checked(&live, &expected, service.original())?);
     }
-    Ok(())
+    Ok(risk)
 }
 
 fn verified_owner(
@@ -101,7 +109,7 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
     let pid = sync.group().parent().pid;
     ensure!(pid != editor.group().parent().pid, "shared process");
     stage("RM1 original service policy mismatch");
-    check_loaded(deadline)?;
+    let restart = check_loaded(&editor, &sync, deadline)?;
     stage("RM1 sync owner unavailable");
     let owner = verified_owner(
         companion::observe_owner(deadline, &mut || before(deadline))?,
@@ -130,7 +138,10 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
         deadline,
     )?;
     stage("RM1 original pair changed");
-    check_loaded(deadline)?;
+    ensure!(
+        check_loaded(&editor, &sync, deadline)? == restart,
+        "RM1 completion policy changed"
+    );
     verified_owner(
         companion::observe_owner(deadline, &mut || before(deadline))?,
         pid,
@@ -146,6 +157,7 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
         editor,
         sync,
         owner,
+        restart,
     })
 }
 
@@ -154,8 +166,8 @@ fn measure(mut stage: impl FnMut(&'static str), deadline: Instant) -> Result<Ori
 pub fn inspect() -> Result<&'static str> {
     let mut refusal = "RM1 service inspection unavailable";
     let deadline = Instant::now() + Duration::from_secs(45);
-    measure(|stage| refusal = stage, deadline).map_err(|_| anyhow::anyhow!(refusal))?;
-    Ok(r#"{"observation":"original-services","editor":true,"sync":true}"#)
+    let pair = measure(|stage| refusal = stage, deadline).map_err(|_| anyhow::anyhow!(refusal))?;
+    pair.restart.report(false)
 }
 
 #[cfg(test)]

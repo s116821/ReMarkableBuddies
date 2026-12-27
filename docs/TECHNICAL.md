@@ -113,6 +113,12 @@ Use a new private mode-0700 directory named `/home/root/rem62-qt-` followed by 2
 
 Verify the original screen, documents and stock processes independently and confirm the owned processes have exited before removing the private stage. The example cannot establish the stock reader's foreground page, device input or service recovery.
 
+### RM1 service health and restart safety
+
+Run `reader-buddy --rm1-inspect-services` only as a read-only development check. On the measured RM1, the editor has a separate failure handler that can reboot the tablet even though its direct failure action is disabled. Both this check and the original-pair verification below report `"restart":"blocked"` with `"reason":"vendor-failure-handler"` alongside successful identification. Unknown or changing policy prevents a successful observation. A previous report without a restart field supplied no restart authority.
+
+Leave the original services running. The check reads the two loaded units only. It never follows the failure dependency, modifies the vendor policy, starts sync independently or requests a job. The hosted recovery fixture models admission, actor loss and interrupted editor restoration without operating services. That fixture cannot establish independent recovery on a tablet.
+
 ### RM1 original service handoff
 
 The development example `rm1_pair_handoff` checks whether a second process can recognize the same running editor, sync companion and broker after the recorder exits. It cannot start or stop a unit. Use a fresh, root-owned mode-0700 directory named `/home/root/rem62-pair-` followed by 20 random lowercase hexadecimal digits. Place the verified example there under its original name.
