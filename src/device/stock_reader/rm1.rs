@@ -29,9 +29,9 @@ pub(in crate::device) fn observe_rm1_source(input: &mut RequestInput) -> Result<
 }
 
 fn render(scene: &[u8], default_text_layout: bool) -> Result<()> {
-    // Discard the bounded in-memory render without exposing any page data.
-    render_rm1_observation(scene, default_text_layout)?;
-    Ok(())
+    // Keep the render and both local requests inside the saved-source guards.
+    let png = render_rm1_observation(scene, default_text_layout)?;
+    crate::workflow::prepare_rm1_inputs(&png)
 }
 
 fn supported_content(value: &serde_json::Value) -> bool {

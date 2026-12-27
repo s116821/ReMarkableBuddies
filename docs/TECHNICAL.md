@@ -101,7 +101,7 @@ For the actual Reader input handoff and saved notebook renderer, build the ARMv7
 2. Run `reader-buddy --rm1-preflight 30` and wait for `rm1-reader-ready` on standard error. Hold the lower-right corner for at least two seconds and lift. A successful report names the trigger `reader-release`.
 3. In a separate run, let the wait expire without touching the tablet. Expect an unsuccessful exit with no observation on standard output. The wait budget covers the gesture and handoff. Rendering follows the release.
 
-Both modes check the selected saved scene around an in-memory render. They emit no source text, document identity or image. Neither report establishes foreground view, visual completion or a successful model turn.
+Both modes check the saved scene before and after preparing the first recognition request in memory. A successful report includes `"views":4` and `"prepared":["reader","shared"]`. Reader alone and the shared Reader/Writer route each receive their own prompt followed by the same overview and three detail strips. A local receiver checks the sequence and refuses execution. This requires no account, reads no history and sends no content. Neither report establishes the foreground view, visual completion, recognition quality or a successful model turn.
 
 Use `reader-buddy --rm1-inspect-buttons` separately while the tablet is idle. It checks the five-key controller behind `/dev/input/event1` and confirms the SDK's portrait mapping of Next to right (106) and Previous to left (105). The command checks for held keys and pending input on the retained observer. It never sends a key, reads a document or determines the current orientation. A successful report cannot authorize a later page turn.
 
