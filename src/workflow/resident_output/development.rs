@@ -2534,9 +2534,18 @@ impl ResidentRenderer for Renderer {
         text: &str,
         lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
+        self.render_after_heading(ResidentOutputText::Plain(text), lease)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn render_after_heading(
+        &mut self,
+        text: ResidentOutputText<'_>,
+        lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
         self.new = false;
         self.first_notebook = None;
-        self.render_output(ResidentOutputText::Plain(text), lease)
+        self.render_output(text, lease)
     }
 
     fn render_output(

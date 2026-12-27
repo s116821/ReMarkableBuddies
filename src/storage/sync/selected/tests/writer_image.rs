@@ -1226,6 +1226,9 @@ fn installed_selected_native_writer_draft_can_be_saved_and_followed_up() -> Resu
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+const FIRST_PAGE_HEADING: &str = "ReMarkableBuddies\n\n";
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 const UNSENT_WRITER_REVISION: &str = "Make the note shorter.";
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1246,6 +1249,7 @@ fn check_installed_selected_writer_first_draft(
         target: &'a Cell<Option<Uuid>>,
         calls: &'a Cell<usize>,
         markdown: &'a str,
+        writes: &'a RefCell<Vec<String>>,
     }
 
     impl LLMEngine for WriterModel<'_> {
@@ -1270,9 +1274,13 @@ fn check_installed_selected_writer_first_draft(
                 if let Some(expected) = self.target.replace(Some(opened)) {
                     assert_eq!(opened, expected);
                 }
+                if call == 0 {
+                    assert!(self.writes.borrow().is_empty());
+                }
                 self.calls.set(call + 1);
                 Ok(())
             })?;
+            assert_eq!(self.writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
             Ok(match call {
                 0 => json!({"intent": "writer-current-page", "request": REQUEST}).to_string(),
                 1 => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#.into(),
@@ -1325,6 +1333,7 @@ fn check_installed_selected_writer_first_draft(
             target: &target,
             calls: &calls,
             markdown: &markdown,
+            writes: &writes,
         };
         if let Some(stock_target) = stock_target {
             crate::workflow::stock_first_fixture(
@@ -1360,7 +1369,13 @@ fn check_installed_selected_writer_first_draft(
         } else {
             "ReMarkableBuddies\n\nQ: make a note from this page\n\nA: Draft\n\nx = 7\n"
         };
-        assert_eq!(writes.borrow().as_slice(), &[expected]);
+        assert_eq!(
+            writes.borrow().as_slice(),
+            [
+                FIRST_PAGE_HEADING,
+                expected.strip_prefix(FIRST_PAGE_HEADING).unwrap()
+            ]
+        );
         let first_save = saved.borrow().concat();
         if native_save {
             assert_eq!(
@@ -1914,9 +1929,10 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
     let clarification = "I'm not sure what you meant. Could you rephrase that?";
     assert_eq!(
         writes.borrow().as_slice(),
-        [format!(
-            "ReMarkableBuddies\n\nQ: {FIRST}\n\nA: {clarification}\n"
-        )]
+        [
+            FIRST_PAGE_HEADING.to_owned(),
+            format!("Q: {FIRST}\n\nA: {clarification}\n")
+        ]
     );
     let paths = store.paths.clone();
     drop(store);
@@ -2490,23 +2506,22 @@ fn check_installed_selected_first_page_using(
                 }
                 if let Some(output) = &self.first_question_output {
                     let writes = output.writes.borrow();
-                    if call == 0
-                        || self.recognition_timing.is_some_and(|(timing, _)| {
-                            timing.leaves_foreground() && timing.action_call() < call
-                        })
-                    {
+                    if call == 0 {
                         assert!(writes.is_empty());
+                    } else if self.recognition_timing.is_some_and(|(timing, _)| {
+                        timing.leaves_foreground() && timing.action_call() < call
+                    }) {
+                        assert_eq!(writes.as_slice(), [FIRST_PAGE_HEADING]);
+                    } else if self.follow_up {
+                        assert_eq!(writes.as_slice(), ["About: arithmetic\nQ: double that\n"]);
                     } else {
-                        let (title, question) = if self.follow_up {
-                            ("", "double that")
-                        } else if self.replacement {
-                            ("ReMarkableBuddies\n\n", "16 / 2")
-                        } else {
-                            ("ReMarkableBuddies\n\n", "24 / 6")
-                        };
+                        let question = if self.replacement { "16 / 2" } else { "24 / 6" };
                         assert_eq!(
                             writes.as_slice(),
-                            [format!("{title}About: arithmetic\nQ: {question}\n")]
+                            [
+                                FIRST_PAGE_HEADING.to_owned(),
+                                format!("About: arithmetic\nQ: {question}\n")
+                            ]
                         );
                     }
                 }
@@ -2554,6 +2569,11 @@ fn check_installed_selected_first_page_using(
                 self.calls.set(call + 1);
                 Ok(())
             })?;
+            if call == 0 && !self.follow_up {
+                if let Some(output) = &self.first_question_output {
+                    assert_eq!(output.writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
+                }
+            }
             if (call == 1 || self.follow_up) && progress_events.is_some() {
                 for _ in 0..2 {
                     progress()?;
@@ -2781,7 +2801,8 @@ fn check_installed_selected_first_page_using(
                     assert_eq!(
                         writes.borrow().as_slice(),
                         [
-                            "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n",
+                            FIRST_PAGE_HEADING,
+                            "About: arithmetic\nQ: 24 / 6\n",
                             "\nA: 4\n"
                         ]
                     );
@@ -3117,7 +3138,8 @@ fn check_installed_selected_first_page_using(
                 1,
                 "only the first interpretation was submitted"
             );
-            assert!(visible.borrow().is_empty());
+            assert_eq!(visible.borrow().as_slice(), [FIRST_PAGE_HEADING]);
+            assert_eq!(saved.borrow().concat(), FIRST_PAGE_HEADING);
             let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
             let conversation = snapshot
                 .selected_records
@@ -3213,12 +3235,12 @@ fn check_installed_selected_first_page_using(
             .collect::<Vec<_>>();
         if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
             if timing == Some(FirstRecognitionTiming::SwitchNotebookDuringAnswer) {
-                let question = ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n"];
+                let question = [FIRST_PAGE_HEADING, "About: arithmetic\nQ: 24 / 6\n"];
                 assert_eq!(visible.borrow().as_slice(), question);
-                assert_eq!(saved.borrow().as_slice(), question);
+                assert_eq!(saved.borrow().concat(), question.concat());
             } else {
-                assert!(visible.borrow().is_empty());
-                assert!(saved.borrow().is_empty());
+                assert_eq!(visible.borrow().as_slice(), [FIRST_PAGE_HEADING]);
+                assert_eq!(saved.borrow().concat(), FIRST_PAGE_HEADING);
             }
             let [user, answer] = turns.as_slice() else {
                 panic!("expected exactly one exchange in the original notebook");
@@ -3367,9 +3389,19 @@ fn check_installed_selected_first_page_using(
             assert_eq!(
                 visible.borrow().as_slice(),
                 [
-                    "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n",
+                    FIRST_PAGE_HEADING,
+                    "About: arithmetic\nQ: 24 / 6\n",
                     "\nA: 4\n"
                 ]
+            );
+            let draft = if matches!(native_submit, Some(NativeSubmitVisit::Current)) {
+                "double that"
+            } else {
+                ""
+            };
+            assert_eq!(
+                saved.borrow().concat(),
+                format!("ReMarkableBuddies\n{draft}\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n")
             );
             if timing.is_some() {
                 return Ok(());
@@ -4263,7 +4295,7 @@ fn check_installed_selected_first_page_using(
         "{interrupted:#}"
     );
     assert_eq!(calls.get(), 2);
-    assert_eq!(wrote.borrow().len(), 2);
+    assert_eq!(wrote.borrow().len(), 3, "heading, question and answer");
     let target = selected.get().context("uncertain output target absent")?;
     let paths = store.paths.clone();
     drop(store);
@@ -4362,7 +4394,7 @@ fn check_installed_selected_first_page_using(
     )
     .context("continue from the original source with pending output")?;
     assert_eq!(calls.get(), 2);
-    assert_eq!(wrote.borrow().len(), 2);
+    assert_eq!(wrote.borrow().len(), 3, "heading, question and answer");
     assert!(new_writes.borrow().is_empty());
     let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
     let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
@@ -4456,6 +4488,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 self.calls.set(call);
                 Ok(())
             })?;
+            if call == 1 {
+                assert_eq!(self.saved_scene.borrow().concat(), FIRST_PAGE_HEADING);
+            }
             if call == self.fail_at && self.failure == Failure::Local {
                 anyhow::bail!("private predispatch setup error");
             }
@@ -4647,7 +4682,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             }
             assert_eq!(
                 fixture.writes.borrow().as_slice(),
-                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n"]
+                [FIRST_PAGE_HEADING, "About: arithmetic\nQ: 24 / 6\n"]
             );
             continue;
         }
@@ -4685,8 +4720,11 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
             assert_eq!(answer.outcome, Outcome::Generated);
             assert!(answer.completion.is_none());
-            assert!(fixture.writes.borrow().is_empty());
-            assert!(fixture.saved.as_ref().unwrap().borrow().is_empty());
+            assert_eq!(fixture.writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
+            assert_eq!(
+                fixture.saved.as_ref().unwrap().borrow().concat(),
+                FIRST_PAGE_HEADING
+            );
             continue;
         }
         let failed = result.expect_err("provider failure was treated as a successful Reader reply");
@@ -4760,9 +4798,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             .any(|record| matches!(record, Record::OutcomeFact(fact)
             if fact.turn == user.id && fact.reason == reason)));
         let writes = fixture.writes.borrow();
-        let question = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n";
+        let question = "About: arithmetic\nQ: 24 / 6\n";
         if switch_page || edit_prefix {
-            assert_eq!(writes.as_slice(), [question]);
+            assert_eq!(writes.as_slice(), [FIRST_PAGE_HEADING, question]);
             if edit_prefix {
                 assert_eq!(
                     fixture.saved.as_ref().unwrap().borrow().as_slice(),
@@ -4772,22 +4810,26 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         } else if fail_at == 1 {
             assert_eq!(
                 writes.as_slice(),
-                [format!("ReMarkableBuddies\n\nA: {message}\n")]
+                [FIRST_PAGE_HEADING.to_owned(), format!("A: {message}\n")]
             );
         } else {
             assert_eq!(
                 writes.as_slice(),
-                [question.to_owned(), format!("\nA: {message}\n")]
+                [
+                    FIRST_PAGE_HEADING.to_owned(),
+                    question.to_owned(),
+                    format!("\nA: {message}\n")
+                ]
             );
         }
         drop(writes);
         if expect_notice {
             let expected = if switch_page {
-                question.to_owned()
+                format!("{FIRST_PAGE_HEADING}{question}")
             } else if fail_at == 1 {
-                format!("ReMarkableBuddies\n\nA: {message}\n")
+                format!("{FIRST_PAGE_HEADING}A: {message}\n")
             } else {
-                format!("{question}\nA: {message}\n")
+                format!("{FIRST_PAGE_HEADING}{question}\nA: {message}\n")
             };
             assert_eq!(fixture.saved.as_ref().unwrap().borrow().concat(), expected);
             let (saved, revision) = notice
