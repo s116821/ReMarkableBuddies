@@ -7184,6 +7184,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         expire_after_question: bool,
         #[cfg(feature = "installed-resident-output")]
+        save_question_on_input: bool,
+        #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
         #[cfg(feature = "installed-resident-output")]
         stage_early_title: bool,
@@ -8458,6 +8460,7 @@ pub(crate) mod tests {
                         conversation: _conversation,
                         fail_after_answer_input: self.fail_after_answer_input,
                         expire_after_question: self.expire_after_question,
+                        question_scene: self.save_question_on_input.then(|| scene.clone()),
                         fail_title_input: self.fail_title_input,
                         edit_at_release: self.saved_reader_procedure
                             == Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),

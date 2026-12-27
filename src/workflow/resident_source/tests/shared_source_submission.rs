@@ -3226,6 +3226,7 @@ pub(super) struct SavedSceneOutput {
     pub(super) conversation: ConversationId,
     pub(super) fail_after_answer_input: bool,
     pub(super) expire_after_question: bool,
+    pub(super) question_scene: Option<Rc<RefCell<Vec<String>>>>,
     pub(super) fail_title_input: bool,
     pub(super) edit_at_release: bool,
 }
@@ -3283,6 +3284,16 @@ impl ResidentRenderer for SavedSceneOutput {
             anyhow::bail!("fixture lost the title input acknowledgment");
         }
         self.render(&typed, lease)?;
+        if let (Some(scene), ResidentOutputText::ReaderQuestion { .. }) =
+            (&self.question_scene, text)
+        {
+            // A local setup failure never invokes the answer model. Let the
+            // editor save its input independently of that handoff.
+            let mut scene = scene.borrow_mut();
+            let previous = scene.last().map(String::as_str).unwrap_or_default();
+            let saved = scene_with_exchange(previous, &typed);
+            scene.push(saved);
+        }
         if self.expire_after_question && matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
             // Exhaust the open page's request budget before the refusal
             // comes back, without sleeping or changing the input lease.
@@ -4855,6 +4866,7 @@ fn check_ordinary_submissions(
             },
             fail_after_answer_input: uncertain_answer,
             expire_after_question: refuse_at == Some(1) && !switch_page,
+            save_question_on_input: missing_key,
             legacy_answer_binding,
             old_binding_producer: upgraded_binding.is_some(),
             edit_before_reader_input: upgraded_binding == Some(UpgradeEdit::AfterBaseline),
@@ -6388,7 +6400,8 @@ fn check_ordinary_submissions(
             let show_feedback = refuse && !switch_page;
             assert_eq!(
                 write_count,
-                usize::from(staged_question) + usize::from(show_feedback)
+                usize::from(staged_question) + usize::from(show_feedback),
+                "{case}"
             );
             if show_feedback && staged_question {
                 assert_eq!(written.borrow()[1], format!("\nA: {message}\n"));
