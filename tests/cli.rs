@@ -88,3 +88,28 @@ fn invalid_normal_config_fails_before_device_access_and_does_not_echo_keys() {
         assert!(!error.contains("/dev/input"));
     }
 }
+
+#[cfg(all(
+    target_os = "linux",
+    not(target_arch = "arm"),
+    feature = "development-rm1-observation"
+))]
+#[test]
+fn rm1_refusals_omit_backtraces_and_source_details() {
+    for (command, refusal) in [
+        ("--rm1-inspect-services", "RM1 platform unavailable"),
+        ("--rm1-preflight=0", "RM1 profile refused"),
+        ("--rm1-preflight=1", "RM1 profile refused"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_reader-buddy"))
+            .arg(command)
+            .env("RUST_LIB_BACKTRACE", "1")
+            .env("RUST_BACKTRACE", "1")
+            .env("RUST_LOG", "trace")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, format!("Error: {refusal}\n").as_bytes());
+    }
+}

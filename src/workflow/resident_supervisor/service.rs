@@ -347,9 +347,17 @@ fn bracket(
 }
 
 pub fn observe(unit: &str, deadline: Instant) -> Result<Snapshot> {
+    observe_with(unit, deadline, native_bus::observe)
+}
+
+fn observe_with(
+    unit: &str,
+    deadline: Instant,
+    read: impl FnOnce(&str, &[&'static str], Instant) -> Result<Vec<u8>>,
+) -> Result<Snapshot> {
     validate_unit(unit)?;
     let keys = STATE.iter().chain(POLICY).copied().collect::<Vec<_>>();
-    let bytes = native_bus::observe(unit, &keys, deadline)?;
+    let bytes = read(unit, &keys, deadline)?;
     Snapshot::parse(&bytes, unit)
 }
 

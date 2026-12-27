@@ -1,10 +1,13 @@
-//! Fixed RM2 vendor-pair admission. Read-only: never starts or stops a service.
+//! Fixed vendor-pair admission. Read-only: never starts or stops a service.
 //! Serialized baselines are historical evidence, not independent launch authority.
 use super::{baseline::ServiceBaseline, *};
 use crate::workflow::resident_supervisor::recovery::{
     resident_platform_current_for, verify_process, Pinned, RM2_QT_PLATFORM, RM2_RESIDENT_PLATFORM,
 };
 use std::path::Path;
+
+#[cfg(feature = "development-rm1-observation")]
+pub mod rm1;
 
 const UNIT: &str = "rm-sync.service";
 const EXE: &str = "/usr/bin/rm-sync";
