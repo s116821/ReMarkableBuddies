@@ -2408,6 +2408,7 @@ impl crate::LLMEngine for PageFirstModel {
                 usize::from(!display.writes.borrow().is_empty()),
                 "check the selected page once per heading input step"
             );
+            display.events.borrow_mut().push("heading handoff");
             progress()?;
             result = Some(self.execute());
         } else {
@@ -5138,6 +5139,20 @@ fn check_ordinary_submissions(
                 TitleSave::BeforeAnswer | TitleSave::DuringAnswer | TitleSave::NoWatch => {
                     result?;
                     assert_eq!(steps.get(), 2);
+                    if timing != TitleSave::NoWatch {
+                        let events = events.borrow();
+                        let handoff = events.iter().position(|e| *e == "heading handoff").unwrap();
+                        // This renderer uses one guarded step per write. If the
+                        // title saves late, the question and answer share a step.
+                        assert_eq!(
+                            events[handoff + 1..]
+                                .iter()
+                                .filter(|e| **e == "observe")
+                                .count(),
+                            writes.len() - 1,
+                            "one live selection per write after the heading: {events:?}"
+                        );
+                    }
                     assert_eq!(
                         writes.concat(),
                         format!("{heading}About: 24 / 6\nQ: {QUESTION}\n\nA: Four.\n")
