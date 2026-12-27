@@ -105,6 +105,10 @@ fn property(key: &str, value: OwnedVariant) -> Result<String> {
         "LoadState" | "ActiveState" | "SubState" | "ControlGroup" | "Type" | "KillMode"
         | "Restart" | "RestartMode" | "FragmentPath" | "OnSuccessJobMode" | "OnFailureJobMode"
         | "NotifyAccess" | "BusName" | "WorkingDirectory" | "User" | "Group" => decode(value),
+        #[cfg(feature = "development-rm1-observation")]
+        "FailureAction" | "SuccessAction" | "StartLimitAction" | "JobTimeoutAction" => {
+            decode(value)
+        }
         "NeedDaemonReload" | "Delegate" | "DefaultDependencies" | "SendSIGKILL" => {
             Ok(if decode::<bool>(value)? { "yes" } else { "no" }.into())
         }
@@ -272,6 +276,8 @@ mod tests {
             ("TimeoutStopUSec", Variant::U64(90_000_000), "1min 30s"),
             ("TimeoutStartUSec", Variant::U64(1_250_000), "1.250000s"),
             ("UMask", Variant::U32(0o22), "0022"),
+            #[cfg(feature = "development-rm1-observation")]
+            ("FailureAction", Variant::from("none"), "none"),
             (
                 "RestartForceExitStatus",
                 Variant::Structure(restart_status),
@@ -299,6 +305,8 @@ mod tests {
             ),
             ("User", Variant::from("root\nJob=")),
             ("User", Variant::from("root\r")),
+            #[cfg(feature = "development-rm1-observation")]
+            ("FailureAction", Variant::U32(0)),
         ] {
             let fields = HashMap::from([(key, value)]);
             assert!(selected(fields, &[key], &mut 0).is_err());
