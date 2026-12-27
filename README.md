@@ -28,6 +28,11 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 - **On-Device Rendering**: Displays question and answer directly on your reMarkable tablet
 - **Answer Page Detection**: Reopens a conversation by its notebook and page IDs. Standalone Reader uses a prepared blank page.
 
+**Before your first question in the combined preview**, check the
+[API key on the tablet](#reader-shows-my-question-but-no-answer). Reader
+requires web research by default. With only an environment key, it can
+read your handwriting and still fail to answer.
+
 ### Handwritten question marks
 
 On a source page, a handwritten `?` anywhere in your question marks the
@@ -48,11 +53,6 @@ See [the technical notes](docs/TECHNICAL.md#marked-questions-and-erasure).
 
 Use the signed resident installation or the stock notebook Reader preview
 described in [Firmware and installation](#installation).
-
-**Before your first question in the combined preview**, check the
-[API key on the tablet](#reader-shows-my-question-but-no-answer). Reader
-requires web research by default. With only an environment key, it can
-read your handwriting and still fail to answer.
 
 1. Start with a one-page portrait Blank notebook. Circle `24 / 6` and write “What is the answer to this?” beside it.
 2. Hold one finger in the **lower-right corner** for two seconds, then release once.
