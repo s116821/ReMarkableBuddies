@@ -2634,6 +2634,8 @@ pub(in crate::workflow) mod saved_reader {
         path: PathBuf,
         retry: bool,
         lost: bool,
+        follow_replacement: bool,
+        replacement_pending: bool,
     }
 
     impl SceneEvents {
@@ -2655,6 +2657,8 @@ pub(in crate::workflow) mod saved_reader {
                 path,
                 retry: false,
                 lost: false,
+                follow_replacement: false,
+                replacement_pending: false,
             })
         }
 
@@ -2672,25 +2676,34 @@ pub(in crate::workflow) mod saved_reader {
 
         fn drain(&mut self) -> Result<bool> {
             ensure!(!self.lost, "Reader save event continuity lost");
-            let saved = self.read_events();
-            self.lost = saved.is_err();
-            saved
+            let event = crate::device::stock_reader::drain_save_events(
+                &self.events,
+                |event| event.name.as_deref() == self.path.file_name(),
+                self.follow_replacement,
+            );
+            self.lost = event.is_err();
+            let event = event?;
+            if let Some(saved) = event {
+                self.replacement_pending = !saved;
+            }
+            Ok(event == Some(true))
         }
 
-        fn read_events(&self) -> Result<bool> {
-            crate::device::stock_reader::drain_saves(&self.events, |event| {
-                event.name.as_deref() == self.path.file_name()
-            })
+        fn strict_prewrite(&mut self) -> Result<()> {
+            self.follow_replacement = false;
+            ensure!(!self.replacement_pending, "Reader save scene was removed");
+            Ok(())
         }
 
         pub(in crate::workflow) fn ready(&mut self) -> Result<bool> {
             let saved = self.drain()?;
-            Ok(std::mem::take(&mut self.retry) || saved)
+            let retry = std::mem::take(&mut self.retry);
+            Ok(!self.replacement_pending && (retry || saved))
         }
 
         pub(in crate::workflow) fn stable(&mut self) -> Result<bool> {
             self.retry = self.drain()?;
-            Ok(!self.retry)
+            Ok(!self.replacement_pending && !self.retry)
         }
 
         pub(in crate::workflow) fn wait_for_save(
@@ -3172,6 +3185,7 @@ pub(in crate::workflow) mod saved_reader {
         }
 
         fn verify_prewrite(&mut self) -> Result<()> {
+            self.scene.strict_prewrite()?;
             let revision = self
                 .baseline
                 .as_deref()
@@ -3197,7 +3211,12 @@ pub(in crate::workflow) mod saved_reader {
         }
 
         fn check_prefix(&mut self, expected: &str) -> Result<bool> {
+            // This is a nonblocking read of the title we already submitted.
+            self.scene.follow_replacement = true;
             self.scene.drain()?;
+            if self.scene.replacement_pending {
+                return Ok(false);
+            }
             let snapshot = self.read_scene(SavedText::Exact(expected), SaveScope::CurrentVisit);
             Ok(self.scene.stable()? && snapshot?.is_some())
         }
@@ -3326,6 +3345,7 @@ pub(in crate::workflow) mod saved_reader {
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<(String, NativeText)> {
+            self.scene.follow_replacement = true;
             loop {
                 progress()?;
                 crate::workflow::resident_request::before(
@@ -3333,6 +3353,10 @@ pub(in crate::workflow) mod saved_reader {
                     "Conversation page save deadline expired",
                 )?;
                 self.scene.drain()?;
+                if self.scene.replacement_pending {
+                    self.scene.wait_for_save(deadline, progress)?;
+                    continue;
+                }
                 let snapshot = self.read_scene(expected, SaveScope::CurrentVisit);
                 if !self.scene.stable()? {
                     continue;
@@ -3350,6 +3374,7 @@ pub(in crate::workflow) mod saved_reader {
             expected: SavedText<'_>,
             scope: SaveScope,
         ) -> Result<Option<ReaderReplySave>> {
+            self.scene.follow_replacement = true;
             if !self.scene.ready()? {
                 return Ok(None);
             }
@@ -3737,6 +3762,40 @@ pub(in crate::workflow) mod saved_reader {
             assert!(events
                 .wait_for_save(Instant::now(), &mut || Ok(()))
                 .is_err());
+
+            let retired = notebook.join("old-target.rm");
+            let mut prewrite = SceneEvents::new(target.clone())?;
+            events.follow_replacement = true;
+            // Stock may retire the old entry before installing its replacement.
+            std::fs::rename(&target, &retired)?;
+            std::fs::write(&staged, b"same batch replacement")?;
+            std::fs::rename(&staged, &target)?;
+            assert!(
+                prewrite.ready().is_err(),
+                "prewrite must refuse a replaced target"
+            );
+            assert!(events.ready()?);
+            assert!(events.stable()?);
+
+            // A prior pending readback must not survive removal of its target.
+            std::fs::write(&target, b"updated scene")?;
+            assert!(!events.stable()?);
+            std::fs::remove_file(&target)?;
+            assert!(!events.ready()?);
+            assert!(!events.stable()?);
+            std::fs::write(&neighbor, b"unrelated replacement")?;
+            assert!(!events.ready()?);
+            assert!(!events.stable()?);
+            assert!(
+                events.strict_prewrite().is_err(),
+                "still missing after repeated checks"
+            );
+            events.follow_replacement = true;
+            std::fs::write(&staged, b"next batch replacement")?;
+            std::fs::rename(&staged, &target)?;
+            assert!(events.ready()?);
+            assert!(events.stable()?);
+            assert_eq!(std::fs::read(&target)?, b"next batch replacement");
 
             std::fs::rename(&notebook, root.join("other-notebook"))?;
             assert!(events

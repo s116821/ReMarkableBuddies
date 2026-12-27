@@ -2381,7 +2381,10 @@ impl crate::LLMEngine for PageFirstModel {
         if let Some(events) = &reading {
             assert!(!events.borrow().contains(&"progress requested"));
         }
-        if self.title_save.is_some() && self.first {
+        let resuming_blank = !self.first
+            && self.skip_question_display_while_away.is_some()
+            && step == usize::from(!self.writer_enabled);
+        if (self.title_save.is_some() && self.first) || resuming_blank {
             let writes = self.question_display.as_ref().unwrap().writes.clone();
             let mut submitted = false;
             handoff(&mut || {
@@ -2535,7 +2538,18 @@ impl crate::LLMEngine for PageFirstModel {
             }
         } else if let Some(display) = question_display {
             let writes = display.writes.borrow();
-            if interpreting {
+            if self.skip_question_display_while_away.is_some() {
+                // The resumed page saves every write immediately.
+                let title = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+                if interpreting {
+                    assert_eq!(writes.as_slice(), [title.as_str()]);
+                } else if answering {
+                    assert_eq!(writes.len(), 2);
+                    assert_eq!(writes[0], title);
+                    assert!(writes[1]
+                        .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
+                }
+            } else if interpreting {
                 assert!(
                     writes.is_empty(),
                     "do not present a question before interpreting it"
@@ -4743,7 +4757,7 @@ fn check_ordinary_submissions(
             rendered_text: Some(written.clone()),
             rendered_pages: (confirms_deletion_writes || insert_before_neighbor)
                 .then(|| rendered_pages.clone()),
-            stage_early_title: title_save.is_some() || reuse,
+            stage_early_title: title_save.is_some() || reuse || resume_unwritten,
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
@@ -5585,7 +5599,7 @@ fn check_ordinary_submissions(
                         .count(),
                     1
                 );
-                assert_eq!(written.borrow().len(), 2);
+                assert_eq!(written.borrow().len(), 3, "heading, question and answer");
                 assert!(!ledger.first_scene_output_available(&binding)?);
                 let after = ledger.inspect(conversation, false)?;
                 assert!(after
@@ -5625,7 +5639,7 @@ fn check_ordinary_submissions(
                         "{error:#}"
                     );
                     assert_eq!(steps.get(), model_calls);
-                    assert_eq!(written.borrow().len(), 2);
+                    assert_eq!(written.borrow().len(), 3);
                 }
                 Some(evidence_ids)
             } else {

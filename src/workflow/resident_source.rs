@@ -3038,7 +3038,8 @@ impl ResidentSourceOwner {
         };
         let feedback = if !continue_captured_reader || self.foreground_interrupted {
             None
-        } else if placement.newly_created && backend.can_stage_title(&placement.target) {
+        } else if initial_display && backend.can_stage_title(&placement.target) {
+            // A previously opened page can still be awaiting its first text.
             Some(RecognitionFeedback::Title)
         } else if from_distinct_source
             && !initial_display
@@ -3334,8 +3335,7 @@ impl ResidentSourceOwner {
                     // Only an acknowledged first heading can stand in for a
                     // question we never started typing. An uncertain edit cannot.
                     None => {
-                        opened.placement.newly_created
-                            && !opened.render_started
+                        !opened.render_started
                             && shown.typed
                                 == format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
                     }
@@ -4308,7 +4308,7 @@ impl ResidentSourceOwner {
             .is_some_and(|(placement, binding)| !matches_runtime(binding, &placement.runtime));
         #[cfg(feature = "installed-resident-output")]
         ensure!(
-            !reopened || bound_input,
+            !reopened || bound_input || (showing_title && self.opened_page_is_new()),
             "upgraded page requires a Reader exchange"
         );
         #[cfg(feature = "installed-resident-output")]
@@ -4408,7 +4408,7 @@ impl ResidentSourceOwner {
         };
         #[cfg(not(feature = "installed-resident-output"))]
         let initial_display = newly_created;
-        if text.is_empty() && !newly_created {
+        if text.is_empty() && !initial_display {
             return Ok(Outcome::ReusedWithoutWrite);
         }
         let target_ready = Instant::now();
