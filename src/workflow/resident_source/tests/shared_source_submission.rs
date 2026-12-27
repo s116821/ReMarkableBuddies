@@ -2858,6 +2858,9 @@ enum SubmissionFailure {
     },
     DepartAfterOpening,
     Provider(usize),
+    MissingResearchKey {
+        has_reference: bool,
+    },
     SupersededAnswer,
     SourceReadback(usize),
     UnclearSelection,
@@ -3610,8 +3613,29 @@ fn installed_reader_leaves_later_submit_current_when_its_answer_is_superseded() 
 
 #[test]
 fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -> Result<()> {
+    use SubmissionFailure::MissingResearchKey;
     check_ordinary_submissions(
         [
+            (
+                None,
+                Submission::Reader,
+                true,
+                false,
+                Some(MissingResearchKey {
+                    has_reference: false,
+                }),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(MissingResearchKey {
+                    has_reference: true,
+                }),
+                None,
+            ),
             (
                 None,
                 Submission::Reader,
@@ -4180,7 +4204,7 @@ fn check_ordinary_submissions(
         };
         let base =
             std::env::temp_dir().join(format!("open-before-model-{}", ConversationId::new_v4()));
-        let raw = serde_json::json!({
+        let mut raw = serde_json::json!({
             "paths": StorePaths {
                 data: base.join("data"),
                 cache: base.join("cache"),
@@ -4189,6 +4213,13 @@ fn check_ordinary_submissions(
             "research_policy": "disabled",
             "product_settings": { "reader_enabled": reader_enabled, "writer_enabled": writer_enabled }
         });
+        let missing_key = matches!(failure, Some(SubmissionFailure::MissingResearchKey { .. }));
+        if let Some(SubmissionFailure::MissingResearchKey { has_reference }) = failure {
+            raw["research_policy"] = "required".into();
+            if has_reference {
+                raw["model_credential"] = "absent_fixture_key".into();
+            }
+        }
         std::fs::create_dir(&base)?;
         let config_path = base.join("config.json");
         crate::storage::files::atomic(&config_path, &serde_json::to_vec(&raw)?)?;
@@ -5945,6 +5976,7 @@ fn check_ordinary_submissions(
             && (failure.is_none()
                 || confirms_deletion_writes
                 || upgraded_binding.is_some()
+                || missing_key
                 || matches!(failure, Some(SubmissionFailure::Provider(1))));
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
@@ -6026,6 +6058,16 @@ fn check_ordinary_submissions(
                 assert!(result.is_ok(), "{case}: {result:?}");
             }
             let (request, message) = match (switch_page, refuse_at) {
+                (false, None) if missing_key => {
+                    let error = result.as_ref().unwrap_err();
+                    assert!(error.is::<crate::config::researched_reader::ResearchKeyUnavailable>());
+                    assert!(!format!("{error:#}").contains("absent_fixture_key"));
+                    assert_eq!(steps.get(), 1, "recognition only");
+                    (
+                        Some(QUESTION),
+                        "I couldn't access the web research key. Check the API key in Manager.",
+                    )
+                }
                 (false, None) if unclear || missing_outline => {
                     assert_eq!(steps.get(), 1, "stop after shared routing");
                     if missing_outline {

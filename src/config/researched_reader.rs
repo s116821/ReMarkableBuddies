@@ -11,6 +11,17 @@ const ANSWER_ORIGIN: &str = "https://api.openai.com";
 const SEARCH_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 const SEARCH_MODEL: &str = "gpt-5.6-terra";
 
+/// Local setup failed before contacting the research service. Keep file names
+/// and the underlying read error out of the request failure.
+#[derive(Debug)]
+pub(crate) struct ResearchKeyUnavailable;
+
+impl std::fmt::Display for ResearchKeyUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("protected research key unavailable")
+    }
+}
+
 /// The host names the already qualified search model independently of the
 /// question and answer engine. No credential is read until Required needs it.
 pub(crate) struct OrdinarySearch<'a> {
@@ -43,7 +54,9 @@ impl OrdinarySearch<'_> {
             self.model == SEARCH_MODEL,
             "researched Reader search profile is unavailable"
         );
-        Selection::admit(config, Some(self.model))?.resolve()
+        Selection::admit(config, Some(self.model))?
+            .resolve()
+            .map_err(|_| anyhow::Error::msg(ResearchKeyUnavailable))
     }
 
     #[cfg(not(test))]
@@ -85,7 +98,7 @@ impl Selection {
         let name = config
             .model_credential
             .as_deref()
-            .context("researched Reader needs a protected model credential")?;
+            .context(ResearchKeyUnavailable)?;
         credential_name(name)?;
         // This validates shape only. Eligibility is deferred until independent
         // intent plus the frozen saved policy actually require web research.

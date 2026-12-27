@@ -332,6 +332,10 @@ impl<M: LLMEngine> Orchestrator<M> {
         let message =
             if !canceled && error.is::<crate::workflow::resident_output::ReaderTextUnavailable>() {
                 crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+            } else if !canceled
+                && error.is::<crate::config::researched_reader::ResearchKeyUnavailable>()
+            {
+                crate::conversation_feedback::RESEARCH_KEY_UNAVAILABLE
             } else {
                 describe(existing.unwrap_or(&fallback))?
                     .context("terminal Buddy feedback unavailable")?

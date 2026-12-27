@@ -7,6 +7,8 @@ const CANCELED_REQUEST: &str = "This request was canceled.";
 pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
     "I saved the answer, but couldn't display it on this page.";
 pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history.";
+pub(crate) const RESEARCH_KEY_UNAVAILABLE: &str =
+    "I couldn't access the web research key. Check the API key in Manager.";
 pub(crate) const MISSING_DRAFT: &str = "There is no saved draft to refine in this conversation.";
 pub(crate) const MISSING_MARK: &str = "I couldn't make a note from the saved selection.";
 const RETIRED_NOTEBOOK_NOTICE: &str =
@@ -149,6 +151,9 @@ pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
 // Previously saved notices keep their exact wording in history and backups.
 pub(crate) fn matches_saved_reason(turn: &Turn, reason: &AttemptReason) -> bool {
     turn.text.as_deref() == Some(describe_reason(reason, false).2)
+        || (*reason == AttemptReason::ProviderFailure
+            && turn.mode == Mode::Reader
+            && turn.text.as_deref() == Some(RESEARCH_KEY_UNAVAILABLE))
         || (*reason == AttemptReason::UnclearRequest
             && turn.text.as_deref() == Some("I couldn't tell what you wanted. Clarify your request on the source page and try again."))
 }
