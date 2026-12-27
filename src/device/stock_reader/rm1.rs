@@ -8,7 +8,7 @@ pub(in crate::device) fn observe_rm1_source(
     services: impl Fn() -> Result<()>,
 ) -> Result<()> {
     crate::device::require_rm1_profile()?;
-    input.require_quiet()?;
+    input.require_rm1_quiet()?;
     let proc = Path::new("/proc");
     let session = native_page::xochitl_session(proc)?;
     let notebook = Notebook {
@@ -26,7 +26,7 @@ pub(in crate::device) fn observe_rm1_source(
                 native_page::xochitl_session(proc)? == session,
                 "RM1 stock session changed"
             );
-            input.require_quiet()
+            input.require_rm1_quiet()
         },
         render,
     )

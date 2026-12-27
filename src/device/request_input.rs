@@ -317,6 +317,21 @@ impl RequestInput {
         Ok(())
     }
 
+    #[cfg(feature = "development-rm1-observation")]
+    pub(super) fn require_rm1_quiet(&mut self) -> Result<()> {
+        // Track every corner frame even for a snapshot. On release this preserves
+        // repeats already seen by either observer during the handoff.
+        self.observer.follow_reader(self.corner.clone());
+        self.require_quiet()?;
+        // The installed Reader tolerates a repeat. RM1 preparation must cancel
+        // even if a complete second tap was drained in a single poll.
+        if self.observer.take_reader_repeat() {
+            self.record_interruption(Interruption::ObservedAction);
+            anyhow::bail!("Extra corner contact during RM1 preparation");
+        }
+        Ok(())
+    }
+
     #[cfg(feature = "installed-resident-output")]
     pub(crate) fn integrity_lost(&self) -> bool {
         self.lost
@@ -444,7 +459,13 @@ mod tests {
     }
 
     fn released_reader_guard() -> RequestInput {
-        let mut prior = InputObserver::replay_corner_release(Duration::from_secs(2), vec![]);
+        release_reader(InputObserver::replay_corner_release(
+            Duration::from_secs(2),
+            vec![],
+        ))
+    }
+
+    fn release_reader(mut prior: InputObserver) -> RequestInput {
         let released = RequestInput::wait_released_with(
             &mut prior,
             TriggerCorner::LowerRight,
@@ -476,6 +497,39 @@ mod tests {
     }
 
     const CORNER_UP: [(u16, u16, i32); 3] = [(3, 57, -1), (1, 330, 0), (0, 0, 0)];
+
+    #[cfg(feature = "development-rm1-observation")]
+    #[test]
+    fn rm1_preparation_refuses_a_second_tap_drained_with_the_release() {
+        let mut prior = InputObserver::replay_corner_release(Duration::from_secs(2), vec![]);
+        let mut tap = corner_down(0, 8);
+        tap.extend(CORNER_UP);
+        prior.queue_request(true, tap);
+        let mut guard = release_reader(prior);
+        assert!(guard.require_rm1_quiet().is_err());
+        assert_eq!(guard.poll().unwrap(), InputProgress::Canceled);
+    }
+
+    #[cfg(feature = "development-rm1-observation")]
+    #[test]
+    fn rm1_preparation_refuses_held_and_completed_contacts_between_checks() {
+        for held in [false, true] {
+            let mut snapshot = RequestInput::replay(vec![]);
+            snapshot.corner = TriggerCorner::LowerRight;
+            for mut guard in [snapshot, released_reader_guard()] {
+                guard.require_rm1_quiet().unwrap();
+                guard.require_rm1_quiet().unwrap();
+                let mut touch = corner_down(0, 8);
+                if !held {
+                    touch.extend(CORNER_UP);
+                }
+                guard.observer.queue_request(true, touch);
+                assert!(guard.require_rm1_quiet().is_err());
+                assert!(guard.require_rm1_quiet().is_err());
+                assert!(!guard.integrity_lost());
+            }
+        }
+    }
 
     #[test]
     fn released_reader_ignores_short_and_held_corner_repeats() {
