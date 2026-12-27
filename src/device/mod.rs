@@ -23,6 +23,8 @@ pub mod pen;
 mod request_guard;
 #[cfg(target_os = "linux")]
 pub mod request_input;
+#[cfg(all(target_os = "linux", feature = "development-rm1-observation"))]
+pub mod rm1_preflight;
 pub mod screenshot;
 #[cfg(any(target_os = "linux", test))]
 mod status_readiness;

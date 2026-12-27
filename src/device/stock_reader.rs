@@ -27,6 +27,11 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "development-rm1-observation")]
+mod rm1;
+#[cfg(feature = "development-rm1-observation")]
+pub(super) use rm1::observe_rm1_source;
+
 const ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const SETTINGS: &str = "/home/root/.config/remarkable/xochitl.conf";
 const PDF_LIMIT: usize = 8 * 1024 * 1024;
@@ -312,6 +317,8 @@ pub(crate) fn drain_save_events(
 enum NotebookUse {
     PageGesture,
     TypedReply,
+    #[cfg(feature = "development-rm1-observation")]
+    Rm1Observation,
 }
 
 impl Notebook {
@@ -452,7 +459,7 @@ impl Notebook {
                 && (content["fileType"] == "notebook" || is_pdf),
             "Stock Reader requires an active notebook"
         );
-        if self.usage == NotebookUse::PageGesture {
+        if self.usage != NotebookUse::TypedReply {
             ensure!(
                 content["orientation"] == "portrait" && content["zoomMode"] == "bestFit",
                 "Stock Reader requires a portrait best-fit notebook page"
@@ -482,6 +489,10 @@ impl Notebook {
             .and_then(|row| row["template"]["value"].as_str())
             .filter(|stem| !stem.trim().is_empty() && stem.len() < 128)
             .context("Stock Reader requires an explicit notebook template")?;
+        #[cfg(feature = "development-rm1-observation")]
+        if self.usage == NotebookUse::Rm1Observation {
+            ensure!(template == "Blank", "RM1 preflight requires Blank paper");
+        }
         Ok((template.to_owned(), pdf))
     }
 

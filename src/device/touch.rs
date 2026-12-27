@@ -184,8 +184,10 @@ impl Touch {
     }
 
     #[cfg(feature = "development-input-diagnostics")]
-    pub fn diagnostic_native_point(&self, point: (i32, i32)) -> (i32, i32) {
-        self.virtual_to_input(point)
+    /// Geometry for the RM2-only offline gesture declaration. This has no
+    /// dependency on host detection and cannot create an input descriptor.
+    pub fn diagnostic_rm2_point(point: (i32, i32)) -> (i32, i32) {
+        Self::rm2_point(point)
     }
 
     fn output_tracking_id(&self) -> i32 {
@@ -480,24 +482,24 @@ impl Touch {
         }
     }
 
-    fn virtual_to_input(&self, (x, y): (i32, i32)) -> (i32, i32) {
-        // Swap and normalize the coordinates
-        let x_normalized = x as f32 / VIRTUAL_WIDTH as f32;
-        let y_normalized = y as f32 / VIRTUAL_HEIGHT as f32;
+    fn rm2_point((x, y): (i32, i32)) -> (i32, i32) {
+        let x = x as f32 / VIRTUAL_WIDTH as f32;
+        let y = y as f32 / VIRTUAL_HEIGHT as f32;
+        ((x * 1404.0) as i32, ((1.0 - y) * 1872.0) as i32)
+    }
 
+    fn virtual_to_input(&self, (x, y): (i32, i32)) -> (i32, i32) {
         match self.device_model {
             DeviceModel::RemarkablePaperPro => {
-                let x_input = (x_normalized * self.screen_width() as f32) as i32;
-                let y_input = (y_normalized * self.screen_height() as f32) as i32;
-                (x_input, y_input)
+                let x = x as f32 / VIRTUAL_WIDTH as f32;
+                let y = y as f32 / VIRTUAL_HEIGHT as f32;
+                (
+                    (x * self.screen_width() as f32) as i32,
+                    (y * self.screen_height() as f32) as i32,
+                )
             }
             DeviceModel::Remarkable1 | DeviceModel::Unknown => (0, 0),
-            DeviceModel::Remarkable2 => {
-                // RM2 coordinate transformation
-                let x_input = (x_normalized * self.screen_width() as f32) as i32;
-                let y_input = ((1.0 - y_normalized) * self.screen_height() as f32) as i32;
-                (x_input, y_input)
-            }
+            DeviceModel::Remarkable2 => Self::rm2_point((x, y)),
         }
     }
 
@@ -570,6 +572,12 @@ mod hold_tests {
             trigger_corner: TriggerCorner::LowerLeft,
         };
         assert_eq!(touch.native_point((110, 280)), (201, 1360));
+        #[cfg(feature = "development-input-diagnostics")]
+        for (x, native) in [(100, 182), (110, 201), (690, 1261), (700, 1279)] {
+            let declared = super::Touch::diagnostic_rm2_point((x, 512));
+            assert_eq!(declared, (native, 936));
+            assert_eq!(declared, touch.native_point((x, 512)));
+        }
     }
 
     #[cfg(all(target_os = "linux", feature = "development-input-diagnostics"))]

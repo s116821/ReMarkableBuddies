@@ -95,6 +95,14 @@ On a dedicated, idle reMarkable 1 running 3.29.1.0, use the ARMv7 development ex
 - `observe_input 30` listens for 30 seconds. After the ready message, hold the lower-right corner with one finger for two seconds, then release. Expect one `Reader` decision after release. Verify that a short tap and a second finger do not trigger Reader. The observer inverts both axes on the 32-slot touch controller. It rejects the optional modifier probe on this model.
 - Keep captured pages private and remove temporary files after verification. A matching image or saved page number cannot establish the foreground page, refresh completion or permission to edit. Generic touch, pen and keyboard emission and installed Reader activation remain unavailable for this profile.
 
+For the actual Reader input handoff and saved notebook renderer, build the ARMv7 `reader-buddy` binary with the explicit `development-rm1-observation` feature. This is a development-only command. Keep other Reader processes stopped during a supervised check.
+
+1. Open a disposable portrait notebook at best fit on Blank paper with saved ink. Use `reader-buddy --rm1-preflight 0` to check an idle snapshot. A successful report names the trigger `snapshot`.
+2. Run `reader-buddy --rm1-preflight 30` and wait for `rm1-reader-ready` on standard error. Hold the lower-right corner for at least two seconds and lift. A successful report names the trigger `reader-release`.
+3. In a separate run, let the wait expire without touching the tablet. Expect an unsuccessful exit with no observation on standard output. The wait budget covers the gesture and handoff. Rendering follows the release.
+
+Both modes check the selected saved scene around an in-memory render. They emit no source text, document identity or image. Neither report establishes foreground view, visual completion or a successful model turn.
+
 ### Screenshot Capture on reMarkable 2 and Paper Pro
 
 - Finds `xochitl` process PID
