@@ -1114,7 +1114,7 @@ impl NativeOutputBackend {
         ledger: &Ledger,
         conversation: Uuid,
         facts: &ReaderFacts,
-        new: bool,
+        may_create: bool,
         evidence: NewPageEvidence<'_>,
     ) -> Result<DisplayFormat> {
         ensure!(self.original.is_some(), "development original absent");
@@ -1133,7 +1133,10 @@ impl NativeOutputBackend {
             let receipt = binding.receipt();
             return Ok(installed_display.for_receipt(receipt));
         }
-        ensure!(new, "Existing page lacks a matching conversation binding");
+        ensure!(
+            may_create,
+            "Existing page lacks a matching conversation binding"
+        );
         let (receipt, first_scene) = self.binding_receipt(conversation, facts, evidence)?;
         let display = installed_display.for_receipt(&receipt);
         ledger.bind(
@@ -2274,11 +2277,14 @@ impl ResidentOutputBackend for NativeOutputBackend {
         progress()?;
         self.pin.current()?;
         ensure!(Instant::now() < end, "renderer expired");
+        // A first notebook scene is already bound, even while still blank.
+        // Never recreate a lost binding while setting up its heading.
+        let may_create = new && self.first_notebook.is_none();
         let display = self.bind(
             ledger,
             conversation,
             target,
-            new,
+            may_create,
             NewPageEvidence::Saved {
                 allow_unwritten: false,
             },
