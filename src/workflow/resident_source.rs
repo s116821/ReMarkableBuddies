@@ -3097,9 +3097,9 @@ impl ResidentSourceOwner {
         } else {
             None
         };
-        // Only a reused heading can use the current peer for one last,
-        // nonblocking display request after the provider starts.
-        if !matches!(feedback, Some(RecognitionFeedback::ReusedHeading)) {
+        // The immediate heading or progress label can use the opening peer.
+        // The heading still checks the live target before any keyboard input.
+        if feedback.is_none() {
             self.retire_capture_peer();
         }
         self.opened_output = Some(OpenedOutput {
@@ -3142,7 +3142,7 @@ impl ResidentSourceOwner {
             None => return Ok(()),
         }
         let binding = opened.association.clone();
-        if let Err(error) = self.render_answer(
+        let submitted = self.render_answer(
             health,
             backend,
             ledger,
@@ -3150,7 +3150,11 @@ impl ResidentSourceOwner {
             super::resident_output::ResidentOutputText::Plain(""),
             Some(&binding),
             &mut || Ok(()),
-        ) {
+        );
+        // Recognition can outlast the editor's idle connection. Reconnect
+        // for the next write, never replay the heading or the page insertion.
+        self.retire_capture_peer();
+        if let Err(error) = submitted {
             if self.fatal || health.failed() || self.canceled {
                 return Err(error);
             }
@@ -3167,11 +3171,7 @@ impl ResidentSourceOwner {
         let Some(opened) = &mut self.opened_output else {
             return;
         };
-        if matches!(
-            opened.recognition_feedback,
-            Some(RecognitionFeedback::ReusedHeading)
-        ) {
-            opened.recognition_feedback = None;
+        if opened.recognition_feedback.take().is_some() {
             // Even a skipped display must leave the next write on a fresh peer.
             self.pending_label = false;
             self.retire_capture_peer();

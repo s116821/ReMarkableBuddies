@@ -2398,6 +2398,8 @@ impl crate::LLMEngine for PageFirstModel {
                 Ok(())
             })?;
             assert!(submitted);
+            // Reuse the opening connection for the heading alone.
+            assert!(!display.events.borrow()[before..].contains(&"reconnect"));
             // The fixture writes a heading in one guarded step. A missing
             // save watch skips it entirely. Neither needs setup observations.
             assert_eq!(
@@ -5222,6 +5224,12 @@ fn check_ordinary_submissions(
                     if timing != TitleSave::NoWatch {
                         let events = events.borrow();
                         let handoff = events.iter().position(|e| *e == "heading handoff").unwrap();
+                        let next = &events[handoff + 1..];
+                        assert_eq!(
+                            next.iter().find(|e| matches!(**e, "reconnect" | "observe")),
+                            Some(&"reconnect"),
+                            "fresh connection after the heading: {events:?}"
+                        );
                         // This renderer uses one guarded step per write. If the
                         // title saves late, the question and answer share a step.
                         assert_eq!(
