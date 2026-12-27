@@ -1394,6 +1394,14 @@ impl PageBackend for StockTypedPage<'_> {
 }
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
+    fn cleared_page(&self) -> Option<&PageState> {
+        self.state
+            .content
+            .exchanges
+            .is_empty()
+            .then_some(&self.state)
+    }
+
     fn defer_reader_feedback(
         &mut self,
         binding: &HistoricalPageAssociation,
