@@ -12,7 +12,9 @@ use crate::{
     storage::Uuid,
     workflow::{
         conversation_dispatch::{AcceptedTyped, TypedReplyDelivery},
-        orchestrator::stock_reader::{exchange::LiveExchange, revisit, StockTypedBaseline},
+        orchestrator::stock_reader::{
+            exchange::LiveExchange, revisit, stock_question_fits, StockTypedBaseline,
+        },
         resident_output::ReplyKeyboard,
         Workflow,
     },
@@ -236,6 +238,28 @@ impl DraftInput {
             "Editor did not confirm the clear"
         );
         Ok(())
+    }
+
+    fn stage_offer(
+        &mut self,
+        draft: OperationId,
+        text: String,
+        input: RequestInput,
+    ) -> Result<bool> {
+        // Return can capture more than the stock writer can echo. An offer
+        // also interrupts an active reply, so check before taking the baseline.
+        if text.contains(['\x08', '\x1b']) || !stock_question_fits(false, &text) {
+            log::warn!("Buddy kept the draft because the keyboard cannot reproduce it");
+            return Ok(false);
+        }
+        self.offer = Some(Offer {
+            armed: self.baseline.take().context("Missing editor baseline")?,
+            draft,
+            text,
+            input,
+            retained: None,
+        });
+        Ok(true)
     }
 
     pub(super) fn delivered(&mut self, baseline: Option<StockTypedBaseline>) {
@@ -650,6 +674,18 @@ impl ResidentSourceOwner {
             };
             #[cfg(test)]
             if let Some(probe) = &mut self.editor.scripted_followup {
+                if let Some(text) = probe.unsupported.take() {
+                    probe.events.borrow_mut().push("unsupported draft offered");
+                    let input = RequestInput::scripted(vec![Ok(vec![])]);
+                    return self.receive_offer(
+                        input,
+                        Some(Reply::DraftSubmitted {
+                            draft: operation(),
+                            revision: 1,
+                            text: text.into(),
+                        }),
+                    );
+                }
                 let (peer, reply) = crate::workflow::resident_client::DraftExchange::start(
                     &Ledger::new(self.store.clone()),
                     binding,
@@ -721,18 +757,13 @@ impl ResidentSourceOwner {
                     self.editor.visit_pending = true;
                     return Ok(false);
                 }
-                self.editor.offer = Some(Offer {
-                    armed: self
-                        .editor
-                        .baseline
-                        .take()
-                        .context("Missing editor baseline")?,
-                    draft,
-                    text,
-                    input,
-                    retained: None,
-                });
-                Ok(true)
+                let accepted = self.editor.stage_offer(draft, text, input)?;
+                if !accepted {
+                    // Close only this wait. A fresh Return can use the same
+                    // verified page after the user edits the untouched draft.
+                    self.retire_subscription();
+                }
+                Ok(accepted)
             }
             Some(Reply::Rejected(_)) => {
                 self.refuse_subscription();
@@ -782,10 +813,12 @@ impl ResidentSourceOwner {
             return Ok(());
         };
         let binding_revision = opened.association.binding_revision();
-        if self.editor.subscription.is_none() {
-            if generated_root.is_some() {
-                return Ok(());
-            }
+        if self.editor.subscription.is_none() && generated_root.is_some() {
+            return Ok(());
+        }
+        // A declined draft retires its wait, but the saved question is
+        // already armed. Only the first wait needs the original save.
+        if self.editor.subscription.is_none() && self.editor.baseline.is_none() {
             let Some(save) = opened
                 .prefix
                 .as_mut()
@@ -1171,7 +1204,7 @@ impl Workflow {
             return Ok(());
         };
         let (policy, _) = selected.first_output_admission()?;
-        if owner.editor.subscription.is_none() {
+        if owner.editor.subscription.is_none() && owner.editor.baseline.is_none() {
             let Some(baseline) = save.baseline.take() else {
                 return Ok(());
             };
@@ -1375,6 +1408,27 @@ pub(in crate::workflow) fn check_typed_listener(
     let mut listener = Subscription::WaitingForSave(offered);
     assert!(listener.confirm(Some(saved)));
     assert!(matches!(listener, Subscription::VerifiedEarly));
+
+    // The same verified Local or Shared page can accept an edited draft.
+    let mut editor = DraftInput::default();
+    editor.stage(Some(saved.clone()));
+    let submit = |editor: &mut DraftInput, text: &str| {
+        editor.stage_offer(operation(), text.to_owned(), RequestInput::scripted(vec![]))
+    };
+    let longest = "a".repeat(crate::device::keyboard::STOCK_TEXT_LIMIT - "Q: \n".len());
+    for text in [
+        "don’t look online",
+        "24 ÷ 6",
+        "a\x08b",
+        "a\x1bb",
+        &format!("{longest}b"),
+    ] {
+        assert!(!submit(&mut editor, text)?);
+        assert!(editor.offer.is_none());
+        assert_eq!(editor.baseline.as_ref().unwrap().subscription()?, expected);
+    }
+    assert!(submit(&mut editor, &longest)?);
+    assert_eq!(editor.offer.unwrap().text, longest);
     Ok(())
 }
 

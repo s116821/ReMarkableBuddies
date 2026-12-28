@@ -2434,6 +2434,9 @@ impl crate::LLMEngine for PageFirstModel {
             }
         }
         if step == 1 && self.submit_during_answer {
+            // The first Return cannot be echoed. The edited draft may
+            // interrupt generation only after the next explicit Return.
+            progress()?;
             progress()?;
         }
         // Fault the next read after the model handoff releases Store locks.
@@ -4773,6 +4776,7 @@ fn check_ordinary_submissions(
         if let Some(SubmissionFailure::SupersededAnswer { after_commit }) = failure {
             owner.editor.enable_shortcut_fixture();
             owner.editor.scripted_followup = Some(Followup {
+                unsupported: Some("multiply by ×2"),
                 text: "double that",
                 after_commit,
                 queued: None,
@@ -5169,6 +5173,7 @@ fn check_ordinary_submissions(
                     .count(),
                 1
             );
+            assert!(events.borrow().contains(&"unsupported draft offered"));
             assert!(!events.borrow().contains(&"session closed after offer"));
             let peer = owner
                 .editor

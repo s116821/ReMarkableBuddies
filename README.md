@@ -79,6 +79,11 @@ enabled, **Type below · Return to send** can appear beside the title when
 the input is empty and there’s room. Type on the line below the title.
 The hint can disappear as soon as you tap the field or start typing.
 
+**If Return leaves your draft in place**, check its length and punctuation.
+The preview can repeat up to 508 characters of your question on the page.
+Try a shorter message or replace curly quotes with straight ones, then press
+Return again. Buddy keeps the original draft for you to edit.
+
 **Correct a misreading.** If Buddy reads the divisor as 8, send “I wrote
 24 divided by 6” as a new message. The original exchange stays below it.
 Editing the old question sends nothing. A follow-up alone does not save a
