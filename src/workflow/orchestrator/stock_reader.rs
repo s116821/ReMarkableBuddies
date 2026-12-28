@@ -1513,19 +1513,21 @@ fn keep_unwritten_stock_answer<T>(
     }
 }
 
-fn stock_question_notice(new: bool, question: &str) -> Option<String> {
+pub(in crate::workflow) fn stock_question_fits(new: bool, question: &str) -> bool {
     let prefix = stock_page_text(
         new,
         &crate::workflow::resident_output::format_question(question),
     );
-    (prefix.chars().count() > KEYBOARD_MAX_CHARACTERS || !Keyboard::rm2_maps_text(&prefix)).then(
-        || {
-            format!(
-                "A: {}\n",
-                crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
-            )
-        },
-    )
+    prefix.chars().count() <= KEYBOARD_MAX_CHARACTERS && Keyboard::rm2_maps_text(&prefix)
+}
+
+fn stock_question_notice(new: bool, question: &str) -> Option<String> {
+    (!stock_question_fits(new, question)).then(|| {
+        format!(
+            "A: {}\n",
+            crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+        )
+    })
 }
 
 fn stock_answer_tail(answer: &str, supports: impl FnOnce(&str) -> bool) -> (String, bool) {
