@@ -207,11 +207,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             let submit = |call: &mut dyn FnMut() -> Result<()>| {
                 check()?;
                 call()?;
-                // Start the owned transport worker before optional feedback.
                 if interpret_reader {
-                    workflow
-                        .borrow_mut()
-                        .show_recognition_feedback(&self.ledger)?;
+                    workflow.borrow_mut().show_reused_progress();
                 }
                 Ok(())
             };

@@ -665,15 +665,12 @@ impl Workflow {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    fn show_recognition_feedback(&mut self, ledger: &crate::conversation::Ledger) -> Result<()> {
-        if let (Some(owner), Some(health), Some(backend)) = (
-            self.resident_source.as_mut(),
-            self.service_health.as_mut(),
-            self.device.resident_output_backend(),
-        ) {
-            owner.show_recognition_feedback(health, backend, ledger)?;
+    fn show_reused_progress(&mut self) {
+        if let (Some(owner), Some(health)) =
+            (self.resident_source.as_mut(), self.service_health.as_mut())
+        {
+            owner.show_reused_progress(health);
         }
-        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
