@@ -495,6 +495,45 @@ struct DisplayedReaderPrefix {
 
 #[cfg(feature = "installed-resident-output")]
 impl DisplayedReaderPrefix {
+    /// The save watch verified exactly this addition to its original scene.
+    /// The editor must still match both sides, including any older exchanges.
+    fn answer_edit(
+        &self,
+        page: remarkable_open_sdk::PageKey,
+        text: &str,
+    ) -> Result<Option<remarkable_open_sdk::native_adapter::TextInsertion>> {
+        ensure!(
+            text.chars().count() <= super::resident_output::development::KEYBOARD_MAX_CHARACTERS
+                && !text.contains('\0'),
+            super::resident_output::ReaderTextUnavailable
+        );
+        let previous = self.watch.prior_transcript();
+        // Above the SDK's full-span byte limit, retain the ordinary typing
+        // path. This choice is final before any input is claimed.
+        if previous.as_ref().map_or(0, String::len) + self.typed.len() + text.len() > 60_000 {
+            return Ok(None);
+        }
+        let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+        let (before, after) = match previous {
+            Some(previous) => {
+                let history = previous
+                    .strip_prefix(&heading)
+                    .context("Reader heading changed")?;
+                (heading + &self.typed, history.to_owned())
+            }
+            None => {
+                ensure!(self.typed.starts_with(&heading), "Reader heading absent");
+                (self.typed.clone(), String::new())
+            }
+        };
+        Ok(Some(remarkable_open_sdk::native_adapter::TextInsertion {
+            page,
+            before,
+            after,
+            text: text.to_owned(),
+        }))
+    }
+
     fn saved_revision(&self) -> Option<&str> {
         let saved = self.prewrite.as_ref().ok()?.as_ref()?;
         saved.observation.content_revision.as_deref()
@@ -4463,6 +4502,27 @@ impl ResidentSourceOwner {
             (Some(_), _) => anyhow::bail!("Buddy already displayed a question for this request"),
         };
         let mut verified_binding = None;
+        #[cfg(feature = "installed-resident-output")]
+        let edit = match (&self.opened_output, output) {
+            (Some(page), ResidentOutputText::Plain(tail))
+                if bound_answer
+                    && question_on_page.is_some()
+                    && self.installed_output_selected()
+                    && page.association.receipt().source.evidence_procedure
+                        == super::resident_output::development::UNIFIED_BINDING_PROCEDURE
+                    && backend.supports_answer_insertion(&page.placement.runtime) =>
+            {
+                page.prefix
+                    .as_ref()
+                    .context("Reader question prefix absent")?
+                    .answer_edit(page.placement.target.page(), tail)?
+            }
+            _ => None,
+        };
+        #[cfg(feature = "installed-resident-output")]
+        let using_editor = edit.is_some();
+        #[cfg(not(feature = "installed-resident-output"))]
+        let using_editor = false;
         let PlacedOutput {
             target,
             runtime,
@@ -4497,7 +4557,9 @@ impl ResidentSourceOwner {
             #[cfg(not(feature = "installed-resident-output"))]
             let new_page = placement.newly_created && !append;
             if bound_reply {
-                if !backend.supports_bound_reader_text(binding.receipt(), output, new_page)? {
+                if !using_editor
+                    && !backend.supports_bound_reader_text(binding.receipt(), output, new_page)?
+                {
                     if retained_root.is_some() {
                         return Ok(Outcome::Unavailable);
                     }
@@ -4787,6 +4849,15 @@ impl ResidentSourceOwner {
             },
         };
         let render_started = Instant::now();
+        #[cfg(feature = "installed-resident-output")]
+        let _typed = if let Some(edit) = edit {
+            let inserted = edit.text.clone();
+            renderer.insert_answer(conversation, edit, &mut lease)?;
+            Some(inserted)
+        } else {
+            renderer.render_output(output, &mut lease)?
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
         let _typed = renderer.render_output(output, &mut lease)?;
         let render_finished = Instant::now();
         log::info!(
@@ -4906,6 +4977,22 @@ pub struct DevelopmentTargetLease<'a> {
     reply_save: ReplySavePhase,
 }
 impl DevelopmentTargetLease<'_> {
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn insert_local_answer(
+        &mut self,
+        conversation: crate::storage::Uuid,
+        insertion: remarkable_open_sdk::native_adapter::TextInsertion,
+    ) -> Result<()> {
+        ensure!(
+            !self.selected_target
+                && matches!(self.reply_save, ReplySavePhase::Typing)
+                && self.owner.displayed_reader_question().is_some(),
+            "Local Reader insertion needs the original question"
+        );
+        self.observe_render_target()?;
+        self.insert_editor_text(conversation, insertion)
+    }
+
     /// Reuse the editor connection from target observation. Claim the effect
     /// after journaling, just before the guarded Qt edit.
     #[cfg(feature = "installed-resident-output")]
@@ -4914,18 +5001,24 @@ impl DevelopmentTargetLease<'_> {
         conversation: crate::storage::Uuid,
         insertion: remarkable_open_sdk::native_adapter::TextInsertion,
     ) -> Result<()> {
+        ensure!(self.selected_target, "Shared Reader target absent");
+        self.insert_editor_text(conversation, insertion)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn insert_editor_text(
+        &mut self,
+        conversation: crate::storage::Uuid,
+        insertion: remarkable_open_sdk::native_adapter::TextInsertion,
+    ) -> Result<()> {
         ensure!(
-            self.selected_target
-                && self.steps == 0
+            self.steps == 0
                 && insertion.page == self.target.page()
                 && editor::matches_preview(&self.runtime),
-            "Shared Reader insertion requires the selected editor"
+            "Reader insertion requires the selected editor"
         );
         self.current()?;
-        let before = self
-            .before_input
-            .take()
-            .context("Shared Reader claim absent")?;
+        let before = self.before_input.take().context("Reader claim absent")?;
         let end = self.end;
         let input = self.owner.input.as_mut().context("Reader input absent")?;
         let session = self
@@ -4933,7 +5026,7 @@ impl DevelopmentTargetLease<'_> {
             .session
             .as_mut()
             .and_then(|s| s.editor())
-            .context("Shared Reader editor absent")?;
+            .context("Reader editor absent")?;
         self.steps += 1;
         let result = session.with_editor(self.health, false, |client, deadline, progress| {
             client.insert_text_with_progress(
@@ -4950,8 +5043,11 @@ impl DevelopmentTargetLease<'_> {
         })?;
         match result {
             Reply::TextInserted => {}
+            Reply::Rejected(_) if !self.selected_target => {
+                anyhow::bail!("Local Reader edit refused")
+            }
             Reply::Rejected(_) => return Err(super::resident_output::ReaderTextUnavailable.into()),
-            _ => anyhow::bail!("Shared Reader insertion unconfirmed"),
+            _ => anyhow::bail!("Reader insertion unconfirmed"),
         }
         let closing = self.current();
         self.after_text_release(closing)
@@ -4990,13 +5086,7 @@ impl DevelopmentTargetLease<'_> {
         );
         admitted_progress(self.end, || self.owner.progress(self.health))
     }
-    /// At most512 semantic lower effects in ONE original90s operation; a failed
-    /// step remains consumed and no replacement/retry token can be issued.
-    pub fn step(
-        &mut self,
-        action: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
-    ) -> Result<()> {
-        ensure!(self.steps < 512, "development render step bound");
+    fn observe_render_target(&mut self) -> Result<()> {
         self.current()?;
         let observed = self.owner.output_observe(self.health, self.end)?;
         #[cfg(feature = "installed-resident-output")]
@@ -5013,6 +5103,17 @@ impl DevelopmentTargetLease<'_> {
                 opened.render_started = true;
             }
         }
+        Ok(())
+    }
+
+    /// At most512 semantic lower effects in ONE original90s operation; a failed
+    /// step remains consumed and no replacement/retry token can be issued.
+    pub fn step(
+        &mut self,
+        action: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.steps < 512, "development render step bound");
+        self.observe_render_target()?;
         if let Some(check) = self.before_input.as_mut() {
             check()?;
             self.current()?;
@@ -7274,6 +7375,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
+        editor_answer: bool,
+        #[cfg(feature = "installed-resident-output")]
         reader_switch: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         saved_reader_procedure: Option<&'static str>,
@@ -8302,6 +8405,10 @@ pub(crate) mod tests {
             Ok(!self.refuse_new_reader_text)
         }
         #[cfg(feature = "installed-resident-output")]
+        fn supports_answer_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
+            self.editor_answer
+        }
+        #[cfg(feature = "installed-resident-output")]
         fn supports_bound_reader_text(
             &self,
             binding: &crate::conversation::BindingReceipt,
@@ -8607,6 +8714,7 @@ pub(crate) mod tests {
                         fail_after_answer_input: self.fail_after_answer_input,
                         expire_after_question: self.expire_after_question,
                         question_scene: self.save_question_on_input.then(|| scene.clone()),
+                        editor_scene: self.editor_answer.then(|| scene.clone()),
                         fail_title_input: self.fail_title_input,
                         edit_at_release: self.saved_reader_procedure
                             == Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
