@@ -5045,6 +5045,7 @@ pub(crate) mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     pub(super) struct Followup {
+        pub unsupported: Option<&'static str>,
         pub text: &'static str,
         pub after_commit: bool,
         pub queued: Option<remarkable_open_sdk::native_adapter::Reply>,

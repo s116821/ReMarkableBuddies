@@ -674,6 +674,18 @@ impl ResidentSourceOwner {
             };
             #[cfg(test)]
             if let Some(probe) = &mut self.editor.scripted_followup {
+                if let Some(text) = probe.unsupported.take() {
+                    probe.events.borrow_mut().push("unsupported draft offered");
+                    let input = RequestInput::scripted(vec![Ok(vec![])]);
+                    return self.receive_offer(
+                        input,
+                        Some(Reply::DraftSubmitted {
+                            draft: operation(),
+                            revision: 1,
+                            text: text.into(),
+                        }),
+                    );
+                }
                 let (peer, reply) = crate::workflow::resident_client::DraftExchange::start(
                     &Ledger::new(self.store.clone()),
                     binding,
@@ -801,10 +813,12 @@ impl ResidentSourceOwner {
             return Ok(());
         };
         let binding_revision = opened.association.binding_revision();
-        if self.editor.subscription.is_none() {
-            if generated_root.is_some() {
-                return Ok(());
-            }
+        if self.editor.subscription.is_none() && generated_root.is_some() {
+            return Ok(());
+        }
+        // A declined draft retires its wait, but the saved question is
+        // already armed. Only the first wait needs the original save.
+        if self.editor.subscription.is_none() && self.editor.baseline.is_none() {
             let Some(save) = opened
                 .prefix
                 .as_mut()
@@ -1190,7 +1204,7 @@ impl Workflow {
             return Ok(());
         };
         let (policy, _) = selected.first_output_admission()?;
-        if owner.editor.subscription.is_none() {
+        if owner.editor.subscription.is_none() && owner.editor.baseline.is_none() {
             let Some(baseline) = save.baseline.take() else {
                 return Ok(());
             };
