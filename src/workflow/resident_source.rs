@@ -417,19 +417,13 @@ struct PlacedOutput {
     selected_neighbor: Option<Box<crate::conversation::HistoricalPageAssociation>>,
 }
 
-#[cfg(feature = "installed-resident-output")]
-enum RecognitionFeedback {
-    Title,
-    ReusedHeading,
-}
-
 // A request-local binding to the page already opened, never a live write lease.
 #[cfg(feature = "installed-resident-output")]
 struct OpenedOutput {
     placement: PlacedOutput,
     association: crate::conversation::HistoricalPageAssociation,
     initial_display: bool,
-    recognition_feedback: Option<RecognitionFeedback>,
+    reuse_progress: bool,
     request_deadline: Instant,
     render_started: bool,
     answer_retained: bool,
@@ -3081,32 +3075,25 @@ impl ResidentSourceOwner {
         } else {
             None
         };
-        let feedback = if !continue_captured_reader || self.foreground_interrupted {
-            None
-        } else if initial_display && backend.can_stage_title(&placement.target) {
-            // A previously opened page can still be awaiting its first text.
-            Some(RecognitionFeedback::Title)
-        } else if from_distinct_source
+        let feedback = continue_captured_reader && !self.foreground_interrupted;
+        // A previously opened page can still be awaiting its first text.
+        let title = (feedback && initial_display && backend.can_stage_title(&placement.target))
+            .then(|| (*binding).clone());
+        let reuse_progress = feedback
+            && from_distinct_source
             && !initial_display
             && self
                 .session
                 .as_ref()
-                .is_some_and(|s| s.supports_editor_order())
-        {
-            Some(RecognitionFeedback::ReusedHeading)
-        } else {
-            None
-        };
-        // The immediate heading or progress label can use the opening peer.
-        // The heading still checks the live target before any keyboard input.
-        if feedback.is_none() {
+                .is_some_and(|s| s.supports_editor_order());
+        if title.is_none() && !reuse_progress {
             self.retire_capture_peer();
         }
         self.opened_output = Some(OpenedOutput {
             placement,
             association: *binding,
             initial_display,
-            recognition_feedback: feedback,
+            reuse_progress,
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
@@ -3115,33 +3102,12 @@ impl ResidentSourceOwner {
             reopened_watch,
         });
         log::info!("Buddy conversation page observed before model submission");
-        Ok(())
-    }
-
-    #[cfg(feature = "installed-resident-output")]
-    pub(super) fn show_recognition_feedback(
-        &mut self,
-        health: &mut ServiceHealth,
-        backend: &mut dyn super::resident_output::ResidentOutputBackend,
-        ledger: &crate::conversation::Ledger,
-    ) -> Result<()> {
-        let Some(opened) = &mut self.opened_output else {
+        let Some(binding) = title else {
             return Ok(());
         };
-        if self.foreground_interrupted {
-            return Ok(());
-        }
-        match opened.recognition_feedback {
-            Some(RecognitionFeedback::ReusedHeading) => {
-                let page = opened.placement.target.page();
-                let deadline = opened.request_deadline;
-                self.offer_reader_progress(health, page, deadline);
-                return Ok(());
-            }
-            Some(RecognitionFeedback::Title) => opened.recognition_feedback = None,
-            None => return Ok(()),
-        }
-        let binding = opened.association.clone();
+        // Use the opening connection now, before preparing the recognition
+        // request. The first append checks the save, so dispatch needn't wait.
+        let _timing = crate::measurement::Span::new("resident.opening_heading");
         let submitted = self.render_answer(
             health,
             backend,
@@ -3167,11 +3133,24 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn show_reused_progress(&mut self, health: &mut ServiceHealth) {
+        if let Some(opened) = &self.opened_output {
+            if opened.reuse_progress && !self.foreground_interrupted {
+                self.offer_reader_progress(
+                    health,
+                    opened.placement.target.page(),
+                    opened.request_deadline,
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn finish_recognition_feedback(&mut self) {
         let Some(opened) = &mut self.opened_output else {
             return;
         };
-        if opened.recognition_feedback.take().is_some() {
+        if std::mem::take(&mut opened.reuse_progress) {
             // Even a skipped display must leave the next write on a fresh peer.
             self.pending_label = false;
             self.retire_capture_peer();
@@ -7244,7 +7223,7 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
         #[cfg(feature = "installed-resident-output")]
-        stage_early_title: bool,
+        title_events: Option<Events>,
         #[cfg(feature = "installed-resident-output")]
         unavailable_title_watch: Cell<bool>,
         #[cfg(feature = "installed-resident-output")]
@@ -8062,7 +8041,11 @@ pub(crate) mod tests {
         }
         #[cfg(feature = "installed-resident-output")]
         fn can_stage_title(&self, _: &ReaderFacts) -> bool {
-            self.stage_early_title
+            if let Some(events) = &self.title_events {
+                events.borrow_mut().push("title admitted");
+                return true;
+            }
+            false
         }
 
         #[cfg(feature = "installed-resident-output")]

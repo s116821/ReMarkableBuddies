@@ -721,11 +721,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             progress()?;
             source.require_current(&mut workflow.borrow_mut())?;
             prepared.with_current(store, call)?;
-            // Optional presentation starts after the worker launches and Store admission releases.
+            // Offer the reused page's progress label after releasing Store admission.
             if !verification {
-                workflow
-                    .borrow_mut()
-                    .show_recognition_feedback(&self.ledger)?;
+                workflow.borrow_mut().show_reused_progress();
             }
             Ok(())
         };

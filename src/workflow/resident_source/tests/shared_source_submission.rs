@@ -2359,6 +2359,19 @@ impl crate::LLMEngine for PageFirstModel {
     }
 
     fn add_text_content(&mut self, text: &str) {
+        if let (true, Some(timing)) = (self.first, self.title_save) {
+            let display = self.question_display.as_ref().unwrap();
+            let writes = display.writes.borrow();
+            match timing {
+                TitleSave::NoWatch => assert!(writes.is_empty()),
+                TitleSave::PartialInput => assert_eq!(writes.as_slice(), ["ReMarkable"]),
+                _ => assert_eq!(writes.as_slice(), ["ReMarkableBuddies\n\n"]),
+            }
+            assert!(
+                display.scene.borrow().is_empty(),
+                "recognition setup waited for a save"
+            );
+        }
         self.inner.add_text_content(text);
     }
 
@@ -2387,30 +2400,32 @@ impl crate::LLMEngine for PageFirstModel {
             && step == usize::from(!self.writer_enabled);
         if (self.title_save.is_some() && self.first) || resuming_blank {
             let display = self.question_display.as_ref().unwrap();
-            let before = display.events.borrow().len();
-            let mut submitted = false;
-            handoff(&mut || {
-                assert!(
-                    display.writes.borrow().is_empty(),
-                    "recognition must dispatch before the title write"
+            {
+                let events = display.events.borrow();
+                let admitted = events.iter().rposition(|e| *e == "title admitted").unwrap();
+                let opening = &events[admitted + 1..];
+                assert!(!opening.contains(&"reconnect"), "{opening:?}");
+                assert_eq!(
+                    opening.iter().filter(|event| **event == "observe").count(),
+                    usize::from(self.title_save != Some(TitleSave::NoWatch)),
+                    "check the selected page once per heading input step"
                 );
-                submitted = true;
+            }
+            if self.title_save == Some(TitleSave::BeforeDispatchFailure) {
+                display
+                    .scene
+                    .borrow_mut()
+                    .push(display.writes.borrow().concat());
+                anyhow::bail!("recognition setup failed");
+            }
+            handoff(&mut || {
+                assert_eq!(
+                    display.writes.borrow().is_empty(),
+                    self.title_save == Some(TitleSave::NoWatch)
+                );
+                display.events.borrow_mut().push("recognition dispatched");
                 Ok(())
             })?;
-            assert!(submitted);
-            // Reuse the opening connection for the heading alone.
-            assert!(!display.events.borrow()[before..].contains(&"reconnect"));
-            // The fixture writes a heading in one guarded step. A missing
-            // save watch skips it entirely. Neither needs setup observations.
-            assert_eq!(
-                display.events.borrow()[before..]
-                    .iter()
-                    .filter(|event| **event == "observe")
-                    .count(),
-                usize::from(!display.writes.borrow().is_empty()),
-                "check the selected page once per heading input step"
-            );
-            display.events.borrow_mut().push("heading handoff");
             progress()?;
             result = Some(self.execute());
         } else {
@@ -2491,11 +2506,6 @@ impl crate::LLMEngine for PageFirstModel {
             let writes = display.writes.borrow();
             let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
             if interpreting {
-                match timing {
-                    TitleSave::NoWatch => assert!(writes.is_empty()),
-                    TitleSave::PartialInput => assert_eq!(writes.as_slice(), ["ReMarkable"]),
-                    _ => assert_eq!(writes.as_slice(), [heading.as_str()]),
-                }
                 assert!(
                     display.scene.borrow().is_empty(),
                     "recognition starts before the title saves"
@@ -2551,7 +2561,7 @@ impl crate::LLMEngine for PageFirstModel {
                         saved.push(writes.concat());
                     }
                     TitleSave::PartialInput => assert_eq!(writes.as_slice(), ["ReMarkable"]),
-                    TitleSave::ProviderRefused => unreachable!(),
+                    TitleSave::BeforeDispatchFailure | TitleSave::ProviderRefused => unreachable!(),
                 }
             }
         } else if let Some(display) = question_display {
@@ -2883,6 +2893,7 @@ enum TitleSave {
     DuringAnswer,
     NoWatch,
     PartialInput,
+    BeforeDispatchFailure,
     ProviderRefused,
     Edited,
 }
@@ -3472,6 +3483,7 @@ fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Re
             TitleSave::DuringAnswer,
             TitleSave::NoWatch,
             TitleSave::PartialInput,
+            TitleSave::BeforeDispatchFailure,
             TitleSave::ProviderRefused,
             TitleSave::Edited,
         ]
@@ -4857,7 +4869,8 @@ fn check_ordinary_submissions(
             rendered_text: Some(written.clone()),
             rendered_pages: (confirms_deletion_writes || insert_before_neighbor)
                 .then(|| rendered_pages.clone()),
-            stage_early_title: title_save.is_some() || reuse || resume_unwritten,
+            title_events: (title_save.is_some() || reuse || resume_unwritten)
+                .then(|| events.clone()),
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
@@ -5228,7 +5241,10 @@ fn check_ordinary_submissions(
                     assert_eq!(steps.get(), 2);
                     if timing != TitleSave::NoWatch {
                         let events = events.borrow();
-                        let handoff = events.iter().position(|e| *e == "heading handoff").unwrap();
+                        let handoff = events
+                            .iter()
+                            .position(|e| *e == "recognition dispatched")
+                            .unwrap();
                         let next = &events[handoff + 1..];
                         assert_eq!(
                             next.iter().find(|e| matches!(**e, "reconnect" | "observe")),
@@ -5309,8 +5325,12 @@ fn check_ordinary_submissions(
                         .is_none());
                     drop(service);
                 }
-                TitleSave::ProviderRefused => {
-                    assert!(result.is_err(), "the provider refused recognition");
+                TitleSave::BeforeDispatchFailure | TitleSave::ProviderRefused => {
+                    assert!(result.is_err(), "recognition failed");
+                    assert_eq!(
+                        events.borrow().contains(&"recognition dispatched"),
+                        timing == TitleSave::ProviderRefused
+                    );
                     assert_eq!(writes.len(), 2);
                     assert!(writes[1].starts_with("A: "));
                     assert!(!writes[1].contains(QUESTION));

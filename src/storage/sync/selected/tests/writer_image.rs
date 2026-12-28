@@ -1274,9 +1274,7 @@ fn check_installed_selected_writer_first_draft(
                 if let Some(expected) = self.target.replace(Some(opened)) {
                     assert_eq!(opened, expected);
                 }
-                if call == 0 {
-                    assert!(self.writes.borrow().is_empty());
-                }
+                assert_eq!(self.writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
                 self.calls.set(call + 1);
                 Ok(())
             })?;
@@ -2440,6 +2438,11 @@ fn check_installed_selected_first_page_using(
         }
 
         fn add_text_content(&mut self, text: &str) {
+            if self.calls.get() == 0 && !self.follow_up {
+                if let Some(output) = &self.first_question_output {
+                    assert_eq!(output.writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
+                }
+            }
             self.parts.push(text.into());
         }
         fn add_image_content(&mut self, _: &str) {}
@@ -2510,7 +2513,11 @@ fn check_installed_selected_first_page_using(
                 if let Some(output) = &self.first_question_output {
                     let writes = output.writes.borrow();
                     if call == 0 {
-                        assert!(writes.is_empty());
+                        if self.follow_up {
+                            assert!(writes.is_empty());
+                        } else {
+                            assert_eq!(writes.as_slice(), [FIRST_PAGE_HEADING]);
+                        }
                     } else if self.recognition_timing.is_some_and(|(timing, _)| {
                         timing.leaves_foreground() && timing.action_call() < call
                     }) {

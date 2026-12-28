@@ -279,7 +279,19 @@ impl Opened {
     ) -> Result<Option<ReaderInput>> {
         let operation = Uuid::new_v4();
         let mut first = self.take_first_page();
-        let intent = match self.interpret(workflow, &policy, reader, capture, engine, &mut first) {
+        if let Some(page) = first.as_mut() {
+            let _timing = crate::measurement::Span::new("resident.opening_heading");
+            if let Err(error) = Self::show_heading(workflow, &policy, reader, page, None) {
+                if workflow.runtime_failed() {
+                    return Err(error);
+                }
+                // A key may already have landed. Keep the result in history
+                // without retrying output on this visit.
+                first.take();
+                log::debug!("Shared heading could not be confirmed: {error:#}");
+            }
+        }
+        let intent = match self.interpret(workflow, &policy, reader, capture, engine) {
             Ok(intent) => intent,
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<super::feedback::RequestFailure>() {
@@ -548,7 +560,6 @@ impl Opened {
         reader: &SelectedAdmission,
         capture: &ResidentSourceCapture,
         engine: &mut M,
-        first: &mut Option<FirstAnswerPage>,
     ) -> Result<Intent> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -566,7 +577,6 @@ impl Opened {
             .map(crate::handwriting::ConfirmedContext::selected_owner)
             .transpose()?;
         let workflow = RefCell::new(workflow);
-        let first = RefCell::new(first);
         let submitted = std::cell::Cell::new(false);
         let progress_failed = std::cell::Cell::new(false);
         let submit = |send: &mut dyn FnMut() -> Result<()>| {
@@ -589,21 +599,8 @@ impl Opened {
                 Ok(())
             })?;
             drop(reads);
-            // The transport is running and the submission gates are released.
-            // Offer the heading without waiting for a save or an interpretation.
-            let mut first = first.borrow_mut();
-            if let Some(page) = first.as_mut() {
-                let workflow = &mut **workflow.borrow_mut();
-                if let Err(error) = Self::show_heading(workflow, policy, reader, page, None) {
-                    if workflow.runtime_failed() {
-                        return Err(error);
-                    }
-                    // A key may already have landed. Preserve the model result
-                    // in history without retrying output on this visit.
-                    first.take();
-                    log::debug!("Shared heading could not be confirmed: {error:#}");
-                }
-            } else if self.owns_reused_page(reader) {
+            // Offer progress on existing conversations only after releasing the gates.
+            if self.owns_reused_page(reader) {
                 let workflow = &mut **workflow.borrow_mut();
                 if let (Some(owner), Some(health)) =
                     (&mut workflow.resident_source, &mut workflow.service_health)
