@@ -664,8 +664,25 @@ impl Opened {
             }
         })?;
         ensure!(submitted.get(), "selected recognition was not submitted");
-        ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
-        match parse_source_submission(&reply, true)? {
+        // An unusable model reply is still the outcome of the submitted capture.
+        // Retain it through the same notice path as a failed request, without
+        // promoting any of the unverified text to a question or Writer request.
+        let report_reading = can_report && policy.config().reader_enabled();
+        let unreadable = |error: anyhow::Error| {
+            if report_reading {
+                error.context(super::feedback::RequestFailure(
+                    AttemptReason::RequestFailed,
+                ))
+            } else {
+                error
+            }
+        };
+        if reply.len() > 8192 {
+            return Err(unreadable(anyhow::anyhow!(
+                "selected source intent exceeds bound"
+            )));
+        }
+        match parse_source_submission(&reply, true).map_err(unreadable)? {
             (SourceIntent::WriterCurrentPage { request }, guidance) => {
                 ensure!(
                     !self.context_only,
@@ -684,22 +701,20 @@ impl Opened {
                 },
                 _,
             ) => {
-                if can_report
-                    && policy.config().reader_enabled()
-                    && text.trim().eq_ignore_ascii_case("NONE")
-                {
+                if report_reading && text.trim().eq_ignore_ascii_case("NONE") {
                     return Err(super::feedback::RequestFailure(AttemptReason::NoSelection).into());
                 }
                 Ok(Intent::Reader(Box::new(BoundReading {
-                    analysis: Orchestrator::<M>::validate_bound_reading(&text)?,
+                    analysis: Orchestrator::<M>::validate_bound_reading(&text)
+                        .map_err(unreadable)?,
                     history: self.history.clone(),
                     handwriting,
                     first_answer: None,
                 })))
             }
-            (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => {
-                anyhow::bail!("selected Reader interpretation absent")
-            }
+            (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => Err(
+                unreadable(anyhow::anyhow!("selected Reader interpretation absent")),
+            ),
             _ => anyhow::bail!("selected handwritten intent is unavailable"),
         }
     }
