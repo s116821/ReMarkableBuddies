@@ -133,5 +133,6 @@ pub(in crate::workflow) fn open_using(
         )
     })?;
     drop(pin);
+    owner.unstarted_shared_heading = Some(binding.binding_revision());
     Ok(bound::Opened::first(binding, target, backend))
 }

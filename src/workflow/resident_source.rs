@@ -668,6 +668,10 @@ pub(super) struct ResidentSourceOwner {
     captured_source: Option<ReaderFacts>,
     #[cfg(feature = "installed-resident-output")]
     opened_output: Option<OpenedOutput>,
+    // Only this owner can know that its latest Shared opening never reached
+    // keyboard input. An empty file alone cannot establish that after a restart.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) unstarted_shared_heading: Option<crate::storage::Uuid>,
     #[cfg(feature = "installed-resident-output")]
     pending_label: bool,
     #[cfg(feature = "installed-resident-output")]
@@ -795,6 +799,8 @@ impl ResidentSourceOwner {
             captured_source: None,
             #[cfg(feature = "installed-resident-output")]
             opened_output: None,
+            #[cfg(feature = "installed-resident-output")]
+            unstarted_shared_heading: None,
             #[cfg(feature = "installed-resident-output")]
             pending_label: false,
             #[cfg(feature = "installed-resident-output")]
@@ -4167,6 +4173,10 @@ impl ResidentSourceOwner {
             };
             (output, None, None)
         };
+        if heading {
+            // Consume before any key can land, even if its acknowledgment is lost.
+            self.unstarted_shared_heading = None;
+        }
         let fresh = SelectedFirstOutputTarget {
             conversation: receipt.conversation,
             source: receipt.source.clone(),
@@ -6256,6 +6266,8 @@ pub(crate) mod tests {
     #[cfg(feature = "installed-resident-output")]
     #[derive(Default)]
     pub(crate) struct BoundFixtureSession {
+        pub(crate) interrupt_before_receive: bool,
+        unstarted_shared_heading: Option<crate::storage::Uuid>,
         retained: Option<(
             Box<dyn SourceSession>,
             std::path::PathBuf,
@@ -6403,8 +6415,14 @@ pub(crate) mod tests {
         let retained = retained_session
             .as_mut()
             .and_then(|slot| slot.retained.take());
+        let interrupted = retained_session
+            .as_mut()
+            .is_some_and(|slot| std::mem::take(&mut slot.interrupt_before_receive));
+        let unstarted = retained_session
+            .as_mut()
+            .and_then(|slot| slot.unstarted_shared_heading.take());
         let reused = retained.is_some();
-        let previous = if reused {
+        let previous = if reused && unstarted.is_none() {
             let fixture = first_answer
                 .as_ref()
                 .context("missing reused answer fixture")?;
@@ -6487,7 +6505,9 @@ pub(crate) mod tests {
             (session, position, observation)
         };
         let profile = InstalledReaderSelection::fixture_for_installed_output(
-            &position.with_file_name(if reused {
+            &position.with_file_name(if interrupted {
+                "selected-interrupted-output-profile"
+            } else if reused && unstarted.is_none() {
                 "selected-reused-output-profile"
             } else {
                 "selected-output-profile"
@@ -6503,6 +6523,7 @@ pub(crate) mod tests {
             owner.editor.enable_shortcut_fixture();
         }
         owner.session = Some(session);
+        owner.unstarted_shared_heading = unstarted;
         owner.reconnect = reused;
         let mut release = released(Instant::now());
         if blank.is_some() {
@@ -6565,6 +6586,8 @@ pub(crate) mod tests {
                 std::fs::write(&scene, ink)?;
             }
             let probe = || RecognitionProbe {
+                unwritten_scene_root: (interrupted || unstarted.is_some())
+                    .then(|| position.with_file_name("shared-unwritten-scenes")),
                 stock_notebook_page: append.map(|(target, confirmed)| {
                     let target = Uuid::parse(&target.to_string()).unwrap();
                     let observed_order = confirmed.then(|| {
@@ -6629,6 +6652,9 @@ pub(crate) mod tests {
             }
             if blank.is_some() {
                 opened.start_blank(&mut workflow, &policy, &reader)?;
+                return Ok(None);
+            }
+            if interrupted {
                 return Ok(None);
             }
             let received = opened
@@ -6865,10 +6891,10 @@ pub(crate) mod tests {
             return Ok(());
         }
         if let Some(slot) = retained_session {
-            let session = workflow
-                .resident_source
-                .as_mut()
-                .unwrap()
+            let owner = workflow.resident_source.as_mut().unwrap();
+            slot.unstarted_shared_heading = owner.unstarted_shared_heading.take();
+            assert_eq!(slot.unstarted_shared_heading.is_some(), interrupted);
+            let session = owner
                 .session
                 .take()
                 .context("fixture lost its native editor session")?;
@@ -7989,13 +8015,21 @@ pub(crate) mod tests {
                 matches!(&attempt.reply, Some(Reply::InsertionObserved { target: observed, after_order })
                 if *observed == target.page() && after_order == target.order())
             );
+            let revision = match &self.unwritten_scene_root {
+                Some(root) => {
+                    super::super::resident_output::development::test_unwritten_notebook_revision(
+                        root, target,
+                    )?
+                }
+                None => "fixture blank scene".into(),
+            };
             self.selected_fixture_receipt(
                 attempt.conversation,
                 ConversationId::from_bytes(*frame.operation.0.as_bytes()),
                 &insertion.source,
                 target,
                 crate::storage::digest(attempt.request.encoded()),
-                "fixture blank scene".into(),
+                revision,
             )
         }
 
