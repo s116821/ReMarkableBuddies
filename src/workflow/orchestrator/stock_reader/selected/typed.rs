@@ -408,6 +408,10 @@ impl SharedStockReader {
         }
         assert_eq!(request.source.sources.len(), 1);
         assert_eq!(request.source.sources[0].turn, original.0.id);
+        assert_eq!(
+            request.source.bound_memory_document(observation.document),
+            Some(observation.document)
+        );
 
         // Use the same guarded scene claims as the installed keyboard path.
         // The editor and its save notifications are modeled here.

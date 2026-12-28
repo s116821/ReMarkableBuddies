@@ -1132,6 +1132,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 struct SharedReaderFixture {
     store: Arc<Store>,
+    identity: catalog::Identity,
     wire: Wire,
     document: Uuid,
     group_binding: Binding,
@@ -1204,6 +1205,7 @@ fn shared_reader_fixture_with_handwriting(
     )?;
     Ok(SharedReaderFixture {
         store: f.a,
+        identity,
         wire: f.wire,
         document: f.document,
         group_binding: f.binding,
@@ -2094,10 +2096,46 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
     let fixture = shared_reader_fixture_with_writer(true)?;
     let SharedReaderFixture {
         store,
+        identity,
         document,
         scope,
         ..
     } = &fixture;
+    // Both facts match the question. Only the global one belongs in a blank chat.
+    let provider = selected_memory::SelectedMemory::new(store.clone(), identity.clone())?;
+    let mut notebook = fact(identity.profile);
+    notebook.key.scope = memory::Scope::Document {
+        document: *document,
+    };
+    notebook.claim = "two plus two notation".into();
+    notebook.value = "notebook arithmetic convention".into();
+    provider.put(memory::Mutation {
+        operation: Uuid::new_v4(),
+        expected: BTreeSet::new(),
+        fact: notebook,
+    })?;
+    let mut global = fact(identity.profile);
+    global.claim = "two plus two preference".into();
+    global.value = "global arithmetic convention".into();
+    let registration = provider
+        .initialize_aggregate(selected_memory::InitializeAggregate {
+            operation: Uuid::new_v4(),
+            accepted_base_sha256: digest(b"blank chat preference"),
+            fact: global,
+        })?
+        .registration
+        .context("Missing global memory registration")?;
+    provider.register_selection(selected_memory::RegisterSelection {
+        operation: Uuid::new_v4(),
+        registration,
+    })?;
+    let mut query = memory::Query::new("What is two plus two?".into(), 2);
+    query.document = Some(*document);
+    assert_eq!(provider.query(&query)?.context.facts.len(), 2);
+    let mut config: serde_json::Value = files::json(&fixture.path, MAX_METADATA as u64)?;
+    config["memory"] = json!({"enabled":true,"profile":identity.profile,"selection":identity});
+    files::atomic_json(&fixture.path, &config)?;
+
     let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
     let open_editor = || {
         ReaderPreferences::from_editor_binding(
@@ -3034,6 +3072,7 @@ fn check_installed_selected_first_page_using(
         scope,
         path,
         wire,
+        ..
     } = shared_reader_fixture_with_handwriting(
         matches!(
             native_submit,
@@ -5245,6 +5284,12 @@ fn check_shared_notice_followup(
         assert!(request.context.handwritten.is_empty());
     }
     assert_eq!(request.source.resident_captures, [capture.as_ref().clone()]);
+    assert_eq!(
+        request
+            .source
+            .bound_memory_document(capture.before.document),
+        Some(capture.before.document)
+    );
     let mut seen = BTreeSet::new();
     let expected_images: Vec<_> = capture
         .images

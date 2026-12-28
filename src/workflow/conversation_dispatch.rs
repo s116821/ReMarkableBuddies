@@ -566,10 +566,10 @@ impl<'a> Dispatch<'a> {
                 let _ = installed_binding;
                 None
             };
-            let memory_document = match &bound_page {
-                Some(page) if page.resident_captures.is_empty() && page.sources.is_empty() => None,
-                _ => Some(admitted.source.document),
-            };
+            let document = admitted.source.document;
+            let memory_document = bound_page
+                .as_ref()
+                .map_or(Some(document), |page| page.bound_memory_document(document));
             let answer = crate::conversation::receiving::answer::follow_up(
                 ledger,
                 engine,
