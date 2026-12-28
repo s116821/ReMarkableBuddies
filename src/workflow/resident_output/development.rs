@@ -2744,7 +2744,7 @@ pub(in crate::workflow) mod saved_reader {
             Ok(event == Some(true))
         }
 
-        fn strict_prewrite(&mut self) -> Result<()> {
+        pub(in crate::workflow) fn strict_prewrite(&mut self) -> Result<()> {
             self.follow_replacement = false;
             ensure!(!self.replacement_pending, "Reader save scene was removed");
             Ok(())
@@ -2755,6 +2755,25 @@ pub(in crate::workflow) mod saved_reader {
         pub(in crate::workflow) fn submitted_save_ready(&mut self) -> Result<bool> {
             self.follow_replacement = true;
             self.ready()
+        }
+
+        /// A clear or keyboard edit may already be saved when we regain control.
+        /// Sample immediately unless the editor is between files. Discard a
+        /// racing read (including a missing file) and let the save wake us.
+        pub(in crate::workflow) fn sample_after_input<T>(
+            &mut self,
+            read: impl FnOnce() -> Result<T>,
+        ) -> Result<Option<T>> {
+            self.submitted_save_ready()?;
+            if self.replacement_pending {
+                return Ok(None);
+            }
+            let snapshot = read();
+            if self.stable()? {
+                snapshot.map(Some)
+            } else {
+                Ok(None)
+            }
         }
 
         pub(in crate::workflow) fn ready(&mut self) -> Result<bool> {

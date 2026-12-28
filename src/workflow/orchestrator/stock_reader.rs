@@ -1901,6 +1901,7 @@ impl StockWrite {
         };
         guard()?;
         let mut require_revision = || -> Result<()> {
+            self.scene.watch.strict_prewrite()?;
             ensure!(
                 !self.scene.watch.ready()?
                     && target
@@ -1993,9 +1994,6 @@ impl StockWrite {
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<String>> {
         progress()?;
-        // Drain already delivered events before a single sample. Changes
-        // during the read still make this optional evidence unavailable.
-        self.scene.watch.ready()?;
         let revision = self.observe_submitted_text(
             target,
             target.previous()?.as_ref(),
@@ -2090,20 +2088,19 @@ impl StockScene {
         previous: Option<&native_text::NativeText>,
         expected: SavedText<'_>,
     ) -> Result<Option<(String, native_text::NativeText)>> {
-        let revision = read_revision_at(
-            &self.path,
-            self.scene_owner,
-            baseline,
-            previous,
-            expected,
-            previous.is_none(),
-            self.before_paragraphs,
-        );
-        if self.watch.stable()? {
-            revision
-        } else {
-            Ok(None)
-        }
+        self.watch
+            .sample_after_input(|| {
+                read_revision_at(
+                    &self.path,
+                    self.scene_owner,
+                    baseline,
+                    previous,
+                    expected,
+                    previous.is_none(),
+                    self.before_paragraphs,
+                )
+            })
+            .map(Option::flatten)
     }
 }
 

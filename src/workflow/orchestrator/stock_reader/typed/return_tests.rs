@@ -244,9 +244,44 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
                 Some(format!("{request}\n"))
             );
 
+            // The editor has accepted the clear. Only the completed save on
+            // this visit may let the submitted question proceed.
+            let scene = save(&typed)?.scene;
+            let path = scene.path;
+            let mut clearing = true;
+            let mut reads = 0;
+            let (_, cleared) = super::confirm_cleared_draft(
+                Some(scene.watch),
+                Instant::now() + SAVE_BUDGET,
+                &current,
+                &writer.page,
+                &format!("{request}\n"),
+                || {
+                    reads += 1;
+                    let bytes = fs::read(&path)?;
+                    Ok((stock_observation(target.opened, digest(&bytes))?, bytes))
+                },
+                || {
+                    if std::mem::take(&mut clearing) {
+                        fs::rename(&path, path.with_extension("old"))?;
+                    } else if !path.exists() {
+                        fs::write(&path, &initial)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert_eq!(cleared, initial);
+            assert_eq!(reads, 1);
+
             let question = format_question(request);
             let partial = staged_question_scene(&format!("{title}\n\n{question}{draft}"));
-            let (seal, page) = save(&partial)?
+            let mut writing = save(&cleared)?;
+            fs::remove_file(&path)?;
+            assert!(writing
+                .observe_text(&reused, Some(&writer.page), SavedText::Exact(&question))?
+                .is_none());
+            fs::write(&path, &partial)?;
+            let (seal, page) = writing
                 .observe_text(&reused, Some(&writer.page), SavedText::Exact(&question))?
                 .expect("saved question above the Writer draft");
             assert!(TypedReadback::after_save(
