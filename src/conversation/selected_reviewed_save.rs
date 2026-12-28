@@ -1263,7 +1263,9 @@ fn commit<const SAVE: bool>(
                                     || saved_source.is_some()),
                             "Notice does not match its original turn"
                         );
-                        if let Some(source) = saved_source {
+                        // Typed replies inherit the existing source, including
+                        // a capture that needed a typed clarification.
+                        if let Some(source @ FollowupSource::Question(_)) = saved_source {
                             followup_source = source;
                         }
                     }

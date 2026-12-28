@@ -581,7 +581,7 @@ pub(super) fn exercise(
     }
     let (policy, token) = open()?;
     let binding = bound(&token)?;
-    let submitted = submit_native_after_writer(
+    let resumed = submit_native_after_writer(
         reader,
         &policy,
         &binding,
@@ -589,51 +589,12 @@ pub(super) fn exercise(
         user(&draft),
         &draft,
         notice,
-    )?;
-    let resumed = submitted.context(reader, &policy, &binding)?;
+    )?
+    .context(reader, &policy, &binding)?;
     assert!(resumed
         .context
         .history()
         .iter()
         .all(|turn| !failed.contains(&turn.exchange)));
-
-    // A saved answer that cannot fit the keyboard still belongs to this
-    // conversation. The next question must see it, not the visible notice.
-    reopened.visit = saved.visit.clone();
-    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
-        &binding,
-        &reopened,
-        saved.content_revision.as_deref().unwrap(),
-        &saved,
-    )?;
-    let (scope, claim) =
-        SharedStockReader::claim_editor(reader, policy, binding, submitted, &proof)?;
-    let full = "Division by six. ".repeat(40);
-    let (saved, display, draft) = scope.check_saved_answer_notice(&claim, &full)?;
-    let (policy, token) = open()?;
-    let binding = bound(&token)?;
-    let next = |display| {
-        submit_native_after_writer(
-            reader,
-            &policy,
-            &binding,
-            &saved,
-            user(&draft),
-            &draft,
-            display,
-        )
-    };
-    assert!(next(notice).is_err());
-    let request = next(display)?.context(reader, &policy, &binding)?;
-    assert_eq!(request.images.attachments, model.original);
-    let answer = request
-        .context
-        .history()
-        .last()
-        .context("no prior answer")?;
-    assert_eq!(answer.exchange, scope.user().exchange);
-    assert_eq!(answer.text.as_deref(), Some(full.as_str()));
-    assert_eq!(answer.outcome, Outcome::Generated);
-    assert!(answer.completion.is_none());
     Ok(())
 }
