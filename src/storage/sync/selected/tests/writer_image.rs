@@ -2072,6 +2072,8 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         SharedNotice::Clarification,
         SharedNotice::NoSelection,
         SharedNotice::ProviderFailure,
+        SharedNotice::SavedAnswer { reused: false },
+        SharedNotice::SavedAnswer { reused: true },
     ] {
         check_installed_selected_first_page_using(None, false, false, FollowUp::Notice(notice))?;
     }
@@ -2377,6 +2379,7 @@ enum SharedNotice {
     Clarification,
     NoSelection,
     ProviderFailure,
+    SavedAnswer { reused: bool },
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2650,7 +2653,17 @@ fn check_installed_selected_first_page_using(
                     start.elapsed()
                 );
             }
-            let answer = if self.follow_up || self.replacement {
+            let notice = self
+                .first_question_output
+                .as_ref()
+                .and_then(|output| output.notice);
+            let answer = if matches!(notice, Some(SharedNotice::SavedAnswer { .. })) {
+                if self.follow_up {
+                    "4 × 2 = 8"
+                } else {
+                    "24 ÷ 6 = 4"
+                }
+            } else if self.follow_up || self.replacement {
                 "8"
             } else {
                 "4"
@@ -2664,11 +2677,7 @@ fn check_installed_selected_first_page_using(
                     } else {
                         "24 / 6"
                     };
-                    match self
-                        .first_question_output
-                        .as_ref()
-                        .and_then(|output| output.notice)
-                    {
+                    match notice {
                         Some(SharedNotice::Clarification) => {
                             marked_question_reading("And this?").to_string()
                         }
@@ -2678,10 +2687,8 @@ fn check_installed_selected_first_page_using(
                         Some(SharedNotice::NoSelection) => {
                             json!({"intent":"reader","reading":{"status":"none"}}).to_string()
                         }
-                        None if self.follow_up => {
-                            reader_metadata_fixture(question, false).to_string()
-                        }
-                        None => routed_reader_fixture(question, progress_events.is_some()),
+                        _ if self.follow_up => reader_metadata_fixture(question, false).to_string(),
+                        _ => routed_reader_fixture(question, progress_events.is_some()),
                     }
                 }
                 1 => answer.to_owned(),
@@ -3064,7 +3071,11 @@ fn check_installed_selected_first_page_using(
             }
             events.borrow().len()
         });
-        let current_notice = if follow_up { expected_notice } else { None };
+        let current_notice = expected_notice.filter(|notice| match notice {
+            SharedNotice::SavedAnswer { reused } => *reused == follow_up,
+            _ => follow_up,
+        });
+        let saved_answer = matches!(current_notice, Some(SharedNotice::SavedAnswer { .. }));
         let notice = current_notice.map(|_| Rc::new(RefCell::new(None)));
         let output = crate::workflow::FirstAnswerFixture {
             writes: visible.clone(),
@@ -3171,7 +3182,14 @@ fn check_installed_selected_first_page_using(
             result
                 .with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
         }
-        assert_eq!(calls.get(), if notice.is_some() { 1 } else { 2 });
+        assert_eq!(
+            calls.get(),
+            if notice.is_some() && !saved_answer {
+                1
+            } else {
+                2
+            }
+        );
         if let Some(events) = &progress_events {
             let events = events.borrow();
             let current = &events[start..];
@@ -3187,7 +3205,10 @@ fn check_installed_selected_first_page_using(
                 );
             } else {
                 assert!(!after.contains(&"progress requested"));
-                assert_eq!(after.contains(&"ink inspected"), !submit_after_save);
+                assert_eq!(
+                    after.contains(&"ink inspected"),
+                    !submit_after_save && !saved_answer
+                );
                 assert!(
                     after.contains(&"reconnect"),
                     "closed pending-label peer was reused"
@@ -3258,6 +3279,50 @@ fn check_installed_selected_first_page_using(
             assert!(answer.completion.is_none());
             return Ok(());
         }
+        if saved_answer {
+            let [.., user, answer] = turns.as_slice() else {
+                anyhow::bail!("missing saved exchange");
+            };
+            let (question, generated, previous) = if follow_up {
+                (
+                    "double that",
+                    "4 × 2 = 8",
+                    "About: arithmetic\nQ: 24 / 6\n\nA: 4\n",
+                )
+            } else {
+                ("24 / 6", "24 ÷ 6 = 4", "")
+            };
+            assert_eq!(user.text.as_deref(), Some(question));
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(
+                answer.text.as_ref(),
+                Some(&format!("About: arithmetic\n{generated}"))
+            );
+            assert!(answer.completion.is_none());
+            assert!(!records.iter().any(|record| matches!(record,
+                Record::OutcomeFact(fact) if fact.turn == answer.id
+            )));
+            let heading = if follow_up { "" } else { FIRST_PAGE_HEADING };
+            let message = crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE;
+            let exchange = format!("About: arithmetic\nQ: {question}\n\nA: {message}\n");
+            assert_eq!(visible.borrow().concat(), format!("{heading}{exchange}"));
+            assert_eq!(
+                saved.borrow().concat(),
+                format!("{FIRST_PAGE_HEADING}{exchange}{previous}")
+            );
+            return check_shared_notice_followup(
+                &store,
+                &scope,
+                (&path, group_binding),
+                notice
+                    .unwrap()
+                    .take()
+                    .context("saved-answer notice did not arm Submit")?,
+                (user, answer),
+                &records,
+                previous,
+            );
+        }
         if follow_up {
             assert_eq!(original, Some(binding.conversation));
             let [first_user, first_answer, user, answer] = turns.as_slice() else {
@@ -3302,6 +3367,7 @@ fn check_installed_selected_first_page_using(
                         Some("And this?"),
                         "I'm not sure what you meant. Could you rephrase that?",
                     ),
+                    SharedNotice::SavedAnswer { .. } => unreachable!(),
                     SharedNotice::NoSelection => (None, "No usable source selection was found."),
                     SharedNotice::ProviderFailure => (
                         None,
@@ -5031,12 +5097,17 @@ fn check_shared_notice_followup(
     };
     assert_eq!(saved.evidence_procedure, "installed-saved-draft-v1");
     assert_eq!(saved.order_revision, None);
-    let message = notice
-        .text
-        .as_deref()
-        .context("missing handwritten notice")?;
+    let generated = notice.outcome == Outcome::Generated;
+    let message = if generated {
+        crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+    } else {
+        notice
+            .text
+            .as_deref()
+            .context("missing handwritten notice")?
+    };
     let body = match original.text.as_deref() {
-        Some(text) if original.outcome == Outcome::Failed => {
+        Some(text) if generated || original.outcome == Outcome::Failed => {
             format!("About: arithmetic\nQ: {text}\n\nA: {message}\n")
         }
         Some(text) => format!("Q: {text}\n\nA: {message}\n"),
@@ -5092,7 +5163,11 @@ fn check_shared_notice_followup(
     assert!(submitted.user().correction_of.is_none());
     let request = submitted.context(&reader, &policy, &binding)?;
     assert_eq!(request.context.request(), submitted.user());
-    if !previous.is_empty() {
+    if generated {
+        let history = request.context.history();
+        assert!(history.ends_with(&[original.clone(), notice.clone()]));
+        assert!(request.context.handwritten.contains(&original.id));
+    } else if !previous.is_empty() {
         let history = request.context.history();
         let interpreted = original.outcome == Outcome::Interpreted;
         assert_eq!(history.contains(original), interpreted);

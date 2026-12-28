@@ -169,8 +169,8 @@ impl SelectedAdmission {
                             .is_some_and(|draft| draft.matches_display(revision, last, live))
                 }
                 Some(WriterDisplay::Notice(revision)) => {
-                    // A notice has no completed answer. Restore only the exact
-                    // latest local failure whose input line was verified on save.
+                    // A notice has no completed answer. Its verified input
+                    // line belongs only to the exact latest local turn.
                     let records = projection.inspect(root.id)?;
                     let mut turns = records.iter().rev().filter_map(|record| match record {
                         Record::Turn(turn) => Some(turn),
@@ -179,8 +179,8 @@ impl SelectedAdmission {
                     let Some(last) = turns.next() else {
                         return Ok(None);
                     };
-                    let typed =
-                        super::selected_reviewed_save::typed_reader_notice(last, turns.next());
+                    let previous = turns.next();
+                    let typed = super::selected_reviewed_save::typed_reader_notice(last, previous);
                     last.sequence.checked_add(1) == Some(root.next_sequence)
                         && projection
                             .head(Namespace::Conversation, last.id)
@@ -188,6 +188,14 @@ impl SelectedAdmission {
                                 head.actor_id == store.actor_id && head.revision_id == revision
                             })
                         && (typed
+                            || super::selected_reviewed_save::saved_answer_question(
+                                &projection,
+                                receipt,
+                                store.actor_id,
+                                last,
+                                previous,
+                            )
+                            .is_some()
                             || Ledger::handwritten_notice_before(&records, root.next_sequence)
                                 .is_some_and(|(_, notice, _)| notice.id == last.id))
                 }

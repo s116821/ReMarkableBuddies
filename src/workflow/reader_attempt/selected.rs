@@ -427,6 +427,51 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn pin_saved_answer_notice(
+        &self,
+        binding: &crate::conversation::SelectedBindingCandidate,
+        target: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+    ) -> Result<(
+        crate::storage::selection::SelectedEffectPin<'_>,
+        crate::workflow::resident_source::SelectedSave,
+    )> {
+        let (policy, admission) = self.first_output_admission()?;
+        let generated = self
+            .generation
+            .as_ref()
+            .and_then(|generation| generation.acknowledged.as_ref())
+            .context("Missing saved Reader answer")?;
+        anyhow::ensure!(
+            binding.binding_actor() == admission.writer_store().actor_id,
+            "The saved-answer notice needs a local page binding"
+        );
+        self.with_resident_snapshot(policy, ReaderPhase::Result, |store, reads, snapshot| {
+            admission.check_installed_reader_output(
+                store, &snapshot, generated, binding, target, reads,
+            )?;
+            let [catalog, preference] = policy.gates();
+            let pin = admission.writer_store().pin_selected_effect(
+                &self.token,
+                Uuid::new_v4(),
+                &[catalog.scope(), preference.scope()],
+                reads,
+            )?;
+            let receipt = binding.receipt();
+            Ok((
+                pin,
+                crate::workflow::resident_source::SelectedSave::Notice {
+                    reader: admission.clone(),
+                    conversation: receipt.conversation,
+                    document: receipt.observed_document,
+                    page: receipt.observed_page,
+                    root: generated.root.revision_id,
+                    revision: generated.turn.revision_id,
+                },
+            ))
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(in crate::workflow) fn pin_stock_answer_notice(
         &self,
     ) -> Result<crate::storage::selection::SelectedEffectPin<'_>> {

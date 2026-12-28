@@ -1240,6 +1240,9 @@ fn commit<const SAVE: bool>(
                 );
                 match display {
                     WriterDisplay::Notice(revision) => {
+                        let previous = turns.next();
+                        let saved_question =
+                            saved_answer_question(&p, receipt, store.actor_id, last, previous);
                         let selection_notice =
                             handwritten_notice.is_some_and(|(_, notice, _)| notice.id == last.id);
                         ensure!(
@@ -1255,10 +1258,14 @@ fn commit<const SAVE: bool>(
                                     || (last.role == Role::Assistant
                                         && last.outcome == Outcome::Failed
                                         && (last.mode == Mode::Writer
-                                            || typed_reader_notice(last, turns.next())
-                                            || selection_notice))),
+                                            || typed_reader_notice(last, previous)
+                                            || selection_notice))
+                                    || saved_question.is_some()),
                             "Notice does not match its original turn"
                         );
+                        if let Some(question) = saved_question {
+                            followup_source = FollowupSource::Question(question);
+                        }
                     }
                     WriterDisplay::Draft(revision) => {
                         let saved = draft.as_ref().context("Displayed Writer draft absent")?;
@@ -1430,6 +1437,43 @@ pub(crate) fn native_answer_visit(
         ) || (observation.evidence_procedure == INSTALLED_SAVED_DRAFT
             && binding.acquisition.is_inserted()
             && observation.order_revision.is_none()))
+}
+
+// A verified saved-answer notice points to the generated turn, not a
+// provider failure. Only its own handwritten capture can supply the source.
+pub(super) fn saved_answer_question(
+    projection: &SelectedDomainProjection,
+    binding: &BindingReceipt,
+    actor: Uuid,
+    answer: &Turn,
+    previous: Option<&Turn>,
+) -> Option<Uuid> {
+    let question = previous?;
+    let [source] = question.sources.as_slice() else {
+        return None;
+    };
+    (answer.role == Role::Assistant
+        && answer.mode == Mode::Reader
+        && answer.outcome == Outcome::Generated
+        && answer.completion.is_none()
+        && answer.conversation == binding.conversation
+        && question.role == Role::User
+        && question.mode == Mode::Reader
+        && question.outcome == Outcome::Interpreted
+        && question.conversation == answer.conversation
+        && question.exchange == answer.exchange
+        && question.sequence.checked_add(1) == Some(answer.sequence)
+        && projection
+            .head(Namespace::Conversation, question.id)
+            .is_some_and(|(head, _)| head.actor_id == actor)
+        && matches!(projection.head(Namespace::Source, *source),
+            Some((head, Some(Record::ResidentCapture(capture))))
+                if head.actor_id == actor
+                    && capture.turn == question.id
+                    && capture.conversation == answer.conversation
+                    && capture.before.document == binding.source.document
+                    && capture.before.page == binding.source.page))
+    .then_some(question.id)
 }
 
 pub(super) fn typed_reader_notice(turn: &Turn, previous: Option<&Turn>) -> bool {
