@@ -2750,6 +2750,13 @@ pub(in crate::workflow) mod saved_reader {
             Ok(())
         }
 
+        /// After input is complete the editor may retire the old scene before
+        /// installing the new one. Removal alone is never evidence of a save.
+        pub(in crate::workflow) fn submitted_save_ready(&mut self) -> Result<bool> {
+            self.follow_replacement = true;
+            self.ready()
+        }
+
         pub(in crate::workflow) fn ready(&mut self) -> Result<bool> {
             let saved = self.drain()?;
             let retry = std::mem::take(&mut self.retry);
@@ -3429,8 +3436,7 @@ pub(in crate::workflow) mod saved_reader {
             expected: SavedText<'_>,
             scope: SaveScope,
         ) -> Result<Option<ReaderReplySave>> {
-            self.scene.follow_replacement = true;
-            if !self.scene.ready()? {
+            if !self.scene.submitted_save_ready()? {
                 return Ok(None);
             }
             let procedure = match expected {
