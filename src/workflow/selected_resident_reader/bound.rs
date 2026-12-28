@@ -62,6 +62,55 @@ pub(in crate::workflow) struct FirstAnswerPage {
     pub(in crate::workflow) prefix: Option<resident_source::SelectedReaderPrefix>,
 }
 
+impl FirstAnswerPage {
+    /// Check only the keys still needed. A staged heading or question is
+    /// already part of the foreground page and must never be repeated.
+    pub(in crate::workflow) fn saved_answer_notice(
+        &self,
+        text: super::super::resident_output::ResidentOutputText<'_>,
+    ) -> Result<Option<String>> {
+        use super::super::resident_output::{
+            format_answer_after_question, format_exchange, ResidentOutputText,
+        };
+        use crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE as NOTICE;
+
+        let ResidentOutputText::Reader {
+            question, answer, ..
+        } = text
+        else {
+            anyhow::bail!("Expected a generated Reader answer");
+        };
+        let new_page = self.prefix.is_none() && self.reused.is_none();
+        let fits = |body: ResidentOutputText<'_>| {
+            self.backend
+                .supports_bound_reader_text(self.binding.receipt(), body, new_page)
+        };
+        let notice = if let Some(shown) = self.prefix.as_ref().and_then(|p| p.question.as_deref()) {
+            ensure!(shown == question, "Shared Reader question changed");
+            if fits(ResidentOutputText::Plain(&format_answer_after_question(
+                answer,
+            )))? {
+                return Ok(None);
+            }
+            format_answer_after_question(NOTICE)
+        } else {
+            if fits(text)? {
+                return Ok(None);
+            }
+            let exchange = format_exchange(question, NOTICE);
+            if fits(ResidentOutputText::Plain(&exchange))? {
+                return Ok(Some(exchange));
+            }
+            format!("A: {NOTICE}\n")
+        };
+        ensure!(
+            fits(ResidentOutputText::Plain(&notice))?,
+            "The saved-answer notice does not fit the page"
+        );
+        Ok(Some(notice))
+    }
+}
+
 impl BoundReading {
     pub(in crate::workflow) fn into_parts(
         self,

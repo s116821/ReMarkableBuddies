@@ -1687,22 +1687,35 @@ impl<M: LLMEngine> Orchestrator<M> {
                             Ok(())
                         } else {
                             let deadline = selected.output_deadline()?;
+                            let notice = page.saved_answer_notice(text)?;
+                            let output = notice
+                                .as_deref()
+                                .map(super::resident_output::ResidentOutputText::Plain)
+                                .unwrap_or(text);
                             let rendered = owner.render_selected_first_answer(
                                 health,
                                 page,
-                                text,
+                                output,
                                 deadline,
                                 &mut |target| {
                                     started = true;
-                                    let (effect, pending) =
-                                        selected.start_first_output(&binding, target)?;
+                                    let (effect, save) = if notice.is_some() {
+                                        selected.pin_saved_answer_notice(&binding, target)?
+                                    } else {
+                                        let (pin, pending) =
+                                            selected.start_first_output(&binding, target)?;
+                                        (
+                                            pin,
+                                            super::resident_source::SelectedSave::Answer(Box::new(
+                                                pending,
+                                            )),
+                                        )
+                                    };
                                     _pin = Some(effect);
-                                    Ok(Some(super::resident_source::SelectedSave::Answer(
-                                        Box::new(pending),
-                                    )))
+                                    Ok(Some(save))
                                 },
                             );
-                            if rendered.is_ok() && started {
+                            if rendered.is_ok() && started && notice.is_none() {
                                 if let Some(region) = selected.saved_question_region() {
                                     owner.attach_question_region(region, deadline);
                                 }

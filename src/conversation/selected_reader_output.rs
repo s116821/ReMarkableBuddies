@@ -158,7 +158,59 @@ impl SelectedAdmission {
             snapshot.token == *accepted,
             "selected output winner changed"
         );
-        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let (binding, updated_ms) = self
+            .check_installed_reader_output(store, &snapshot, generated, opening, target, reads)?;
+        let conversation = generated.root.record_id;
+        let turn = &generated.written;
+        let request = PendingIntentRequest {
+            operation,
+            conversation,
+            turn: turn.id,
+            updated_ms,
+            selection: IntentSelectionEvidence::from_token(accepted),
+            source: target.source().clone(),
+            evidence: vec![binding.clone()],
+            media: vec![],
+        };
+        let PendingIntentPublication::Published {
+            publication,
+            reference,
+            ..
+        } = pending::publish_in_store(
+            store,
+            self.scope(),
+            Some(accepted),
+            request.clone(),
+            Some(target),
+        )?
+        else {
+            bail!("historical output cannot authorize keyboard input");
+        };
+        ensure!(
+            !publication.replayed,
+            "selected output publication replayed"
+        );
+        Ok(Pending {
+            admission: self.clone(),
+            token: publication.token,
+            request,
+            receipt: reference,
+            binding,
+        })
+    }
+
+    // A saved-answer notice needs the same live destination and generation as
+    // answer output, but must never publish a pending answer or settle it.
+    pub(crate) fn check_installed_reader_output(
+        &self,
+        store: &Store,
+        snapshot: &crate::storage::selection::SelectedSnapshot,
+        generated: &SelectedReaderAcknowledgment,
+        opening: &SelectedBindingCandidate,
+        target: &SelectedFirstOutputTarget,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<(IntentRecordRef, u64)> {
+        let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
         let conversation = generated.root.record_id;
         let receipt = opening.receipt();
         let id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
@@ -200,47 +252,15 @@ impl SelectedAdmission {
         );
         super::reader_uncertainty::validate_document_with_reads(
             store,
-            &snapshot,
+            snapshot,
             receipt.observed_document,
             None,
             Some(reads),
         )?;
-        let binding = pending::pin(binding_head)?;
-        let request = PendingIntentRequest {
-            operation,
-            conversation,
-            turn: turn.id,
-            updated_ms: root.updated_ms.max(turn.updated_ms),
-            selection: IntentSelectionEvidence::from_token(accepted),
-            source: target.source().clone(),
-            evidence: vec![binding.clone()],
-            media: vec![],
-        };
-        let PendingIntentPublication::Published {
-            publication,
-            reference,
-            ..
-        } = pending::publish_in_store(
-            store,
-            self.scope(),
-            Some(accepted),
-            request.clone(),
-            Some(target),
-        )?
-        else {
-            bail!("historical output cannot authorize keyboard input");
-        };
-        ensure!(
-            !publication.replayed,
-            "selected output publication replayed"
-        );
-        Ok(Pending {
-            admission: self.clone(),
-            token: publication.token,
-            request,
-            receipt: reference,
-            binding,
-        })
+        Ok((
+            pending::pin(binding_head)?,
+            root.updated_ms.max(turn.updated_ms),
+        ))
     }
 }
 
