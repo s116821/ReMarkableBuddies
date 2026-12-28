@@ -365,11 +365,20 @@ impl<M: LLMEngine> Orchestrator<M> {
         )?;
         let inserted = insertion.is_some();
         self.stock_typed_baseline = None;
-        let history = if let Some(binding) = &existing_binding {
+        let (history, unused_revision) = if let Some(binding) = &existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
-            Ledger::source_page_history(&prior, binding.receipt())?.reader_history_prompt()?
+            // The prompt can omit canceled or failed turns. Only the bound
+            // conversation itself can show that no turn has ever been started.
+            let unused = prior.iter().any(|record| {
+                matches!(record, Record::Root(root)
+                if root.id == conversation && root.next_sequence == 0)
+            });
+            (
+                Ledger::source_page_history(&prior, binding.receipt())?.reader_history_prompt()?,
+                unused.then_some(binding.receipt().persisted_revision.as_str()),
+            )
         } else {
-            None
+            (None, None)
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
         let target = StockOutputTarget {
@@ -382,11 +391,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         // or a rendering failure, without waiting for a save before recognition.
         self.workflow.check_request_progress()?;
         ensure!(Instant::now() < deadline, "Stock Reader request expired");
-        let mut heading = if inserted
-            || existing_binding.as_ref().is_some_and(|binding| {
-                target
-                    .original_empty_scene(&binding.receipt().persisted_revision, history.as_deref())
-            }) {
+        let mut heading = if target.accepts_first_heading(unused_revision) {
             StockWrite::start_heading(&mut self.workflow, &target, &mut input)
         } else {
             None
@@ -1465,8 +1470,13 @@ fn unchanged_blank(initial: &str, scene: Option<&[u8]>) -> bool {
 }
 
 impl StockOutputTarget<'_> {
-    fn original_empty_scene(&self, initial: &str, history: Option<&str>) -> bool {
-        history.is_none() && unchanged_blank(initial, self.baseline)
+    fn accepts_first_heading(&self, unused_revision: Option<&str>) -> bool {
+        if self.inserted {
+            self.baseline
+                .is_none_or(|bytes| native_text::recognizes_empty_scene(bytes).unwrap_or(false))
+        } else {
+            unused_revision.is_some_and(|initial| unchanged_blank(initial, self.baseline))
+        }
     }
 
     fn revision(&self) -> Option<String> {
@@ -1607,13 +1617,9 @@ impl StockWrite {
         target: &StockOutputTarget<'_>,
         input: &mut RequestInput,
     ) -> EarlyStockHeading {
-        let prepared = target.previous().and_then(|previous| {
-            ensure!(
-                previous.is_none(),
-                "Conversation contains unrelated content"
-            );
-            Self::prepare_reader(target, input, true, ResidentOutputText::Plain(""))
-        });
+        // Both callers checked the original blank scene before reaching here.
+        // write_with_start verifies the live revision immediately before input.
+        let prepared = Self::prepare_reader(target, input, true, ResidentOutputText::Plain(""));
         let (mut output, text) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -3232,15 +3238,16 @@ LastOpen=@ByteArray({document})
                 baseline,
                 inserted,
             };
-            if !inserted {
-                assert_eq!(
-                    target.original_empty_scene(&revision(None), None),
-                    baseline.is_none()
-                );
-                assert!(!target.original_empty_scene(&revision(None), Some("previous turn")));
-                if baseline.is_none() {
-                    assert!(source_failure_message(&target, true).is_ok());
-                }
+            assert_eq!(
+                target.accepts_first_heading(None),
+                inserted && baseline.is_none()
+            );
+            assert_eq!(
+                target.accepts_first_heading(Some(&revision(None))),
+                baseline.is_none()
+            );
+            if !inserted && baseline.is_none() {
+                assert!(source_failure_message(&target, true).is_ok());
             }
             let mut shown = None;
             let result = stock_source_images(

@@ -21,7 +21,7 @@ use crate::{
         selected_resident_reader::verify_acquisition,
     },
 };
-use std::{cell::RefCell, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 mod save;
 mod typed;
@@ -148,10 +148,8 @@ impl Opened {
     // An interrupted blank start can leave a binding with its original,
     // verified empty scene. A new question can supply the missing title.
     fn original_empty_scene(&self, target: &StockOutputTarget<'_>) -> bool {
-        target.original_empty_scene(
-            &self.binding.receipt().persisted_revision,
-            self.history.as_deref(),
-        )
+        self.history.is_none()
+            && unchanged_blank(&self.binding.receipt().persisted_revision, target.baseline)
     }
 
     fn prewrite(
@@ -534,7 +532,7 @@ impl Display<'_, '_> {
         let Some(target) = self.target else {
             return;
         };
-        if !target.inserted && !opened.original_empty_scene(target) {
+        if !target.accepts_first_heading(opened.binding.unused_page_revision()) {
             return;
         }
         let start = (|| {
@@ -1507,6 +1505,10 @@ pub(crate) fn run_selected_stock_fixture(
                     .context("same adjacent stock page ignored after unrelated order change")?;
                 assert_eq!(reused.binding_revision(), binding.binding_revision());
                 assert!(history.turns.is_empty());
+                assert_eq!(
+                    reused.unused_page_revision(),
+                    Some(binding.receipt().persisted_revision.as_str())
+                );
                 assert_eq!(reused.selection(), token);
                 Ok(())
             })
