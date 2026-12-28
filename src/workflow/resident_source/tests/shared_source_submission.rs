@@ -5729,6 +5729,17 @@ fn check_ordinary_submissions(
                     anyhow::bail!("the unwritten page lost its original binding");
                 };
                 assert!(ledger.first_scene_output_available(&binding)?);
+                // Ordinary Local binding has its own operation, distinct from the insertion.
+                let insertion = &attempts[0];
+                assert!(binding.locally_installed());
+                assert_ne!(
+                    binding.receipt().operation.as_bytes(),
+                    insertion.request.frame().operation.0.as_bytes()
+                );
+                assert!(super::super::matches_native_binding(
+                    binding.receipt(),
+                    insertion
+                ));
                 let scene_path = base
                     .join("stock-notebook")
                     .join(document.to_string())
