@@ -756,6 +756,9 @@ pub(super) fn check_submitted_reader(
             assert_eq!(images, original_images);
         }
         if let Some((_, Some((answer, expected_outcome)))) = prior {
+            assert!(history.iter().all(
+                |turn| turn["text"] != crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+            ));
             let replies: Vec<_> = history
                 .iter()
                 .filter(|turn| turn["role"] == "assistant" && turn["text"] == answer)

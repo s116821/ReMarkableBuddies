@@ -2874,6 +2874,9 @@ impl Ledger {
         if let Some(before) = before {
             records
                 .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
+            if let Some(page) = binding.filter(|page| page.locally_installed()) {
+                include_saved_reader_answers(&mut records, page.receipt());
+            }
         }
         let unconfirmed_outputs = binding
             .map(|binding| unconfirmed_reader_turns(&records, binding.receipt()))
@@ -3291,6 +3294,72 @@ impl Ledger {
 
 #[cfg(test)]
 mod append_replay_tests;
+
+// A Local keyboard refusal marks the generated reply Failed and appends a
+// separate notice. Recover its model role only in this submitted reply's
+// private history, before normal range and size checks. Never change delivery.
+fn include_saved_reader_answers(records: &mut [Record], binding: &BindingReceipt) {
+    use crate::conversation_feedback::{is_opened_reply, SAVED_ANSWER_UNDISPLAYABLE};
+
+    // Ledger::inspect places the unique chronological turns before their evidence.
+    let end = records.partition_point(|r| matches!(r, Record::Turn(_)));
+    let (turns, evidence) = records.split_at_mut(end);
+    if !binding
+        .observed_order
+        .windows(2)
+        .any(|pair| pair == [binding.source.page, binding.observed_page])
+    {
+        return;
+    }
+    let refused: BTreeSet<_> = evidence
+        .iter()
+        .filter_map(|record| match record {
+            Record::OutcomeFact(fact)
+                if fact.conversation == binding.conversation
+                    && fact.outcome == Outcome::Failed
+                    && fact.reason == AttemptReason::NativeOutputUnavailable
+                    && fact.settlement.is_none() =>
+            {
+                Some(fact.turn)
+            }
+            _ => None,
+        })
+        .collect();
+    if refused.is_empty() {
+        return;
+    }
+    for i in 2..turns.len() {
+        let [Record::Turn(question), Record::Turn(answer), Record::Turn(notice)] =
+            &mut turns[i - 2..=i]
+        else {
+            continue;
+        };
+        if answer.outcome == Outcome::Failed
+            && refused.contains(&answer.id)
+            && answer.conversation == binding.conversation
+            && answer.role == Role::Assistant
+            && answer.mode == Mode::Reader
+            && answer.completion.is_none()
+            && answer.correction_of.is_none()
+            && answer.text.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && answer.exchange == question.exchange
+            && answer.sources == question.sources
+            && notice.exchange == answer.exchange
+            && notice.mode == Mode::Reader
+            && notice.completion.is_none()
+            && notice.text.as_deref() == Some(SAVED_ANSWER_UNDISPLAYABLE)
+            && is_opened_reply(notice)
+            && evidence.iter().any(|r| {
+                matches!(r, Record::ResidentCapture(capture)
+                if capture.before.document == binding.source.document
+                    && capture.before.page == binding.source.page
+                    && capture.owns_reader_question(question))
+            })
+        {
+            answer.outcome = Outcome::Generated;
+        }
+    }
+}
 
 // Reconciliation alone is insufficient. Only ordinary page output facts
 // can identify a reconciled turn as an already-generated answer.
