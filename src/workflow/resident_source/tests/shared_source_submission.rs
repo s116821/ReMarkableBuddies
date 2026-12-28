@@ -3250,11 +3250,35 @@ pub(super) struct SavedSceneOutput {
     pub(super) fail_after_answer_input: bool,
     pub(super) expire_after_question: bool,
     pub(super) question_scene: Option<Rc<RefCell<Vec<String>>>>,
+    pub(super) editor_scene: Option<Rc<RefCell<Vec<String>>>>,
     pub(super) fail_title_input: bool,
     pub(super) edit_at_release: bool,
 }
 
 impl ResidentRenderer for SavedSceneOutput {
+    fn insert_answer(
+        &mut self,
+        conversation: ConversationId,
+        edit: remarkable_open_sdk::native_adapter::TextInsertion,
+        lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<()> {
+        assert_eq!(conversation, self.conversation);
+        assert_eq!(edit.page, self.output.target);
+        let scene = self.editor_scene.as_ref().unwrap().borrow();
+        let saved = scene.last().context("question was not saved")?;
+        assert_eq!(format!("{}{}", edit.before, edit.after), *saved);
+        assert!(edit.before.ends_with(&format!("Q: {QUESTION}\n")));
+        assert!(edit.text.starts_with("\nA: "));
+        drop(scene);
+        self.render(&edit.text, lease)?;
+        ensure!(
+            !self.fail_after_answer_input,
+            "fixture lost the answer input acknowledgment"
+        );
+        let closing = lease.current();
+        lease.after_text_release(closing)
+    }
+
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
         self.output.render(text, lease)
     }
@@ -3264,6 +3288,12 @@ impl ResidentRenderer for SavedSceneOutput {
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
+        if self.editor_scene.is_some() {
+            assert!(
+                !matches!(text, ResidentOutputText::Plain(tail) if tail.starts_with("\nA: ")),
+                "a saved question takes one editor insertion, never a second typing attempt"
+            );
+        }
         if let Some(opened) = &lease.owner.opened_output {
             if opened.prefix.is_some() {
                 assert!(matches!(lease.cursor, StockCursor::AfterOwnedPrefix));
@@ -4832,6 +4862,11 @@ fn check_ordinary_submissions(
         };
         let source_digest = Rc::new(RefCell::new(None));
         let stock_navigation = stock_adjacent.then(|| Rc::new(RefCell::new(Vec::new())));
+        let short_answer = if title_save == Some(TitleSave::BeforeAnswer) {
+            "24 ÷ 6 = 4"
+        } else {
+            "Four."
+        };
         let mut backend = RecognitionProbe {
             conversation: was_classified.clone(),
             confirmed_source: true,
@@ -4883,6 +4918,9 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
+            editor_answer: title_save == Some(TitleSave::BeforeAnswer)
+                || (reuse && saved_readback == Some(SavedReadback::Exact))
+                || uncertain_answer,
             reader_switch: (leave_after_title
                 || notice_readback
                 || writer_readback
@@ -4984,7 +5022,9 @@ fn check_ordinary_submissions(
             }),
             source_digest: source_digest.clone(),
             first: true,
-            answer: long_answer.clone().unwrap_or_else(|| "Four.".to_owned()),
+            answer: long_answer
+                .clone()
+                .unwrap_or_else(|| short_answer.to_owned()),
             legacy_answer_binding,
             refuse_at,
             submit_during_answer,
@@ -5277,7 +5317,7 @@ fn check_ordinary_submissions(
                     }
                     assert_eq!(
                         writes.concat(),
-                        format!("{heading}About: 24 / 6\nQ: {QUESTION}\n\nA: Four.\n")
+                        format!("{heading}About: 24 / 6\nQ: {QUESTION}\n\nA: {short_answer}\n")
                     );
                     scene.borrow_mut().push(writes.concat());
                     let mut workflow = service.into_workflow();
@@ -5287,7 +5327,7 @@ fn check_ordinary_submissions(
                         .unwrap()
                         .progress_idle(workflow.service_health.as_mut().unwrap())?;
                     assert!(ledger.inspect(attempt.conversation, false)?.iter().any(|record| {
-                        matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
+                        matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some(short_answer)
                             && turn.outcome == Outcome::Completed && turn.completion.is_some())
                     }));
                     drop(workflow);

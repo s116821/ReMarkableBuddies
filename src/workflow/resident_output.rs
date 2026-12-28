@@ -461,6 +461,11 @@ pub trait ResidentOutputBackend {
         self.supports_page_text(text, new_page)
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    fn supports_answer_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
+        false
+    }
+
     /// Backends that discard post-render diagnostics can skip the native capture.
     /// Keep existing recorders enabled unless they explicitly opt out.
     fn needs_rendered_capture(&self) -> bool {
@@ -640,6 +645,16 @@ pub trait ResidentOutputBackend {
 /// history system. No native lease constructor is exposed by this coordinator.
 pub trait ResidentRenderer {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()>;
+
+    #[cfg(feature = "installed-resident-output")]
+    fn insert_answer(
+        &mut self,
+        _conversation: Uuid,
+        _edit: remarkable_open_sdk::native_adapter::TextInsertion,
+        _lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<()> {
+        anyhow::bail!("Reader editor insertion unavailable")
+    }
 
     #[cfg(feature = "installed-resident-output")]
     fn render_after_heading(
