@@ -369,7 +369,7 @@ impl Workflow {
     ) -> Result<(SourceObservation, Vec<u8>)> {
         input.require_quiet()?;
         // Start observing before the editor can save the clear.
-        let mut watch = notebook
+        let watch = notebook
             .scene_path(selected)
             .and_then(SceneEvents::new)
             .ok();
@@ -382,37 +382,59 @@ impl Workflow {
         clear(self, input)?;
         let save_limit = Instant::now() + SAVE_BUDGET;
         let deadline = request_deadline.map_or(save_limit, |end| end.min(save_limit));
-        let mut progress = || {
-            self.check_request_progress()?;
-            input.require_quiet()
-        };
-        loop {
-            progress()?;
-            let (cleared, scene) = draft_scene(identity, &selected.facts)?;
-            ensure!(
-                crate::workflow::conversation_dispatch::same_page_visit(expected, &cleared),
-                "Editor visit changed after clearing the draft"
-            );
-            if let Some(watch) = &mut watch {
-                if !watch.stable()? {
-                    watch.wait_for_save(deadline, &mut progress)?;
+        confirm_cleared_draft(
+            watch,
+            deadline,
+            expected,
+            previous,
+            text,
+            || draft_scene(identity, &selected.facts),
+            || {
+                self.check_request_progress()?;
+                input.require_quiet()
+            },
+        )
+    }
+}
+
+fn confirm_cleared_draft(
+    mut watch: Option<SceneEvents>,
+    deadline: Instant,
+    expected: &SourceObservation,
+    previous: &native_text::NativeText,
+    text: &str,
+    mut read: impl FnMut() -> Result<(SourceObservation, Vec<u8>)>,
+    mut progress: impl FnMut() -> Result<()>,
+) -> Result<(SourceObservation, Vec<u8>)> {
+    loop {
+        progress()?;
+        let (cleared, scene) = match &mut watch {
+            Some(events) => {
+                let Some(sample) = events.sample_after_input(&mut read)? else {
+                    events.wait_for_save(deadline, &mut progress)?;
                     continue;
-                }
+                };
+                sample
             }
-            let page = native_text::read(&scene)?;
-            if &page == previous {
-                return Ok((cleared, scene));
-            }
-            // A saved copy of this draft can precede the clear save.
-            ensure!(
-                TopInsertion::Draft.read(previous, &page)? == text,
-                "Editor changed more than the submitted draft"
-            );
-            watch
-                .as_mut()
-                .context("Editor clear save is pending without a scene watch")?
-                .wait_for_save(deadline, &mut progress)?;
+            None => read()?,
+        };
+        ensure!(
+            crate::workflow::conversation_dispatch::same_page_visit(expected, &cleared),
+            "Editor visit changed after clearing the draft"
+        );
+        let page = native_text::read(&scene)?;
+        if &page == previous {
+            return Ok((cleared, scene));
         }
+        // A saved copy of this draft can precede the clear save.
+        ensure!(
+            TopInsertion::Draft.read(previous, &page)? == text,
+            "Editor changed more than the submitted draft"
+        );
+        watch
+            .as_mut()
+            .context("Editor clear save is pending without a scene watch")?
+            .wait_for_save(deadline, &mut progress)?;
     }
 }
 
@@ -1247,12 +1269,12 @@ impl<'a> StockTypedPage<'a> {
         let until = Instant::now() + SAVE_BUDGET;
         loop {
             require_target(self.workflow, &self.notebook, &selected, self.input)?;
-            output.scene.watch.ready()?;
-            let scene = self
-                .notebook
-                .scene(&selected)?
-                .context("Typed stock scene disappeared")?;
-            if output.scene.watch.stable()? {
+            let scene = output.scene.watch.sample_after_input(|| {
+                self.notebook
+                    .scene(&selected)?
+                    .context("Typed stock scene disappeared")
+            })?;
+            if let Some(scene) = scene {
                 if digest(&scene) != self.state.seal {
                     confirm_started_prefix(
                         &self.previous,
@@ -1262,7 +1284,9 @@ impl<'a> StockTypedPage<'a> {
                 }
                 break;
             }
-            ensure!(Instant::now() < until, "Typed stock prefix kept changing");
+            output.scene.watch.wait_for_save(until, &mut || {
+                require_target(self.workflow, &self.notebook, &selected, self.input)
+            })?;
         }
         let mut metadata = StockMetadataCache::default();
         let mut guard = || {
