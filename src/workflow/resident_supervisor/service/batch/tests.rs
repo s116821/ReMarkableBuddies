@@ -176,7 +176,7 @@ fn production_shaped_batch_refuses_duplicate_units_fields_unknowns_and_policy_sk
         (0, "Restart", "no", false),
         (1, "NotifyAccess", "all", false),
         (1, "Restart", "no", false),
-        (1, "Requires", "system.slice sysinit.target", true),
+        (1, "Requires", "sysinit.target system.slice", true),
         (
             1,
             "Requires",
