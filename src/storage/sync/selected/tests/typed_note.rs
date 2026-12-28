@@ -482,6 +482,7 @@ pub(super) fn exercise(
         Some(&prepared),
         &mut model,
         crate::conversation::AttemptReason::ProviderFailure,
+        false,
     )?;
     assert_eq!(model.calls, 5);
     let current = reader
@@ -508,6 +509,19 @@ pub(super) fn exercise(
     assert!(notice.draft().is_none());
     let mut failed = vec![question.exchange];
     let mut reopened = opened;
+    let mut claim_page = |policy, binding, submitted, saved: &SourceObservation| {
+        reopened.visit = saved.visit.clone();
+        let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+            &binding,
+            &reopened,
+            saved
+                .content_revision
+                .as_deref()
+                .context("missing saved notice")?,
+            saved,
+        )?;
+        SharedStockReader::claim_editor(reader, policy, binding, submitted, &proof)
+    };
     // The next two requests fail at different points, first during encoding,
     // then while reading the selected context. Both keep the saved question.
     for oversized in [true, false] {
@@ -526,18 +540,7 @@ pub(super) fn exercise(
         };
         assert!(submit(WriterDisplay::Notice(revision)).is_err());
         let submitted = submit(notice)?;
-        reopened.visit = saved.visit.clone();
-        let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
-            &binding,
-            &reopened,
-            saved
-                .content_revision
-                .as_deref()
-                .context("missing saved notice")?,
-            &saved,
-        )?;
-        let (scope, token) =
-            SharedStockReader::claim_editor(reader, policy, binding, submitted, &proof)?;
+        let (scope, token) = claim_page(policy, binding, submitted, &saved)?;
         let following = if oversized {
             assert!(
                 scope.editor_context(&claimed).is_err(),
@@ -575,6 +578,7 @@ pub(super) fn exercise(
             following.as_ref(),
             &mut model,
             crate::conversation::AttemptReason::RequestFailed,
+            false,
         )?;
         failed.push(scope.user().exchange);
         assert_eq!(model.calls, 5, "preparation must not send a request");
@@ -589,12 +593,80 @@ pub(super) fn exercise(
         user(&draft),
         &draft,
         notice,
-    )?
-    .context(reader, &policy, &binding)?;
-    assert!(resumed
+    )?;
+    let prepared = resumed.context(reader, &policy, &binding)?;
+    assert!(prepared
         .context
         .history()
         .iter()
         .all(|turn| !failed.contains(&turn.exchange)));
+
+    // Retain a real answer that cannot be displayed and fills the next
+    // request's history budget. The saved-answer notice still accepts Submit.
+    let (scope, claim) = claim_page(policy, binding, resumed, &saved)?;
+    let long_answer = "x".repeat(24 * 1024);
+    let (saved, notice, draft) = scope.check_saved_answer_notice(&claim, &long_answer)?;
+    let (policy, token) = open()?;
+    let binding = bound(&token)?;
+    let submitted = submit_native_after_writer(
+        reader,
+        &policy,
+        &binding,
+        &saved,
+        user(&draft),
+        &draft,
+        notice,
+    )?;
+    let (scope, claim) = claim_page(policy, binding, submitted, &saved)?;
+    let (saved, notice, next_draft) = scope.check_failed_followup(
+        &claim,
+        None,
+        &mut model,
+        crate::conversation::AttemptReason::RequestFailed,
+        true,
+    )?;
+    assert_eq!(model.calls, 5, "history limit must not send a request");
+    let (policy, token) = open()?;
+    let binding = bound(&token)?;
+    let records = SelectedDomainProjection::from_snapshot(
+        &reader
+            .writer_store()
+            .selected_snapshot(reader.scope(), MAX_ITEMS)?
+            .context("missing history-limit exchange")?,
+    )?
+    .inspect(receipt.conversation)?;
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Turn(turn)
+        if turn.outcome == Outcome::Generated && turn.text.as_deref() == Some(long_answer.as_str())
+            && turn.completion.is_none())));
+    let mut pair = records.iter().filter_map(|record| match record {
+        Record::Turn(turn) if turn.exchange == scope.user().exchange => Some(turn),
+        _ => None,
+    });
+    let question = pair.next().context("missing limited question")?;
+    let reply = pair.next().context("missing history-limit notice")?;
+    assert!(pair.next().is_none());
+    assert_eq!(question.text.as_deref(), Some(draft.as_str()));
+    assert_eq!(question.outcome, Outcome::Failed);
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::OutcomeFact(fact)
+        if fact.turn == question.id
+            && fact.reason == crate::conversation::AttemptReason::RequestFailed)));
+    assert_eq!(
+        reply.text.as_deref(),
+        Some(crate::conversation_feedback::HISTORY_LIMIT)
+    );
+    let next = submit_native_after_writer(
+        reader,
+        &policy,
+        &binding,
+        &saved,
+        user(&next_draft),
+        &next_draft,
+        notice,
+    )?;
+    assert_eq!(next.user().text.as_deref(), Some(next_draft.as_str()));
     Ok(())
 }

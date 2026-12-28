@@ -511,6 +511,10 @@ impl<'a> Dispatch<'a> {
             let installed_binding = page_binding.filter(|page| page.uses_bound_followup_source());
             Ok((preference, installed_binding, context))
         })();
+        let preparation_failure = prepared
+            .as_ref()
+            .err()
+            .map(crate::conversation_feedback::ReaderFailure::preparation);
         let (submission, prepared) = match input {
             ReaderInput::Text(request) => {
                 let prepared = prepared?;
@@ -604,22 +608,22 @@ impl<'a> Dispatch<'a> {
                 if refusal == Some(&AnswerRefusal::ProgressFailed) {
                     submission.check_current(ledger)?;
                 }
-                let reason =
+                let failure =
                     if refusal == Some(&AnswerRefusal::ProgressFailed) || progress().is_err() {
-                        AttemptReason::Canceled
+                        AttemptReason::Canceled.into()
                     } else if matches!(
                         refusal,
                         Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
                     ) {
-                        AttemptReason::ProviderFailure
+                        AttemptReason::ProviderFailure.into()
                     } else {
-                        AttemptReason::RequestFailed
+                        preparation_failure.unwrap_or_else(|| AttemptReason::RequestFailed.into())
                     };
                 let mut failed = persisted_user.clone();
-                let saved = if reason == AttemptReason::RequestFailed {
-                    ledger.fail_reader_follow_up_preparation(root, user_heads, failed)?
+                let saved = if failure.reason == AttemptReason::RequestFailed {
+                    ledger.fail_reader_follow_up_preparation(root, user_heads, failed, &failure)?
                 } else {
-                    failed.outcome = if reason == AttemptReason::Canceled {
+                    failed.outcome = if failure.reason == AttemptReason::Canceled {
                         Outcome::Canceled
                     } else {
                         Outcome::Failed
@@ -629,7 +633,7 @@ impl<'a> Dispatch<'a> {
                         root.clone(),
                         user_heads,
                         failed,
-                        reason.clone(),
+                        failure.reason.clone(),
                     )?
                 };
                 if saved.historical.records.contains(
@@ -637,7 +641,7 @@ impl<'a> Dispatch<'a> {
                 ) {
                     return Err(error.context(typed_reader::SavedReaderFeedback {
                         root: saved.historical.applied_root_revision,
-                        reason,
+                        failure,
                     }));
                 }
                 return Err(error);

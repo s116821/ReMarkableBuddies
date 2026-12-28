@@ -95,7 +95,7 @@ impl SharedReturn {
             content: Content::Notice {
                 question: failed.question?,
                 handwritten,
-                message: crate::conversation_feedback::describe_reason(&failed.reason, false).2,
+                message: failed.message,
                 root,
                 revision,
             },

@@ -135,7 +135,7 @@ enum AdvanceReason {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     StockReaderFailure(AttemptReason),
     Ordinary(AttemptReason),
-    ReaderFollowupPreparationFailed,
+    ReaderFollowupPreparationFailed(&'static str),
     #[cfg(target_os = "linux")]
     RestoredPageOutputUnavailable,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1569,9 +1569,11 @@ impl Ledger {
         expected_root: ExpectedHeads,
         expected_turn: ExpectedHeads,
         mut request: Turn,
+        failure: &crate::conversation_feedback::ReaderFailure,
     ) -> Result<WriteResult> {
         ensure!(
-            SubmittedUser::matches_reader(&request),
+            SubmittedUser::matches_reader(&request)
+                && failure.reason == AttemptReason::RequestFailed,
             "unexpected Reader follow-up"
         );
         request.outcome = Outcome::Failed;
@@ -1580,7 +1582,9 @@ impl Ledger {
             expected_root,
             expected_turn,
             request,
-            Some(AdvanceReason::ReaderFollowupPreparationFailed),
+            Some(AdvanceReason::ReaderFollowupPreparationFailed(
+                failure.message,
+            )),
             None,
             None,
             None,
@@ -1902,10 +1906,11 @@ impl Ledger {
         let unwritten = matches!(&reason, Some(AdvanceReason::NoTypedAnswerKeyAttempted));
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let unwritten = false;
-        let local_reader_failure = matches!(
-            &reason,
-            Some(AdvanceReason::ReaderFollowupPreparationFailed)
-        );
+        let preparation = match &reason {
+            Some(AdvanceReason::ReaderFollowupPreparationFailed(message)) => Some(*message),
+            _ => None,
+        };
+        let local_reader_failure = preparation.is_some();
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let stock_reader_failure = matches!(&reason, Some(AdvanceReason::StockReaderFailure(_)));
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
@@ -1914,7 +1919,7 @@ impl Ledger {
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             AdvanceReason::StockReaderFailure(reason) => Some(reason),
             AdvanceReason::Ordinary(reason) => Some(reason),
-            AdvanceReason::ReaderFollowupPreparationFailed => Some(AttemptReason::RequestFailed),
+            AdvanceReason::ReaderFollowupPreparationFailed(_) => Some(AttemptReason::RequestFailed),
             #[cfg(target_os = "linux")]
             AdvanceReason::RestoredPageOutputUnavailable => {
                 Some(AttemptReason::NativeOutputUnavailable)
@@ -1957,6 +1962,8 @@ impl Ledger {
         } else if let Some(reason) = &reason {
             let operation_kind = if stock_reader_failure {
                 "stock-reader-request-failure"
+            } else if preparation == Some(crate::conversation_feedback::HISTORY_LIMIT) {
+                "reader-follow-up-history-limit"
             } else if local_reader_failure {
                 "reader-follow-up-preparation-failure"
             } else {
@@ -2157,7 +2164,7 @@ impl Ledger {
                 &original.outcome,
                 &turn,
                 reason.as_ref(),
-                local_reader_failure,
+                preparation,
             )
         };
         root.updated_ms = turn.updated_ms;

@@ -300,12 +300,12 @@ impl Dispatch<'_> {
                         (now.document, now.page) != (scope.source.document, scope.source.page)
                             && scope.confirms_foreground_change(composer_bound, now)
                     }) {
-                        page.defer_reader_feedback(
+                        page.defer_reader_notice(
                             &binding,
                             generation,
                             feedback.root,
                             &shown,
-                            &feedback.reason,
+                            &feedback.failure,
                         );
                         return Ok(());
                     }
@@ -718,12 +718,12 @@ impl RequestScope {
 #[derive(Debug)]
 pub(super) struct SavedReaderFeedback {
     pub(super) root: Uuid,
-    pub(super) reason: AttemptReason,
+    pub(super) failure: crate::conversation_feedback::ReaderFailure,
 }
 
 impl std::fmt::Display for SavedReaderFeedback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.reason {
+        f.write_str(match self.failure.reason {
             AttemptReason::ProviderFailure => "Reader provider failure saved",
             _ => "Reader follow-up preparation failure saved",
         })
@@ -765,7 +765,7 @@ impl SavedReaderFeedback {
             reply.conversation == scope.conversation
                 && reply.exchange == scope.operation
                 && crate::conversation_feedback::is_opened_reply(&reply)
-                && crate::conversation_feedback::matches_saved_reason(&reply, &self.reason),
+                && reply.text.as_deref() == Some(self.failure.message),
             "saved reply is not feedback for this question"
         );
         question.revision = user.revision_id;

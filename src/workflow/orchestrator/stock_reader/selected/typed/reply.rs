@@ -6,6 +6,7 @@ use crate::{
         selected_reviewed_save::{LiveHandwrittenQuestion, LiveReaderQuestion},
         SelectedReaderAcknowledgment,
     },
+    conversation_feedback::ReaderFailure,
     memory::{Provider, QueryResult},
     workflow::resident_source::editor::{EditorReply, Offer, Submitted},
     writer::selected::TypedNote,
@@ -197,9 +198,10 @@ impl Workflow {
                     }
                     // Preserve the question on the page even if its source image or
                     // provider settings are unavailable. Save commands never need either.
-                    let mut prepared = scope
-                        .editor_context(&token)
-                        .and_then(|request| Ok((request, scope.engine()?)));
+                    let request = scope.editor_context(&token);
+                    let preparation_failure =
+                        request.as_ref().err().map(ReaderFailure::preparation);
+                    let mut prepared = request.and_then(|request| Ok((request, scope.engine()?)));
                     let response = {
                         let observer = RefCell::new(&mut *input);
                         let mut progress = || {
@@ -227,7 +229,8 @@ impl Workflow {
                             ),
                             Err(_) => scope.failed_route(
                                 &token,
-                                AttemptReason::RequestFailed,
+                                preparation_failure
+                                    .unwrap_or_else(|| AttemptReason::RequestFailed.into()),
                                 None,
                                 &mut progress,
                             ),
@@ -518,7 +521,7 @@ impl SharedStockReader {
     fn failed_route(
         &self,
         token: &SelectionToken,
-        reason: AttemptReason,
+        failure: impl Into<ReaderFailure>,
         memory: Option<&QueryResult>,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Route> {
@@ -529,7 +532,7 @@ impl SharedStockReader {
             &self.policy,
             &self.binding,
             token,
-            reason,
+            failure.into(),
             memory,
         )?;
         Ok(Route::Failed(Box::new(failed)))
@@ -834,6 +837,7 @@ impl SharedStockReader {
         request: Option<&SelectedReaderRequest>,
         model: &mut impl LLMEngine,
         expected: AttemptReason,
+        history_limit: bool,
     ) -> Result<(
         SourceObservation,
         crate::conversation::selected_reviewed_save::WriterDisplay,
@@ -858,18 +862,28 @@ impl SharedStockReader {
             }
             route(true)?
         } else {
-            // Fail the context read, leaving the separate result budget intact.
-            let mut reads = self.policy.reads(ReaderPhase::Submission)?;
-            assert!(reads.charge(u64::MAX, 0, 0, 0).is_err());
-            drop(reads);
+            if !history_limit {
+                // Fail the context read, leaving the separate result budget intact.
+                let mut reads = self.policy.reads(ReaderPhase::Submission)?;
+                assert!(reads.charge(u64::MAX, 0, 0, 0).is_err());
+            }
             let error = self
                 .editor_context(token)
                 .err()
                 .context("unexpected context")?;
-            assert!(error
-                .chain()
-                .any(|cause| cause.to_string() == "selected read budget exhausted"));
-            self.failed_route(token, AttemptReason::RequestFailed, None, &mut || Ok(()))?
+            if history_limit {
+                assert!(matches!(
+                    error.downcast_ref::<crate::conversation::ContextRefusal>(),
+                    Some(crate::conversation::ContextRefusal::SelectionRequired { .. })
+                ));
+            } else {
+                assert!(error
+                    .chain()
+                    .any(|cause| cause.to_string() == "selected read budget exhausted"));
+            }
+            self.failed_route(token, ReaderFailure::preparation(&error), None, &mut || {
+                Ok(())
+            })?
         };
         let Route::Failed(reply) = result else {
             anyhow::bail!("Shared request did not end in failure feedback");
@@ -878,7 +892,15 @@ impl SharedStockReader {
         assert_eq!(reply.reason, expected);
         assert_eq!(reply.question, self.user().text);
         assert!(pin_stock_feedback(&self.policy, &self.reader, token).is_err());
-        let message = crate::conversation_feedback::describe_reason(&reply.reason, false).2;
+        let message = reply.message;
+        assert_eq!(
+            message,
+            if history_limit {
+                crate::conversation_feedback::HISTORY_LIMIT
+            } else {
+                crate::conversation_feedback::describe_reason(&expected, false).2
+            }
+        );
         let question = self.user().text.as_deref().context("Missing question")?;
         let heading = format!(
             "{}\n\n{}",
@@ -964,10 +986,7 @@ impl SharedStockReader {
         let order = &self.binding.receipt().observed_order;
         let mut live = armed.observation().clone();
         live.visit = Uuid::new_v4().to_string();
-        let edited = staged_question_scene(&format!(
-            "{title}\n{draft}\n{}",
-            history.replace("could", "would")
-        ));
+        let edited = staged_question_scene(&format!("{title}\n{draft}\n{history}Edited."));
         live.content_revision = Some(digest(&edited));
         assert!(StockTypedBaseline::reopen_shared(&self.reader, &live, order, &edited)?.is_none());
         live.content_revision = Some(digest(&scene));

@@ -475,7 +475,7 @@ impl SelectedSubmission<false> {
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,
         accepted: &SelectionToken,
-        reason: AttemptReason,
+        failure: crate::conversation_feedback::ReaderFailure,
         memory: Option<&crate::memory::QueryResult>,
     ) -> Result<(selected_reader_output::feedback::FailureReply, Uuid)> {
         let _mode = reader
@@ -498,7 +498,7 @@ impl SelectedSubmission<false> {
                     &self.root,
                     &self.user_ref,
                     binding,
-                    reason,
+                    failure,
                     &mut reads,
                 )
             },

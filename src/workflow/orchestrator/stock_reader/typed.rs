@@ -1442,13 +1442,13 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             .then_some(&self.state)
     }
 
-    fn defer_reader_feedback(
+    fn defer_reader_notice(
         &mut self,
         binding: &HistoricalPageAssociation,
         generation: Uuid,
         root: Uuid,
         shown: &PageState,
-        reason: &AttemptReason,
+        failure: &crate::conversation_feedback::ReaderFailure,
     ) {
         if !matches!(self.visit, TypedVisit::Native { .. }) {
             return;
@@ -1463,7 +1463,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     scene: shown.seal.clone(),
                     question: shown.content.exchanges[0].turns[0].text.clone(),
                     handwritten: false,
-                    message: crate::conversation_feedback::describe_reason(reason, false).2,
+                    message: failure.message,
                 },
             );
         }

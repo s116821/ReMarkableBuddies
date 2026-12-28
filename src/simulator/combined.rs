@@ -2069,7 +2069,7 @@ fn stock_typed_followup_keeps_the_chat_and_only_the_latest_left_page_image() -> 
 fn typed_followup_presents_the_question_and_answer_on_the_original_conversation() -> Result<()> {
     use super::exchange_history::Case;
     exercise_typed_page(
-        false,
+        None,
         &[
             (false, None),
             (true, None),
@@ -3955,13 +3955,14 @@ fn unrenderable_typed_answer_survives_the_page_notice_and_reopen() -> Result<()>
 fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
     use super::exchange_history::Case;
     exercise_typed_page(
-        true,
+        Some(TypedPageFailure::Provider),
         &[
             (false, None),
             (true, Some(Case::Refused)),
             (true, Some(Case::ChangedReadback)),
         ],
-    )
+    )?;
+    exercise_typed_page(Some(TypedPageFailure::HistoryLimit), &[(false, None)])
 }
 
 #[cfg(test)]
@@ -4478,8 +4479,14 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
 }
 
 #[cfg(test)]
+enum TypedPageFailure {
+    Provider,
+    HistoryLimit,
+}
+
+#[cfg(test)]
 fn exercise_typed_page(
-    provider_fails: bool,
+    failure: Option<TypedPageFailure>,
     cases: &[(bool, Option<super::exchange_history::Case>)],
 ) -> Result<()> {
     use super::exchange_history::{seed, Case, ModeledPage};
@@ -4488,6 +4495,14 @@ fn exercise_typed_page(
         SubmittedReaderPage,
     };
 
+    let history_limit = matches!(failure, Some(TypedPageFailure::HistoryLimit));
+    let provider_fails = matches!(failure, Some(TypedPageFailure::Provider));
+    let prior_answer = if history_limit {
+        // The answer fits by itself. Adding its question exceeds the history limit.
+        "4".repeat(16 * 1024)
+    } else {
+        "4".to_owned()
+    };
     for &(question_visible, fault) in cases {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
@@ -4517,7 +4532,7 @@ fn exercise_typed_page(
         let config = Config::default();
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let mut model = Model {
-            replies: ["4".to_owned(), "8".to_owned()].into(),
+            replies: [prior_answer.clone(), "8".to_owned()].into(),
             ..Default::default()
         };
         let first = scope(&ledger, conversation, &source)?;
@@ -4534,7 +4549,7 @@ fn exercise_typed_page(
             &draft,
             crate::conversation::CompletionEvidence {
                 native_operation: output.operation,
-                exact_text: "4".into(),
+                exact_text: prior_answer.clone(),
                 observation: source.clone(),
                 procedure: "modeled-readback".into(),
             },
@@ -4587,7 +4602,7 @@ fn exercise_typed_page(
             assert_eq!(earlier.turns[1].text, "4");
             Ok(())
         }));
-        let observe_save = !provider_fails && matches!(fault, None | Some(Case::Unknown));
+        let observe_save = failure.is_none() && matches!(fault, None | Some(Case::Unknown));
         let (observed, saves) = std::sync::mpsc::channel();
         if observe_save {
             let store = ledger.store().clone();
@@ -4642,10 +4657,10 @@ fn exercise_typed_page(
         drop((dispatch, ledger));
         let reopened = files.open()?;
         let answer = reopened.store().value(Namespace::Conversation, answer_id)?;
-        if provider_fails {
-            let error = result.expect_err("provider failed");
+        if failure.is_some() {
+            let error = result.expect_err("expected a saved failure");
             assert!(answer.is_none());
-            assert_eq!(model.seen.len(), 2);
+            assert_eq!(model.seen.len(), if history_limit { 1 } else { 2 });
             assert_eq!(page.calls, if question_visible { 1 } else { 2 });
             let stored = project(
                 &reopened,
@@ -4665,10 +4680,27 @@ fn exercise_typed_page(
                 feedback.id,
                 crate::conversation_feedback::opened_reply_id(user.exchange)
             );
-            assert_eq!(
-                feedback.text,
-                "The response service could not complete this request."
-            );
+            if history_limit {
+                use crate::conversation::{AttemptReason, ContextRefusal};
+                assert!(
+                    matches!(
+                        error.downcast_ref::<ContextRefusal>(),
+                        Some(ContextRefusal::SelectionRequired { .. })
+                    ),
+                    "{error:#}"
+                );
+                assert_eq!(feedback.text, crate::conversation_feedback::HISTORY_LIMIT);
+                assert!(reopened
+                    .inspect(conversation, false)?
+                    .iter()
+                    .any(|r| matches!(r, Record::OutcomeFact(fact)
+                        if fact.turn == user.id && fact.reason == AttemptReason::RequestFailed)));
+            } else {
+                assert_eq!(
+                    feedback.text,
+                    "The response service could not complete this request."
+                );
+            }
             assert_eq!(earlier, &original.exchanges[0]);
             if fault.is_none() {
                 let mut expected = original.clone();
@@ -4685,7 +4717,7 @@ fn exercise_typed_page(
                 None,
                 None,
                 &crate::conversation::ContextBudget {
-                    max_text_bytes: 8192,
+                    max_text_bytes: 32 * 1024,
                     max_turns: 16,
                     provider_token_limit: Some(2048),
                 },
@@ -4698,7 +4730,7 @@ fn exercise_typed_page(
             assert!(context
                 .turns
                 .iter()
-                .any(|turn| turn.text.as_deref() == Some("4")));
+                .any(|turn| turn.text.as_deref() == Some(prior_answer.as_str())));
             continue;
         }
         if let Some(fault) = fault {
