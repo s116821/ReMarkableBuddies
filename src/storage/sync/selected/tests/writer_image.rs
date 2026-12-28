@@ -2072,7 +2072,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         SharedNotice::Clarification,
         SharedNotice::NoSelection,
         SharedNotice::ProviderFailure,
-        SharedNotice::Unreadable,
+        SharedNotice::Unreadable(
+            r#"{"intent":"reader","reading":"private malformed transcription"}"#,
+        ),
+        SharedNotice::Unreadable(r#"{"intent":"clarify-export","request":"Save this"}"#),
         SharedNotice::SavedAnswer { reused: false },
         SharedNotice::SavedAnswer { reused: true },
     ] {
@@ -2417,7 +2420,7 @@ enum SharedNotice {
     Clarification,
     NoSelection,
     ProviderFailure,
-    Unreadable,
+    Unreadable(&'static str),
     SavedAnswer { reused: bool },
 }
 
@@ -2729,10 +2732,7 @@ fn check_installed_selected_first_page_using(
                         Some(SharedNotice::Clarification) => {
                             marked_question_reading("And this?").to_string()
                         }
-                        Some(SharedNotice::Unreadable) => {
-                            r#"{"intent":"reader","reading":"private malformed transcription"}"#
-                                .to_owned()
-                        }
+                        Some(SharedNotice::Unreadable(raw)) => raw.to_owned(),
                         Some(SharedNotice::ProviderFailure) => {
                             return Err(crate::llm::ProviderRefused.into())
                         }
@@ -3260,7 +3260,7 @@ fn check_installed_selected_first_page_using(
             Some(
                 SharedNotice::ProviderFailure
                     | SharedNotice::NoSelection
-                    | SharedNotice::Unreadable
+                    | SharedNotice::Unreadable(_)
             )
         ) {
             let error = result.expect_err("failed recognition reported success");
@@ -3462,7 +3462,7 @@ fn check_installed_selected_first_page_using(
                     ),
                     SharedNotice::SavedAnswer { .. } => unreachable!(),
                     SharedNotice::NoSelection => (None, "No usable source selection was found."),
-                    SharedNotice::Unreadable => (None, "This request could not be completed."),
+                    SharedNotice::Unreadable(_) => (None, "This request could not be completed."),
                     SharedNotice::ProviderFailure => (
                         None,
                         "The response service could not complete this request.",
@@ -4734,6 +4734,15 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             false,
             false,
             Failure::Unreadable(r#"{"intent":"unresolved"}"#),
+            false,
+        ),
+        (
+            1,
+            false,
+            false,
+            Failure::Unreadable(
+                r#"{"intent":"writer-circled","request":"Make a note","target":null}"#,
+            ),
             false,
         ),
         (1, false, false, Failure::Oversized, false),

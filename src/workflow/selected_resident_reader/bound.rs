@@ -735,7 +735,11 @@ impl Opened {
             (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => Err(
                 unreadable(anyhow::anyhow!("selected Reader interpretation absent")),
             ),
-            _ => anyhow::bail!("selected handwritten intent is unavailable"),
+            // The common parser also accepts routes this page cannot handle,
+            // including a circled note without a usable target.
+            _ => Err(unreadable(anyhow::anyhow!(
+                "selected handwritten intent is unavailable"
+            ))),
         }
     }
 
