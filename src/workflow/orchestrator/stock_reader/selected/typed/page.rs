@@ -320,7 +320,7 @@ impl<'a> Question<'a> {
     ) -> Result<Option<StockTypedBaseline>> {
         let target = self.target;
         let mut interrupted = None;
-        let message = crate::conversation_feedback::describe_reason(&reply.reason, false).2;
+        let message = reply.message;
         let result = save_notice(scope, &reply.selection, (revision, message), |tail| {
             if let Err(error) = self.confirm_tail(scope, input, identity) {
                 // Only this pre-write interruption is eligible. A failed send
@@ -489,6 +489,7 @@ fn arm_notice(
         revision,
     )?;
     if message == crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+        || message == crate::conversation_feedback::HISTORY_LIMIT
         || [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
             .iter()
             .any(|reason| message == crate::conversation_feedback::describe_reason(reason, false).2)

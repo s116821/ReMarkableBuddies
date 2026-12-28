@@ -1,10 +1,12 @@
 //! One terminal reply on an admitted selected Reader page.
 use super::*;
+use crate::conversation_feedback::ReaderFailure;
 
 pub(crate) struct FailureReply {
     pub(crate) selection: SelectionToken,
     pub(crate) question: Option<String>,
     pub(crate) reason: AttemptReason,
+    pub(crate) message: &'static str,
     pub(crate) locally_owned_binding: bool,
     /// Accepted root and reply revisions for a saved handwritten notice.
     pub(crate) recognition_notice: Option<(Uuid, Uuid)>,
@@ -14,8 +16,9 @@ pub(in crate::conversation) fn request_failure_records(
     actor: Uuid,
     root: &mut Root,
     user: &mut Turn,
-    reason: &AttemptReason,
+    failure: &ReaderFailure,
 ) -> Result<[Envelope; 2]> {
+    let reason = &failure.reason;
     let unread_selection = *reason == AttemptReason::NoSelection
         && user.outcome == Outcome::Prepared
         && user.text.is_none();
@@ -43,7 +46,7 @@ pub(in crate::conversation) fn request_failure_records(
     } else {
         user.outcome = Outcome::Failed;
     }
-    let mut reply = crate::conversation_feedback::opened_failure_reply(user, reason);
+    let mut reply = crate::conversation_feedback::opened_reply(user, failure.message);
     reply.outcome = Outcome::Failed;
     reply.sequence = root.next_sequence;
     root.next_sequence = root
@@ -85,15 +88,17 @@ impl SelectedAdmission {
         original_root: &IntentRecordRef,
         original_user: &IntentRecordRef,
         opening: &SelectedBindingCandidate,
-        reason: AttemptReason,
+        failure: impl Into<ReaderFailure>,
         reads: &mut SelectedReadBudget,
     ) -> Result<(FailureReply, Uuid)> {
+        let failure = failure.into();
+        let reason = &failure.reason;
         ensure!(
             self.uses_store_ref(store) && accepted.scope() == self.scope(),
             "foreign selected failure Store"
         );
         ensure!(
-            reason != AttemptReason::NoSelection,
+            *reason != AttemptReason::NoSelection,
             "no-selection notice requires first recognition"
         );
         let snapshot = store
@@ -133,11 +138,11 @@ impl SelectedAdmission {
                     || (receipt.evidence_origin == settlement::STOCK_READER_ORIGIN
                         && user.outcome == Outcome::Prepared
                         && user.text.is_none()
-                        && reason != AttemptReason::UnclearRequest)),
+                        && *reason != AttemptReason::UnclearRequest)),
             "selected failure requires the original admitted request"
         );
         let (mut root, mut user) = (root.clone(), user.clone());
-        let records = request_failure_records(store.actor_id, &mut root, &mut user, &reason)?;
+        let records = request_failure_records(store.actor_id, &mut root, &mut user, &failure)?;
         let locally_owned_binding = matches!(
             projection.head(Namespace::Conversation, binding),
             Some((head, Some(Record::Binding(_)))) if head.actor_id == store.actor_id
@@ -205,7 +210,8 @@ impl SelectedAdmission {
             FailureReply {
                 selection: publication.token,
                 question,
-                reason,
+                reason: failure.reason,
+                message: failure.message,
                 locally_owned_binding,
                 recognition_notice,
             },

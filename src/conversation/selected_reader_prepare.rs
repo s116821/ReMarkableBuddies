@@ -248,7 +248,8 @@ impl ResidentPrepared {
             user.outcome == Outcome::Prepared && user.text.is_none(),
             "recognition failure had an interpreted request"
         );
-        let terminal = request_failure_records(actor, &mut root, &mut user, reason)?;
+        let terminal =
+            request_failure_records(actor, &mut root, &mut user, &reason.clone().into())?;
         let notice_revision = terminal[0].revision_id;
         root_record.payload = serde_json::to_value(Record::Root(root))?;
         user_record.payload = serde_json::to_value(Record::Turn(user))?;

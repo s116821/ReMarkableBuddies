@@ -198,6 +198,18 @@ pub trait SubmittedReaderPage: PageBackend {
         }
     }
 
+    /// Preserve the saved notice when a page supports specific failure messages.
+    fn defer_reader_notice(
+        &mut self,
+        binding: &crate::conversation::HistoricalPageAssociation,
+        generation: Uuid,
+        root: Uuid,
+        shown: &PageState,
+        failure: &crate::conversation_feedback::ReaderFailure,
+    ) {
+        self.defer_reader_feedback(binding, generation, root, shown, &failure.reason);
+    }
+
     /// Recheck the observation used to settle a completed typed answer.
     fn observe_typed_answer(
         &mut self,

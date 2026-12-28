@@ -9,6 +9,42 @@ pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
 pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history.";
 pub(crate) const RESEARCH_KEY_UNAVAILABLE: &str =
     "I couldn't access the web research key. Check the API key in Manager.";
+pub(crate) const HISTORY_LIMIT: &str =
+    "This conversation is too long. Start a new conversation to continue.";
+
+/// Keep the exact display text with the failure through publication and return.
+/// The stored fact still uses the existing request failure category.
+#[derive(Debug)]
+pub struct ReaderFailure {
+    pub(crate) reason: AttemptReason,
+    pub(crate) message: &'static str,
+}
+
+impl From<AttemptReason> for ReaderFailure {
+    fn from(reason: AttemptReason) -> Self {
+        Self {
+            message: describe_reason(&reason, false).2,
+            reason,
+        }
+    }
+}
+
+impl ReaderFailure {
+    pub(crate) fn preparation(error: &anyhow::Error) -> Self {
+        if matches!(
+            error.downcast_ref::<crate::conversation::ContextRefusal>(),
+            Some(crate::conversation::ContextRefusal::SelectionRequired { .. })
+        ) {
+            Self {
+                reason: AttemptReason::RequestFailed,
+                message: HISTORY_LIMIT,
+            }
+        } else {
+            AttemptReason::RequestFailed.into()
+        }
+    }
+}
+
 pub(crate) const MISSING_DRAFT: &str = "There is no saved draft to refine in this conversation.";
 pub(crate) const MISSING_MARK: &str = "I couldn't make a note from the saved selection.";
 const RETIRED_NOTEBOOK_NOTICE: &str =
@@ -60,11 +96,11 @@ pub(crate) fn composer_failure_reply(
     previous: &Outcome,
     turn: &Turn,
     reason: Option<&AttemptReason>,
-    preparation_failed: bool,
+    preparation: Option<&'static str>,
 ) -> Option<Turn> {
     let reason = reason?;
     if !(reason == &AttemptReason::ProviderFailure
-        || (preparation_failed && reason == &AttemptReason::RequestFailed))
+        || (preparation.is_some() && reason == &AttemptReason::RequestFailed))
         || previous != &Outcome::Interpreted
         || turn.outcome != Outcome::Failed
         || turn.role != Role::User
@@ -74,15 +110,22 @@ pub(crate) fn composer_failure_reply(
     {
         return None;
     }
-    Some(opened_failure_reply(turn, reason))
+    Some(opened_reply(
+        turn,
+        preparation.unwrap_or_else(|| describe_reason(reason, false).2),
+    ))
 }
 
 pub(crate) fn opened_failure_reply(turn: &Turn, reason: &AttemptReason) -> Turn {
+    opened_reply(turn, describe_reason(reason, false).2)
+}
+
+pub(crate) fn opened_reply(turn: &Turn, message: &'static str) -> Turn {
     Turn {
         id: opened_reply_id(turn.exchange),
         sequence: 0,
         role: Role::Assistant,
-        text: Some(describe_reason(reason, false).2.to_owned()),
+        text: Some(message.to_owned()),
         created_ms: turn.updated_ms,
         sources: vec![],
         correction_of: None,
@@ -151,6 +194,9 @@ pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
 // Previously saved notices keep their exact wording in history and backups.
 pub(crate) fn matches_saved_reason(turn: &Turn, reason: &AttemptReason) -> bool {
     turn.text.as_deref() == Some(describe_reason(reason, false).2)
+        || (*reason == AttemptReason::RequestFailed
+            && turn.mode == Mode::Reader
+            && turn.text.as_deref() == Some(HISTORY_LIMIT))
         || (*reason == AttemptReason::ProviderFailure
             && turn.mode == Mode::Reader
             && turn.text.as_deref() == Some(RESEARCH_KEY_UNAVAILABLE))

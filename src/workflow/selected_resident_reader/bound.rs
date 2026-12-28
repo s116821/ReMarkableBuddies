@@ -552,6 +552,7 @@ impl Opened {
                 crate::conversation::selected_reader_output::feedback::FailureReply {
                     selection,
                     question: None,
+                    message: crate::conversation_feedback::describe_reason(&reason, false).2,
                     reason,
                     locally_owned_binding: false,
                     recognition_notice,
