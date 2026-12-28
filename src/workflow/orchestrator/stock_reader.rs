@@ -2172,7 +2172,7 @@ impl<C> StockReplySave<C> {
         notebook: &Notebook,
         check_session: impl Fn(&str) -> Result<()>,
     ) -> Result<Option<(String, native_text::NativeText)>> {
-        if !self.scene.watch.ready()? {
+        if !self.scene.watch.submitted_save_ready()? {
             return Ok(None);
         }
         check_session(&self.opened.session)?;
@@ -4223,8 +4223,16 @@ LastOpen=@ByteArray({document})
                         vec![],
                     )?;
                 }
+                // A can be between files while B remains open. Neither the
+                // retired scene nor an unrelated save can confirm the reply.
+                fs::rename(&scene_path, scene_path.with_extension("old"))?;
                 let replacement = path.join(document.to_string()).join("next.tmp");
                 fs::write(&replacement, &full)?;
+                assert!(saves
+                    .progress(&notebook, &reopened, |_| panic!("read before replacement"))
+                    .is_none());
+                assert_eq!(saves.previous.is_some(), !notice);
+                assert_eq!(saves.current.is_some(), notice);
                 fs::rename(replacement, &scene_path)?;
                 let baseline = saves.progress(&notebook, &reopened, session);
                 assert!(saves.current.is_none());

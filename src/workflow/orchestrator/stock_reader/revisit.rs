@@ -483,6 +483,8 @@ pub(in crate::workflow) fn check_returned_error(
                 "\nA: The response service could not complete this request.\n"
             );
             start()?;
+            // The editor can replace the question before acknowledging input.
+            fs::rename(&path, path.with_extension("old"))?;
             fs::write(
                 &path,
                 staged_question_scene(&format!("{saved}{}", edit.text)),

@@ -219,7 +219,12 @@ impl SharedReturn {
         pending.saved.scene.scene_owner = (metadata.uid(), metadata.gid());
         let ledger = Ledger::new(reader.writer_store().clone());
         assert!(!pending.confirm(&ledger, runtime)?);
-        fs::write(&path, &completed)?;
+        fs::rename(&path, path.with_extension("old"))?;
+        assert!(!pending.confirm(&ledger, runtime)?);
+        let replacement = path.with_extension("tmp");
+        fs::write(&replacement, &completed)?;
+        assert!(!pending.confirm(&ledger, runtime)?);
+        fs::rename(replacement, &path)?;
         assert!(pending.confirm(&ledger, runtime)?);
         live.content_revision = Some(digest(&completed));
         live.visit = Uuid::new_v4().to_string();
