@@ -1302,7 +1302,7 @@ fn compose_answer<M: LLMEngine>(
             images,
             usable,
             preference,
-            (history, crate::memory::context::AnswerTarget::StockNotebook),
+            (history, crate::memory::context::AnswerTarget::Notebook),
             &mut || {
                 attempt.model_progress()?;
                 progress()

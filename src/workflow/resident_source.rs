@@ -6701,11 +6701,17 @@ pub(crate) mod tests {
                         );
                         if let Some(out) = &notice {
                             let owner = workflow.resident_source.as_mut().unwrap();
-                            out.replace(owner.check_deferred_handwritten_notice(
+                            let deferred = owner.check_deferred_handwritten_notice(
                                 reader.as_ref(),
                                 &saved.borrow().concat(),
                                 reopen_policy(reader.as_ref())?,
-                            )?);
+                            );
+                            // A failed foreground turn can also leave just the question.
+                            // Keep its cause when the deferred-notice probe fails.
+                            out.replace(deferred.with_context(|| match &result {
+                                Err(error) => format!("Reader turn failed: {error:#}"),
+                                Ok(()) => "check notice after leaving the question".to_owned(),
+                            })?);
                         } else {
                             owner.check_deferred_handwritten_answer(&saved.borrow().concat())?;
                         }

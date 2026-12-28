@@ -2368,7 +2368,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         if attempt.selected_resident() {
             let joined = self.memory.as_deref().zip(retrieved.as_ref());
             let target = if require_answer {
-                crate::memory::context::AnswerTarget::BoundReader
+                crate::memory::context::AnswerTarget::Notebook
             } else {
                 crate::memory::context::AnswerTarget::Ascii
             };
