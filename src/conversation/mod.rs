@@ -145,7 +145,9 @@ enum AdvanceReason {
 }
 impl Ledger {
     pub(crate) fn has_deleted_root(store: &Store, conversation: Uuid) -> Result<bool> {
-        let Some(parent) = store.tombstone_parent(Namespace::Conversation, conversation)? else {
+        let Some(parent) =
+            store.sole_value_parent(Namespace::Conversation, conversation, Kind::Tombstone)?
+        else {
             return Ok(false);
         };
         Ok(matches!(Self::decode(&parent), Ok(Record::Root(root)) if root.id == conversation))
@@ -2874,6 +2876,9 @@ impl Ledger {
         if let Some(before) = before {
             records
                 .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
+            if let Some(page) = binding.filter(|page| page.locally_installed()) {
+                include_saved_reader_answers(self.store(), &mut records, page.receipt())?;
+            }
         }
         let unconfirmed_outputs = binding
             .map(|binding| unconfirmed_reader_turns(&records, binding.receipt()))
@@ -3291,6 +3296,93 @@ impl Ledger {
 
 #[cfg(test)]
 mod append_replay_tests;
+
+// A Local keyboard refusal marks the generated reply Failed and appends a
+// separate notice. Recover its model role only in this submitted reply's
+// private history, before normal range and size checks. Never change delivery.
+fn include_saved_reader_answers(
+    store: &Store,
+    records: &mut [Record],
+    binding: &BindingReceipt,
+) -> Result<()> {
+    use crate::conversation_feedback::{is_opened_reply, SAVED_ANSWER_UNDISPLAYABLE};
+
+    // Ledger::inspect places the unique chronological turns before their evidence.
+    let end = records.partition_point(|r| matches!(r, Record::Turn(_)));
+    let (turns, evidence) = records.split_at_mut(end);
+    if !binding
+        .observed_order
+        .windows(2)
+        .any(|pair| pair == [binding.source.page, binding.observed_page])
+    {
+        return Ok(());
+    }
+    let refused: BTreeSet<_> = evidence
+        .iter()
+        .filter_map(|record| match record {
+            Record::OutcomeFact(fact)
+                if fact.conversation == binding.conversation
+                    && fact.outcome == Outcome::Failed
+                    && fact.reason == AttemptReason::NativeOutputUnavailable
+                    && fact.settlement.is_none() =>
+            {
+                Some(fact.turn)
+            }
+            _ => None,
+        })
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    for i in 2..turns.len() {
+        let [Record::Turn(question), Record::Turn(answer), Record::Turn(notice)] =
+            &mut turns[i - 2..=i]
+        else {
+            continue;
+        };
+        if answer.outcome == Outcome::Failed
+            && refused.contains(&answer.id)
+            && answer.conversation == binding.conversation
+            && answer.role == Role::Assistant
+            && answer.mode == Mode::Reader
+            && answer.completion.is_none()
+            && answer.correction_of.is_none()
+            && answer.text.as_deref().is_some_and(|s| !s.trim().is_empty())
+            && answer.exchange == question.exchange
+            && answer.sources == question.sources
+            && notice.exchange == answer.exchange
+            && notice.mode == Mode::Reader
+            && notice.completion.is_none()
+            && notice.text.as_deref() == Some(SAVED_ANSWER_UNDISPLAYABLE)
+            && is_opened_reply(notice)
+            && evidence.iter().any(|r| {
+                matches!(r, Record::ResidentCapture(capture)
+                if capture.before.document == binding.source.document
+                    && capture.before.page == binding.source.page
+                    && capture.owns_reader_question(question))
+            })
+        {
+            // Prepared requests can fail too. Require the exact answer Buddy
+            // retained before its display attempt, including the same text.
+            let Some(parent) =
+                store.sole_value_parent(Namespace::Conversation, answer.id, Kind::Value)?
+            else {
+                continue;
+            };
+            if let Record::Turn(mut generated) = Ledger::decode(&parent)? {
+                if generated.outcome != Outcome::Generated {
+                    continue;
+                }
+                generated.updated_ms = answer.updated_ms;
+                generated.outcome = Outcome::Failed;
+                if generated == *answer {
+                    answer.outcome = Outcome::Generated;
+                }
+            }
+        }
+    }
+    Ok(())
+}
 
 // Reconciliation alone is insufficient. Only ordinary page output facts
 // can identify a reconciled turn as an already-generated answer.

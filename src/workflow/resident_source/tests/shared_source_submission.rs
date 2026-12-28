@@ -3721,15 +3721,19 @@ fn installed_reader_keeps_a_long_answer_and_only_explains_a_definite_refusal() -
     use SubmissionFailure::{AnswerTooLong, AnswerWriteUncertain};
 
     check_ordinary_submissions(
+        [(
+            None,
+            Submission::Reader,
+            false,
+            false,
+            Some(AnswerTooLong),
+            None,
+        )],
+        false,
+        Some(SavedReadback::ReaderNotice),
+    )?;
+    check_ordinary_submissions(
         [
-            (
-                None,
-                Submission::Reader,
-                false,
-                false,
-                Some(AnswerTooLong),
-                None,
-            ),
             (
                 None,
                 Submission::Reader,
@@ -6669,6 +6673,8 @@ fn check_ordinary_submissions(
                 .context("no saved Buddy title")?;
             let draft = if writer_readback {
                 "Actually I meant summary, not note."
+            } else if long_answer.is_some() {
+                "Shorten that.\n\n"
             } else {
                 "I meant 24/6\n\n"
             };
@@ -6725,7 +6731,7 @@ fn check_ordinary_submissions(
                         }
                         _ => None,
                     })
-                    .context("missing original page after an unreadable selection")?;
+                    .context("missing original page after a Reader notice")?;
                 let mut images = Vec::new();
                 for bytes in ledger.stored_resident_images(capture.id)?.images {
                     let encoded = STANDARD.encode(bytes);
@@ -6735,15 +6741,61 @@ fn check_ordinary_submissions(
                 }
                 assert!(!images.is_empty());
                 let submitted = armed.retain_live(&ledger, ConversationId::new_v4(), draft)?;
+                let prior = long_answer
+                    .as_deref()
+                    .map(|answer| (QUESTION, Some((answer, "generated"))));
+                if prior.is_some() {
+                    let HistoricalPageAssociationInspection::HistoricalCandidate(page) =
+                        ledger.inspect_page_association(conversation, document, opened)?
+                    else {
+                        anyhow::bail!("missing saved-answer page");
+                    };
+                    let prior_turns = |before| {
+                        ledger.reader_prior_context(
+                            conversation,
+                            None,
+                            before,
+                            Some(&page),
+                            &ContextBudget {
+                                max_text_bytes: QUESTION.len(),
+                                max_turns: 6,
+                                provider_token_limit: Some(4096),
+                            },
+                            |_| Ok(1),
+                        )
+                    };
+                    // The output failure alone cannot supply an answer. Once the
+                    // matching notice exists, the full answer must fit the budget.
+                    let end = submitted.turn().sequence;
+                    let without_notice = prior_turns(end.checked_sub(1))?;
+                    assert_eq!(without_notice.turns.len(), 1);
+                    assert_eq!(without_notice.turns[0].text.as_deref(), Some(QUESTION));
+                    assert!(matches!(prior_turns(Some(end)), Err(error)
+                        if error.is::<crate::conversation::ContextRefusal>()));
+                }
                 super::installed_reader_memory::check_submitted_reader(
                     &ledger,
                     &config,
                     submitted,
                     visit,
-                    None,
+                    prior,
                     Some(&images),
                     None,
                 )?;
+                if let Some(answer) = long_answer.as_deref() {
+                    let original = records
+                        .iter()
+                        .find(|record| {
+                            matches!(record,
+                                Record::Turn(turn) if turn.text.as_deref() == Some(answer)
+                                    && turn.outcome == Outcome::Failed && turn.completion.is_none()
+                            )
+                        })
+                        .context("expected the retained undelivered answer")?;
+                    assert!(ledger.inspect(conversation, false)?.contains(original));
+                    assert_eq!(written.borrow().len(), write_count);
+                    assert_eq!(steps.get(), 2, "no recognition or answer replay");
+                }
             }
         }
         if let (Some(scene), Some(readback)) = (
