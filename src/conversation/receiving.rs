@@ -85,8 +85,13 @@ pub(crate) fn model_history_with_input<'a>(
         .collect()
 }
 
-#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 impl ContextView {
+    /// Hosting a conversation in a notebook does not make that notebook a source.
+    pub(crate) fn bound_memory_document(&self, document: Uuid) -> Option<Uuid> {
+        (!self.resident_captures.is_empty() || !self.sources.is_empty()).then_some(document)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn reader_history_prompt(&self) -> Result<Option<String>> {
         if self.turns.is_empty() {
             return Ok(None);

@@ -571,7 +571,7 @@ impl SharedStockReader {
             .map(|provider| {
                 use crate::memory::{Query, Status};
                 let mut query = Query::new(text.to_owned(), self.user().created_ms);
-                query.document = Some(self.submitted.visit().document);
+                query.document = source.bound_memory_document(self.submitted.visit().document);
                 let reserved = {
                     let mut reads = self.policy.reads(ReaderPhase::Result)?;
                     crate::memory::selected::reserve_reader_query(&mut reads, false)?
@@ -731,12 +731,19 @@ impl SharedStockReader {
 
         // Script only the provider and editor. Use the normal composer
         // handoff, answer claim and save on the page opened by Blank Start.
-        struct FirstAnswer(bool);
+        #[derive(Default)]
+        struct FirstAnswer {
+            submitted: bool,
+            saw_global: bool,
+        }
         impl LLMEngine for FirstAnswer {
             fn guarded_timeout(&self) -> Option<Duration> {
                 Some(Duration::from_secs(1))
             }
-            fn add_text_content(&mut self, _: &str) {}
+            fn add_text_content(&mut self, text: &str) {
+                assert!(!text.contains("notebook arithmetic convention"));
+                self.saw_global |= text.contains("global arithmetic convention");
+            }
             fn add_image_content(&mut self, _: &str) {
                 panic!("Blank Start sent an image")
             }
@@ -751,8 +758,8 @@ impl SharedStockReader {
             ) -> Result<String> {
                 progress()?;
                 handoff(&mut || {
-                    assert!(!self.0);
-                    self.0 = true;
+                    assert!(!self.submitted);
+                    self.submitted = true;
                     Ok(())
                 })?;
                 Ok("4".into())
@@ -771,7 +778,7 @@ impl SharedStockReader {
         shown.content_revision = Some(revision.clone());
         let proof =
             SelectedFirstOutputTarget::for_reused_native(&self.binding, opened, &revision, &shown)?;
-        let mut model = FirstAnswer(false);
+        let mut model = FirstAnswer::default();
         let Route::Answer(reply) = self.route(
             token,
             request,
@@ -783,7 +790,7 @@ impl SharedStockReader {
         else {
             anyhow::bail!("First typed question did not reach Reader");
         };
-        assert!(model.0);
+        assert!(model.submitted && model.saw_global);
         let (accepted, generated) = *reply;
         let (pin, pending, tail) =
             page::claim_answer(self, &proof, &accepted, &generated, |_| true)?;
