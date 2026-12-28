@@ -94,11 +94,8 @@ type AnswerExecution<'a> =
 #[derive(PartialEq, Eq)]
 pub(crate) enum AnswerTarget {
     Ascii,
-    /// A routed handwritten request in the resident editor uses plain ASCII.
-    #[cfg(any(target_os = "linux", test))]
-    BoundReader,
-    /// Saves the complete reply before reporting any keyboard limitation.
-    StockNotebook,
+    /// Both local and shared notebooks save the complete reply before checking keyboard support.
+    Notebook,
 }
 
 /// The selected resident receiver owns the joined submission for this payload.
@@ -151,7 +148,7 @@ pub(crate) fn answer_from_saved_notebook(
         images,
         memory,
         Some(preference),
-        (prior_history, AnswerTarget::StockNotebook),
+        (prior_history, AnswerTarget::Notebook),
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -257,7 +254,7 @@ fn answer_payload(
     ensure!(
         !answer.is_empty()
             && answer.len() <= 16_384
-            && (target == AnswerTarget::StockNotebook || answer.is_ascii())
+            && (notebook || answer.is_ascii())
             && !answer.eq_ignore_ascii_case("NONE")
             && !answer
                 .chars()
