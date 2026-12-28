@@ -24,6 +24,8 @@ pub struct SelectedBindingCandidate {
     root_revision: Uuid,
     binding_revision: Uuid,
     binding_actor: Uuid,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    no_turns: bool,
     receipt: BindingReceipt,
 }
 impl SelectedBindingCandidate {
@@ -39,6 +41,11 @@ impl SelectedBindingCandidate {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn binding_actor(&self) -> Uuid {
         self.binding_actor
+    }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn unused_page_revision(&self) -> Option<&str> {
+        self.no_turns
+            .then_some(self.receipt.persisted_revision.as_str())
     }
     pub fn receipt(&self) -> &BindingReceipt {
         &self.receipt
@@ -633,6 +640,7 @@ impl SelectedAdmission {
             root_revision,
             binding_revision,
             binding_actor: store.actor_id,
+            no_turns: true,
             receipt,
         })
     }
@@ -705,6 +713,8 @@ fn inspect_projection(
         root_revision: root_envelope.revision_id,
         binding_revision: binding_envelope.revision_id,
         binding_actor: binding_envelope.actor_id,
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        no_turns: root.next_sequence == 0,
         receipt: binding.receipt.clone(),
     })))
 }

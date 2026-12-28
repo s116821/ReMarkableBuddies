@@ -11,6 +11,7 @@ use crate::{
     writer::selected::TypedNote,
 };
 use remarkable_open_sdk::{native_adapter::RuntimeIdentity, OperationId};
+use std::cell::RefCell;
 
 mod reviewed;
 mod writer;

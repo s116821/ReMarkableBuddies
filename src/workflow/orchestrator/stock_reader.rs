@@ -313,7 +313,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         handwriting: Option<&crate::handwriting::runtime::Capture>,
         history: Option<&str>,
         routing: Option<crate::config::product::ExportDestination>,
-        display: StockRecognitionDisplay<'_, '_>,
+        deadline: Instant,
     ) -> Result<String> {
         self.workflow.check_request_progress()?;
         if handwriting.is_some_and(|capture| capture.failure.is_some()) {
@@ -328,22 +328,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             routing,
         )
         .map_err(|_| RequestFailure(AttemptReason::RequestFailed))?;
-        let StockRecognitionDisplay {
-            target,
-            input,
-            heading,
-            deadline,
-        } = display;
-        let output = std::cell::RefCell::new((&mut self.workflow, input, heading));
-        recognize_with_heading(
-            model.0,
-            deadline,
-            || output.borrow_mut().0.check_request_progress(),
-            || {
-                let (workflow, input, heading) = &mut *output.borrow_mut();
-                **heading = StockWrite::start_heading(workflow, target, input);
-            },
-        )
+        let workflow = std::cell::RefCell::new(&mut self.workflow);
+        execute_stock_recognition(model.0, deadline, || {
+            workflow.borrow_mut().check_request_progress()
+        })
         .map_err(|err| RequestFailure::after_handoff(&err).into())
     }
 
@@ -377,11 +365,20 @@ impl<M: LLMEngine> Orchestrator<M> {
         )?;
         let inserted = insertion.is_some();
         self.stock_typed_baseline = None;
-        let history = if let Some(binding) = &existing_binding {
+        let (history, unused_revision) = if let Some(binding) = &existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
-            Ledger::source_page_history(&prior, binding.receipt())?.reader_history_prompt()?
+            // The prompt can omit canceled or failed turns. Only the bound
+            // conversation itself can show that no turn has ever been started.
+            let unused = prior.iter().any(|record| {
+                matches!(record, Record::Root(root)
+                if root.id == conversation && root.next_sequence == 0)
+            });
+            (
+                Ledger::source_page_history(&prior, binding.receipt())?.reader_history_prompt()?,
+                unused.then_some(binding.receipt().persisted_revision.as_str()),
+            )
         } else {
-            None
+            (None, None)
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
         let target = StockOutputTarget {
@@ -390,13 +387,28 @@ impl<M: LLMEngine> Orchestrator<M> {
             baseline: initial_scene.as_deref(),
             inserted,
         };
+        // The opening owns the title. Keep its watcher for either the reply
+        // or a rendering failure, without waiting for a save before recognition.
+        self.workflow.check_request_progress()?;
+        ensure!(Instant::now() < deadline, "Stock Reader request expired");
+        let mut heading = if target.accepts_first_heading(unused_revision) {
+            StockWrite::start_heading(&mut self.workflow, &target, &mut input)
+        } else {
+            None
+        };
         let rendered = stock_source_images(&captured, deadline, &mut || {
             self.workflow.check_request_progress()
         });
         let (page, paper_revision) = report_stock_source_failure(rendered, || {
             ensure!(Instant::now() < deadline, "Stock Reader request expired");
             self.workflow.check_request_progress()?;
-            present_source_failure(&mut self.workflow, &target, &mut input)
+            present_source_failure(
+                &mut self.workflow,
+                &target,
+                &mut input,
+                heading.take(),
+                deadline,
+            )
         })?;
         if let Some(revision) = paper_revision {
             source_observation.content_revision = Some(revision);
@@ -422,7 +434,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .map_err(|_| crate::handwriting::ContextFailure::Canceled)
             })
         });
-        let mut heading = None;
         let expected_root = self
             .ledger
             .expected(Namespace::Conversation, conversation)?;
@@ -436,12 +447,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     handwriting.as_ref(),
                     history.as_deref(),
                     Some(config.export_destination()),
-                    StockRecognitionDisplay {
-                        target: &target,
-                        input: &mut input,
-                        heading: &mut heading,
-                        deadline,
-                    },
+                    deadline,
                 )
                 .and_then(|reply| submission::parse(&reply));
             match routed {
@@ -669,12 +675,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         handwriting.as_ref(),
                         history.as_deref(),
                         None,
-                        StockRecognitionDisplay {
-                            target: &target,
-                            input: &mut input,
-                            heading: &mut heading,
-                            deadline,
-                        },
+                        deadline,
                     )
                     .and_then(|raw| parse_stock_reader_metadata(&raw))?,
             };
@@ -1463,7 +1464,21 @@ struct StockOutputTarget<'a> {
     inserted: bool,
 }
 
+fn unchanged_blank(initial: &str, scene: Option<&[u8]>) -> bool {
+    revision(scene) == initial
+        && scene.is_none_or(|bytes| native_text::recognizes_empty_scene(bytes).unwrap_or(false))
+}
+
 impl StockOutputTarget<'_> {
+    fn accepts_first_heading(&self, unused_revision: Option<&str>) -> bool {
+        if self.inserted {
+            self.baseline
+                .is_none_or(|bytes| native_text::recognizes_empty_scene(bytes).unwrap_or(false))
+        } else {
+            unused_revision.is_some_and(|initial| unchanged_blank(initial, self.baseline))
+        }
+    }
+
     fn revision(&self) -> Option<String> {
         self.baseline.map(digest)
     }
@@ -1542,42 +1557,23 @@ fn stock_answer_tail(answer: &str, supports: impl FnOnce(&str) -> bool) -> (Stri
     }
 }
 
-fn recognize_with_heading(
+fn execute_stock_recognition(
     model: &mut dyn LLMEngine,
     deadline: Instant,
     progress: impl Fn() -> Result<()>,
-    start_heading: impl Fn(),
 ) -> Result<String> {
     let submit = |call: &mut dyn FnMut() -> Result<()>| {
         progress()?;
-        submit_before_heading(call, &start_heading)
+        call()
     };
     super::super::conversation_dispatch::followup_research::once(&submit, |handoff| {
         model.execute_with_deadline(&mut || progress(), handoff, deadline)
     })
 }
 
-// Submit the owned request and release its admission guards before any title
-// keys. The title's save is verified only when publishing to the page.
-fn submit_before_heading(
-    submit: impl FnOnce() -> Result<()>,
-    start_heading: impl FnOnce(),
-) -> Result<()> {
-    submit()?;
-    start_heading();
-    Ok(())
-}
-
 // None allows the ordinary first write. An error means title keys may
 // already have reached the page, so never fall back to a second heading.
 type EarlyStockHeading = Option<Result<StockWrite>>;
-
-struct StockRecognitionDisplay<'request, 'page> {
-    target: &'request StockOutputTarget<'page>,
-    input: &'request mut RequestInput,
-    heading: &'request mut EarlyStockHeading,
-    deadline: Instant,
-}
 
 struct StockWrite {
     keyboard: ReplyKeyboard,
@@ -1621,16 +1617,9 @@ impl StockWrite {
         target: &StockOutputTarget<'_>,
         input: &mut RequestInput,
     ) -> EarlyStockHeading {
-        if !target.inserted {
-            return None;
-        }
-        let prepared = target.previous().and_then(|previous| {
-            ensure!(
-                previous.is_none(),
-                "New conversation contains unrelated content"
-            );
-            Self::prepare_reader(target, input, true, ResidentOutputText::Plain(""))
-        });
+        // Both callers checked the original blank scene before reaching here.
+        // write_with_start verifies the live revision immediately before input.
+        let prepared = Self::prepare_reader(target, input, true, ResidentOutputText::Plain(""));
         let (mut output, text) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -2238,9 +2227,12 @@ fn stock_page_text(first: bool, body: &str) -> String {
     }
 }
 
-fn source_failure_message(target: &StockOutputTarget<'_>) -> Result<&'static str> {
+fn source_failure_message(
+    target: &StockOutputTarget<'_>,
+    heading_started: bool,
+) -> Result<&'static str> {
     ensure!(
-        target.previous()?.is_none() == target.inserted,
+        target.previous()?.is_none() == (target.inserted || heading_started),
         "Source failure requires a new blank page or an existing Buddy heading"
     );
     Ok(crate::conversation_feedback::describe_reason(&AttemptReason::RequestFailed, false).2)
@@ -2250,14 +2242,11 @@ fn present_source_failure(
     workflow: &mut Workflow,
     target: &StockOutputTarget<'_>,
     input: &mut RequestInput,
+    heading: EarlyStockHeading,
+    deadline: Instant,
 ) -> Result<()> {
-    present_stock_failure(
-        workflow,
-        target,
-        input,
-        None,
-        source_failure_message(target)?,
-    )
+    let message = source_failure_message(target, heading.is_some())?;
+    present_stock_result_failure(workflow, target, input, heading, deadline, None, message)
 }
 
 fn present_stock_result_failure(
@@ -3140,7 +3129,7 @@ LastOpen=@ByteArray({document})
     }
 
     #[test]
-    fn stock_recognition_submits_before_the_optional_heading() {
+    fn stock_recognition_requires_one_admitted_submission() {
         use crate::llm::{ModelHandoff, ProviderRefused};
         use std::cell::Cell;
 
@@ -3169,7 +3158,7 @@ LastOpen=@ByteArray({document})
                     assert_eq!(self.state.replace(1), 0);
                     Ok(())
                 })?;
-                assert_eq!(self.state.get(), 2, "heading runs during recognition");
+                assert_eq!(self.state.get(), 1, "request submitted once");
                 if self.refuse {
                     return Err(ProviderRefused.into());
                 }
@@ -3179,7 +3168,7 @@ LastOpen=@ByteArray({document})
 
         for (start, refuse) in [(true, false), (true, true), (false, false)] {
             let state = Cell::new(0);
-            let result = recognize_with_heading(
+            let result = execute_stock_recognition(
                 &mut Recognition {
                     state: &state,
                     start,
@@ -3187,9 +3176,8 @@ LastOpen=@ByteArray({document})
                 },
                 Instant::now() + SAVE_BUDGET,
                 || Ok(()),
-                || assert_eq!(state.replace(2), 1),
             );
-            assert_eq!(state.get(), if start { 2 } else { 0 });
+            assert_eq!(state.get(), u8::from(start));
             match (start, refuse) {
                 (true, false) => assert_eq!(result.unwrap(), "recognized"),
                 (true, true) => assert!(result.unwrap_err().is::<ProviderRefused>()),
@@ -3250,6 +3238,17 @@ LastOpen=@ByteArray({document})
                 baseline,
                 inserted,
             };
+            assert_eq!(
+                target.accepts_first_heading(None),
+                inserted && baseline.is_none()
+            );
+            assert_eq!(
+                target.accepts_first_heading(Some(&revision(None))),
+                baseline.is_none()
+            );
+            if !inserted && baseline.is_none() {
+                assert!(source_failure_message(&target, true).is_ok());
+            }
             let mut shown = None;
             let result = stock_source_images(
                 &source,
@@ -3257,7 +3256,7 @@ LastOpen=@ByteArray({document})
                 &mut || Ok(()),
             );
             let error = report_stock_source_failure(result, || {
-                shown = Some(source_failure_message(&target)?);
+                shown = Some(source_failure_message(&target, false)?);
                 Ok(())
             })
             .unwrap_err();

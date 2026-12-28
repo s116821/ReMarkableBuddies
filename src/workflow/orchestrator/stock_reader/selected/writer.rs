@@ -44,29 +44,23 @@ pub(super) fn recognize(
     reader: &SelectedAdmission,
     check_session: impl Fn() -> Result<()>,
     (token, history): (&SelectionToken, Option<&str>),
-    (heading, engine): (impl FnMut(&mut Workflow), &mut dyn LLMEngine),
+    engine: &mut dyn LLMEngine,
     (images, handwriting): (&[String], Option<&ConfirmedContext>),
 ) -> Result<submission::Routed> {
     let submitted = Cell::new(false);
     let interrupted = Cell::new(false);
     let runtime = RefCell::new(workflow);
-    let heading = RefCell::new(heading);
     let submit = |send: &mut dyn FnMut() -> Result<()>| {
-        submit_before_heading(
-            || {
-                let mut reads = policy.reads(ReaderPhase::Submission)?;
-                with_ink_context(reader, policy, token, handwriting, &mut reads, |_, _| {
-                    policy.require_acquisition_time()?;
-                    check_session()?;
-                    runtime.borrow_mut().check_request_progress()?;
-                    policy.start_model_wait()?;
-                    send()?;
-                    submitted.set(true);
-                    Ok(())
-                })
-            },
-            || heading.borrow_mut()(&mut runtime.borrow_mut()),
-        )
+        let mut reads = policy.reads(ReaderPhase::Submission)?;
+        with_ink_context(reader, policy, token, handwriting, &mut reads, |_, _| {
+            policy.require_acquisition_time()?;
+            check_session()?;
+            runtime.borrow_mut().check_request_progress()?;
+            policy.start_model_wait()?;
+            send()?;
+            submitted.set(true);
+            Ok(())
+        })
     };
     stock_recognition_inputs(
         engine,
@@ -428,16 +422,16 @@ pub(super) fn present(
         SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
     } else {
         ensure!(
-            previous.is_some(),
+            previous.is_some()
+                || (heading.is_some()
+                    && unchanged_blank(&binding.receipt().persisted_revision, target.baseline)),
             "selected stock Writer page lacks an existing heading"
         );
-        SelectedFirstOutputTarget::for_reused_stock(
-            binding,
-            target.opened,
-            &target
-                .revision()
-                .context("selected stock Writer scene absent")?,
-        )?;
+        if let Some(revision) = target.revision() {
+            SelectedFirstOutputTarget::for_reused_stock(binding, target.opened, &revision)?;
+        } else {
+            SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
+        }
     }
     let full = stock_page_text(
         target.inserted && heading.is_none(),

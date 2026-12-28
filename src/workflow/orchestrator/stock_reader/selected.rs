@@ -21,7 +21,7 @@ use crate::{
         selected_resident_reader::verify_acquisition,
     },
 };
-use std::{cell::RefCell, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 mod save;
 mod typed;
@@ -181,11 +181,6 @@ impl Opened {
         // the original session and complete page order, just as on first open.
         SelectedFirstOutputTarget::for_stock(&self.binding, target.opened)
     }
-}
-
-fn unchanged_blank(initial: &str, scene: Option<&[u8]>) -> bool {
-    revision(scene) == initial
-        && scene.is_none_or(|bytes| native_text::recognizes_empty_scene(bytes).unwrap_or(false))
 }
 
 fn stock_memory(
@@ -530,23 +525,27 @@ impl Display<'_, '_> {
     fn start_heading(
         &mut self,
         workflow: &mut Workflow,
-        binding: &SelectedBindingCandidate,
+        opened: &Opened,
         policy: &ReaderPreferences,
         reader: &SelectedAdmission,
-        token: &SelectionToken,
     ) {
-        let Some(target) = self.target.filter(|target| target.inserted) else {
+        let Some(target) = self.target else {
             return;
         };
+        if !target.accepts_first_heading(opened.binding.unused_page_revision()) {
+            return;
+        }
         let start = (|| {
-            use crate::workflow::resident_source::SelectedFirstOutputTarget;
-            ensure!(
-                revision(target.baseline) == binding.receipt().persisted_revision,
-                "selected stock heading scene changed"
-            );
-            SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
+            if !target.inserted {
+                policy.require_unfenced_document()?;
+                ensure!(
+                    opened.binding.binding_actor() == reader.writer_store().actor_id,
+                    "Reused stock conversation belongs to another tablet"
+                );
+            }
+            opened.prewrite(target, None)?;
             confirm_stock(target.notebook, target.opened, self.input)?;
-            let _pin = pin_stock_feedback(policy, reader, token)?;
+            let _pin = pin_stock_feedback(policy, reader, opened.binding.selection())?;
             self.heading = StockWrite::start_heading(workflow, target, self.input);
             Ok::<_, anyhow::Error>(())
         })();
@@ -579,9 +578,6 @@ fn receive<M: LLMEngine>(
         Opening::Question(&captured),
         input,
     )?;
-    let rendered = stock_source_images(&captured, policy.acquisition_deadline(), &mut || {
-        workflow.check_request_progress()
-    });
     let scene = notebook.scene(&opened.selection).ok();
     let target = scene.as_ref().map(|scene| StockOutputTarget {
         notebook,
@@ -589,34 +585,40 @@ fn receive<M: LLMEngine>(
         baseline: scene.as_deref(),
         inserted: opened.fresh,
     });
+    let mut display = Display {
+        target: target.as_ref(),
+        input: &mut input,
+        heading: None,
+    };
+    workflow.check_request_progress()?;
+    policy.require_acquisition_time()?;
+    display.start_heading(workflow, &opened, &policy, &reader);
+    let rendered = stock_source_images(&captured, policy.acquisition_deadline(), &mut || {
+        workflow.check_request_progress()
+    });
     let (page, paper_revision) = report_stock_source_failure(rendered, || {
-        use crate::workflow::resident_source::SelectedFirstOutputTarget;
         workflow.check_request_progress()?;
         policy.require_acquisition_time()?;
-        confirm_stock(notebook, &opened.selection, &mut input)?;
+        confirm_stock(notebook, &opened.selection, display.input)?;
         let target = target
             .as_ref()
             .context("Selected stock destination unreadable")?;
-        if opened.fresh {
-            SelectedFirstOutputTarget::for_stock(&opened.binding, &opened.selection)?;
-            ensure!(
-                revision(target.baseline) == opened.binding.receipt().persisted_revision,
-                "Selected stock source failure destination changed"
-            );
-        } else {
+        if !opened.fresh {
             policy.require_unfenced_document()?;
             ensure!(
                 opened.binding.binding_actor() == reader.writer_store().actor_id,
                 "Reused stock conversation belongs to another tablet"
             );
-            SelectedFirstOutputTarget::for_reused_stock(
-                &opened.binding,
-                &opened.selection,
-                &target.revision().context("Reused stock scene absent")?,
-            )?;
         }
+        opened.prewrite(target, target.previous()?.as_ref())?;
         let _pin = pin_stock_feedback(&policy, &reader, opened.binding.selection())?;
-        present_source_failure(workflow, target, &mut input)
+        present_source_failure(
+            workflow,
+            target,
+            display.input,
+            display.heading.take(),
+            policy.result_deadline(),
+        )
     })?;
     if let Some(revision) = paper_revision {
         observation.content_revision = Some(revision);
@@ -625,23 +627,15 @@ fn receive<M: LLMEngine>(
         capture_stock_handwriting(&page, &policy, &reader, opened.binding.selection())?;
     let StockSourceImages { png, views } = page;
     let images = encode_stock_views(views);
-    let mut display = Display {
-        target: target.as_ref(),
-        input: &mut input,
-        heading: None,
-    };
     let routed = if policy.config().admits_writer(false) {
         let token = opened.binding.selection();
-        let heading = |workflow: &mut Workflow| {
-            display.start_heading(workflow, &opened.binding, &policy, &reader, token);
-        };
         match writer::recognize(
             workflow,
             &policy,
             &reader,
             || notebook.check_session(&opened.selection.session),
             (token, opened.history.as_deref()),
-            (heading, engine),
+            engine,
             (&images, handwriting.as_ref()),
         ) {
             Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
@@ -790,32 +784,21 @@ fn answer<M: LLMEngine>(
     ledger: &Ledger,
     notebook: &Notebook,
     engine: &mut M,
-    (opened, mut display): (&Opened, Display<'_, '_>),
+    (opened, display): (&Opened, Display<'_, '_>),
     mut attempt: Attempt,
     (images, routed): (&[String], Option<Result<String>>),
     preference: &crate::config::PersonalizationSnapshot,
     provider: Option<&dyn crate::memory::Provider>,
 ) -> Result<()> {
-    let runtime = RefCell::new(workflow);
-    let interpretation = recognize_for_display(
+    let interpretation = recognize(
         ledger,
         engine,
         &mut attempt,
         &opened.binding,
         (images, opened.history.as_deref(), routed),
-        &mut || runtime.borrow_mut().check_request_progress(),
+        &mut || workflow.check_request_progress(),
         &mut || notebook.check_session(&opened.selection.session),
-        |policy, reader, token| {
-            display.start_heading(
-                &mut runtime.borrow_mut(),
-                &opened.binding,
-                policy,
-                reader,
-                token,
-            );
-        },
     )?;
-    let workflow = runtime.into_inner();
     let Display {
         target,
         input,
@@ -1024,7 +1007,6 @@ enum StockRecognition {
     Failed(FailureReply),
 }
 
-#[cfg(test)]
 fn recognize<M: LLMEngine>(
     ledger: &Ledger,
     engine: &mut M,
@@ -1033,29 +1015,6 @@ fn recognize<M: LLMEngine>(
     (images, history, routed): (&[String], Option<&str>, Option<Result<String>>),
     progress: &mut dyn FnMut() -> Result<()>,
     confirm: &mut dyn FnMut() -> Result<()>,
-) -> Result<StockRecognition> {
-    recognize_for_display(
-        ledger,
-        engine,
-        attempt,
-        binding,
-        (images, history, routed),
-        progress,
-        confirm,
-        |_, _, _| {},
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn recognize_for_display<M: LLMEngine>(
-    ledger: &Ledger,
-    engine: &mut M,
-    attempt: &mut Attempt,
-    binding: &SelectedBindingCandidate,
-    (images, history, routed): (&[String], Option<&str>, Option<Result<String>>),
-    progress: &mut dyn FnMut() -> Result<()>,
-    confirm: &mut dyn FnMut() -> Result<()>,
-    mut heading: impl FnMut(&ReaderPreferences, &SelectedAdmission, &SelectionToken),
 ) -> Result<StockRecognition> {
     let response = if let Some(routed) = routed {
         // The shared router already decoded the reading from its intent object.
@@ -1076,25 +1035,7 @@ fn recognize_for_display<M: LLMEngine>(
             },
             None,
             confirm,
-            |progress, handoff, deadline| {
-                engine.execute_with_deadline(
-                    progress,
-                    &mut |submit| {
-                        submit_before_heading(
-                            || handoff(submit),
-                            || {
-                                if let (Ok((policy, reader)), Ok(token)) = (
-                                    selected.first_output_admission(),
-                                    selected.stock_heading_selection(),
-                                ) {
-                                    heading(policy, reader, token);
-                                }
-                            },
-                        )
-                    },
-                    deadline,
-                )
-            },
+            |progress, handoff, deadline| engine.execute_with_deadline(progress, handoff, deadline),
         );
         raw.and_then(|raw| parse_stock_reader_metadata(&raw))
     };
@@ -1564,6 +1505,10 @@ pub(crate) fn run_selected_stock_fixture(
                     .context("same adjacent stock page ignored after unrelated order change")?;
                 assert_eq!(reused.binding_revision(), binding.binding_revision());
                 assert!(history.turns.is_empty());
+                assert_eq!(
+                    reused.unused_page_revision(),
+                    Some(binding.receipt().persisted_revision.as_str())
+                );
                 assert_eq!(reused.selection(), token);
                 Ok(())
             })
@@ -1615,7 +1560,7 @@ pub(crate) fn run_selected_stock_fixture(
             &reader,
             || Ok(()),
             (binding.selection(), None),
-            (|_: &mut Workflow| {}, engine),
+            engine,
             (&images, handwriting.as_ref()),
         )?
         else {
