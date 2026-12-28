@@ -2119,15 +2119,20 @@ fn fresh_opening_conversation(
     }
 }
 
+#[cfg(feature = "installed-resident-output")]
+#[derive(Clone, Copy)]
+struct ReaderOpening<'a> {
+    runtime: &'a RuntimeIdentity,
+    backend: &'a dyn super::resident_output::ResidentOutputBackend,
+    binding: Option<&'a crate::conversation::HistoricalPageAssociation>,
+}
+
 fn unsettled_output_insertion(
     ledger: &crate::conversation::Ledger,
     facts: &remarkable_open_sdk::native_adapter::ReaderFacts,
     conversation: crate::storage::Uuid,
     reader_boot: Option<Uuid>,
-    _opening_runtime: Option<&RuntimeIdentity>,
-    #[cfg(feature = "installed-resident-output")] opening_backend: Option<
-        &dyn super::resident_output::ResidentOutputBackend,
-    >,
+    #[cfg(feature = "installed-resident-output")] opening: Option<ReaderOpening<'_>>,
 ) -> Result<Option<InsertionFence>> {
     use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
     use crate::storage::Uuid as StoredUuid;
@@ -2167,7 +2172,7 @@ fn unsettled_output_insertion(
         };
         if !adjacent {
             #[cfg(feature = "installed-resident-output")]
-            if let Some(backend) = opening_backend {
+            if let Some(ReaderOpening { backend, .. }) = opening {
                 if source == page
                     && !facts.order().contains(&insertion.target)
                     && ledger
@@ -2187,6 +2192,22 @@ fn unsettled_output_insertion(
             }
             return Ok(Some(InsertionFence::Blocked(insertion.target)));
         }
+        // Insertion and binding can have different operation IDs. Match the
+        // original pages and orders here. The neighbor is inspected afresh
+        // before and after the page turn.
+        #[cfg(feature = "installed-resident-output")]
+        if source == page
+            && attempt.conversation == conversation
+            && opening
+                .and_then(|open| open.binding)
+                .is_some_and(|binding| {
+                    binding.locally_installed()
+                        && binding.receipt().acquisition.is_inserted()
+                        && matches_native_binding(binding.receipt(), &attempt)
+                })
+        {
+            continue;
+        }
         let target = StoredUuid::from_bytes(*insertion.target.as_bytes());
         let binding = ledger.inspect_page_association(attempt.conversation, document, target)?;
         if matches!(&binding, HistoricalCandidate(association)
@@ -2196,7 +2217,12 @@ fn unsettled_output_insertion(
             continue;
         }
         #[cfg(feature = "installed-resident-output")]
-        if let Some(runtime) = _opening_runtime {
+        if let Some(ReaderOpening {
+            runtime,
+            binding: None,
+            ..
+        }) = opening
+        {
             let previous = &attempt.request.frame().scope.runtime;
             if recover.is_none()
                 && source == page
@@ -3574,9 +3600,12 @@ impl ResidentSourceOwner {
             &original,
             conversation,
             reader_boot,
-            (recover_confirmed && association.is_none()).then_some(&runtime),
             #[cfg(feature = "installed-resident-output")]
-            recover_confirmed.then_some(&*backend),
+            recover_confirmed.then_some(ReaderOpening {
+                runtime: &runtime,
+                backend: &*backend,
+                binding: association,
+            }),
         )?;
         let recovering = match fence {
             Some(InsertionFence::Blocked(target)) => {
