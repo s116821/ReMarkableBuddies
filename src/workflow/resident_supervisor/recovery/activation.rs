@@ -1302,10 +1302,15 @@ impl Pending {
             "stock changed across request admission"
         );
         if let Some(vendor) = &self.vendor {
-            ensure!(
-                vendor.stopped_batches(&first, vendor_group.unwrap(), &last, deadline)?,
-                "original companion returned"
-            );
+            let group = vendor_group.context("missing companion group observation")?;
+            let stopped = if identity.is_some() {
+                // pulse_groups verifies the platform and all companion pins
+                // around these reads, including the closing pulse below.
+                vendor.stopped_in_session(&first, group, &last, deadline)?
+            } else {
+                vendor.stopped_batches(&first, group, &last, deadline)?
+            };
+            ensure!(stopped, "original companion returned");
         }
         self.pulse(identity, health)?;
         check_deadline(deadline)
