@@ -1071,10 +1071,12 @@ impl Store {
         Ok(heads.pop().filter(|e| e.kind == Kind::Value))
     }
 
-    pub(crate) fn tombstone_parent(
+    /// The single retained value immediately preceding an unambiguous head.
+    pub(crate) fn sole_value_parent(
         &self,
         namespace: Namespace,
         record: Uuid,
+        head_kind: Kind,
     ) -> Result<Option<Envelope>> {
         let inner = self
             .inner
@@ -1090,7 +1092,7 @@ impl Store {
         let Some(parent) = head
             .parents
             .first()
-            .filter(|_| head.kind == Kind::Tombstone && head.parents.len() == 1)
+            .filter(|_| head.kind == head_kind && head.parents.len() == 1)
         else {
             return Ok(None);
         };
@@ -1098,7 +1100,7 @@ impl Store {
             .index
             .records
             .get(parent)
-            .context("missing tombstone parent")?;
+            .context("missing record parent")?;
         Ok((parent.namespace == namespace
             && parent.record_id == record
             && parent.kind == Kind::Value)

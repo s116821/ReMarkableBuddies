@@ -145,7 +145,9 @@ enum AdvanceReason {
 }
 impl Ledger {
     pub(crate) fn has_deleted_root(store: &Store, conversation: Uuid) -> Result<bool> {
-        let Some(parent) = store.tombstone_parent(Namespace::Conversation, conversation)? else {
+        let Some(parent) =
+            store.sole_value_parent(Namespace::Conversation, conversation, Kind::Tombstone)?
+        else {
             return Ok(false);
         };
         Ok(matches!(Self::decode(&parent), Ok(Record::Root(root)) if root.id == conversation))
@@ -2875,7 +2877,7 @@ impl Ledger {
             records
                 .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
             if let Some(page) = binding.filter(|page| page.locally_installed()) {
-                include_saved_reader_answers(&mut records, page.receipt());
+                include_saved_reader_answers(self.store(), &mut records, page.receipt())?;
             }
         }
         let unconfirmed_outputs = binding
@@ -3298,7 +3300,11 @@ mod append_replay_tests;
 // A Local keyboard refusal marks the generated reply Failed and appends a
 // separate notice. Recover its model role only in this submitted reply's
 // private history, before normal range and size checks. Never change delivery.
-fn include_saved_reader_answers(records: &mut [Record], binding: &BindingReceipt) {
+fn include_saved_reader_answers(
+    store: &Store,
+    records: &mut [Record],
+    binding: &BindingReceipt,
+) -> Result<()> {
     use crate::conversation_feedback::{is_opened_reply, SAVED_ANSWER_UNDISPLAYABLE};
 
     // Ledger::inspect places the unique chronological turns before their evidence.
@@ -3309,7 +3315,7 @@ fn include_saved_reader_answers(records: &mut [Record], binding: &BindingReceipt
         .windows(2)
         .any(|pair| pair == [binding.source.page, binding.observed_page])
     {
-        return;
+        return Ok(());
     }
     let refused: BTreeSet<_> = evidence
         .iter()
@@ -3326,7 +3332,7 @@ fn include_saved_reader_answers(records: &mut [Record], binding: &BindingReceipt
         })
         .collect();
     if refused.is_empty() {
-        return;
+        return Ok(());
     }
     for i in 2..turns.len() {
         let [Record::Turn(question), Record::Turn(answer), Record::Turn(notice)] =
@@ -3356,9 +3362,26 @@ fn include_saved_reader_answers(records: &mut [Record], binding: &BindingReceipt
                     && capture.owns_reader_question(question))
             })
         {
-            answer.outcome = Outcome::Generated;
+            // Prepared requests can fail too. Require the exact answer Buddy
+            // retained before its display attempt, including the same text.
+            let Some(parent) =
+                store.sole_value_parent(Namespace::Conversation, answer.id, Kind::Value)?
+            else {
+                continue;
+            };
+            if let Record::Turn(mut generated) = Ledger::decode(&parent)? {
+                if generated.outcome != Outcome::Generated {
+                    continue;
+                }
+                generated.updated_ms = answer.updated_ms;
+                generated.outcome = Outcome::Failed;
+                if generated == *answer {
+                    answer.outcome = Outcome::Generated;
+                }
+            }
         }
     }
+    Ok(())
 }
 
 // Reconciliation alone is insufficient. Only ordinary page output facts
