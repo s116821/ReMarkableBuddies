@@ -170,24 +170,35 @@ fn production_shaped_batch_refuses_duplicate_units_fields_unknowns_and_policy_sk
         bad[1].push((key, "19".to_owned()));
         assert!(ServiceBatch::from_records(&units, bad).is_err());
     }
-    for (key, change, accepted) in [
-        ("NotifyAccess", "all", false),
-        ("Restart", "no", false),
-        ("Requires", "sysinit.target system.slice", true),
+    let good = ServiceBatch::from_records(&units, records(&units)).unwrap();
+    vendor::check_vendor_policies(&[&good, &good]).unwrap();
+    for (index, key, change, accepted) in [
+        (0, "Restart", "no", false),
+        (1, "NotifyAccess", "all", false),
+        (1, "Restart", "no", false),
+        (1, "Requires", "system.slice sysinit.target", true),
         (
+            1,
             "Requires",
             "sysinit.target system.slice system.slice",
             false,
         ),
     ] {
         let mut rows = records(&units);
-        rows[1].iter_mut().find(|(name, _)| *name == key).unwrap().1 = change.to_owned();
+        rows[index]
+            .iter_mut()
+            .find(|(name, _)| *name == key)
+            .unwrap()
+            .1 = change.to_owned();
         let batch = ServiceBatch::from_records(&units, rows).unwrap();
-        assert_eq!(
-            batch.check_vendor_policy("rm-sync.service").is_ok(),
-            accepted,
-            "{key}"
-        );
+        for samples in [[&batch, &good], [&good, &batch]] {
+            assert_eq!(
+                vendor::check_vendor_policies(&samples).is_ok(),
+                accepted,
+                "{} {key}",
+                units[index]
+            );
+        }
     }
 }
 

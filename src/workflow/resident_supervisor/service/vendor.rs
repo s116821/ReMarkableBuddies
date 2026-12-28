@@ -66,6 +66,17 @@ pub struct OriginalCompanion {
     pins: Vec<Pinned>,
 }
 
+// Policies are compared on immutable samples. Callers supply the live file
+// checks around the observation or, for standalone reads, around each batch.
+pub(super) fn check_vendor_policies(samples: &[&ServiceBatch]) -> Result<()> {
+    for sample in samples {
+        for unit in ["xochitl.service", UNIT] {
+            sample.check_vendor_policy(unit)?;
+        }
+    }
+    Ok(())
+}
+
 impl OriginalCompanion {
     /// Explicit callers must bind this record to their candidate/lease before
     /// any stop. Loading validates fixed artifacts/policy, not original liveness.
@@ -133,9 +144,7 @@ impl OriginalCompanion {
     }
     pub fn validate_batch(&self, batch: &ServiceBatch) -> Result<()> {
         self.pins_current()?;
-        for unit in ["xochitl.service", UNIT] {
-            batch.check_vendor_policy(unit)?;
-        }
+        check_vendor_policies(&[batch])?;
         self.pins_current()
     }
     pub fn stopped_batches(
@@ -147,6 +156,29 @@ impl OriginalCompanion {
     ) -> Result<bool> {
         self.validate_batch(first)?;
         self.validate_batch(last)?;
+        self.compare_stopped(first, group, last, deadline)
+    }
+
+    /// Only for a live session whose ownership checks include these pins
+    /// before, between and after the samples. Startup uses stopped_batches.
+    pub(in crate::workflow::resident_supervisor) fn stopped_in_session(
+        &self,
+        first: &ServiceBatch,
+        group: GroupObservation,
+        last: &ServiceBatch,
+        deadline: Instant,
+    ) -> Result<bool> {
+        check_vendor_policies(&[first, last])?;
+        self.compare_stopped(first, group, last, deadline)
+    }
+
+    fn compare_stopped(
+        &self,
+        first: &ServiceBatch,
+        group: GroupObservation,
+        last: &ServiceBatch,
+        deadline: Instant,
+    ) -> Result<bool> {
         Ok(self
             .original
             .stopped_samples(first.get(UNIT)?, group, last.get(UNIT)?, deadline)?
