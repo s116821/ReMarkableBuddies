@@ -2406,6 +2406,11 @@ impl crate::LLMEngine for PageFirstModel {
                 let opening = &events[admitted + 1..];
                 assert!(!opening.contains(&"reconnect"), "{opening:?}");
                 assert_eq!(
+                    opening.contains(&"opened renderer"),
+                    self.title_save != Some(TitleSave::NoWatch),
+                    "the first heading uses the verified opening"
+                );
+                assert_eq!(
                     opening.iter().filter(|event| **event == "observe").count(),
                     usize::from(self.title_save != Some(TitleSave::NoWatch)),
                     "check the selected page once per heading input step"
@@ -5246,6 +5251,10 @@ fn check_ordinary_submissions(
                             .position(|e| *e == "recognition dispatched")
                             .unwrap();
                         let next = &events[handoff + 1..];
+                        assert!(
+                            next.contains(&"opened renderer"),
+                            "the reply uses the same opening"
+                        );
                         assert_eq!(
                             next.iter().find(|e| matches!(**e, "reconnect" | "observe")),
                             Some(&"reconnect"),
