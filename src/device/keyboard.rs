@@ -346,10 +346,15 @@ impl Keyboard {
     ) -> Result<()> {
         let mut send_key =
             |key: EvdevKey, value| emit(InputEvent::new(EvdevEventType::KEY.0, key.code(), value));
-        // Plain installed text keeps its per-character input guard and sync event.
-        let plain = installed_text && !shift && matches!(c, 'a'..='z' | '0'..='9' | ' ');
+        // Keep per-character guards and sync. RM2 uses special sequences for
+        // equals and caret. Leave control keys and other keyboard layouts alone.
+        let plain = if rm2_keyboard {
+            matches!(c, ' '..='~' | '\n') && !matches!(c, '=' | '^')
+        } else {
+            !shift && matches!(c, 'a'..='z' | '0'..='9' | ' ')
+        };
         let pause = || {
-            if !plain {
+            if !installed_text || !plain {
                 wait(10);
             }
         };
@@ -638,17 +643,16 @@ mod tests {
     }
 
     #[test]
-    fn installed_plain_text_preserves_key_events_and_skips_transition_waits() {
+    fn installed_text_preserves_key_events_and_skips_routine_transition_waits() {
         use super::EvdevEventType;
 
-        let map = Keyboard::create_key_map(true);
-        let record = |c, shifted, installed| {
+        let record = |c, mapping, rm2, installed| {
             let elapsed = Cell::new(0);
             let mut events = Vec::new();
             Keyboard::emit_character(
                 c,
-                (map[&c].0, shifted),
-                true,
+                mapping,
+                rm2,
                 installed,
                 |event| {
                     events.push((
@@ -665,24 +669,38 @@ mod tests {
             (events, elapsed.get())
         };
 
-        for c in ['a', 'z', '0', '9', ' '] {
-            let (key, shift) = map[&c];
-            let events = |ms: u64| {
-                vec![
-                    (EvdevEventType::KEY, key.code(), 1, ms),
-                    (EvdevEventType::KEY, key.code(), 0, 2 * ms),
-                    (EvdevEventType::SYNCHRONIZATION, 0, 0, 3 * ms),
-                ]
-            };
-            assert_eq!(record(c, shift, true), (events(0), 0));
-            assert_eq!(record(c, shift, false), (events(10), 40));
+        for rm2 in [true, false] {
+            for (c, mapping) in Keyboard::create_key_map(rm2) {
+                let (mut events, mut ms) = record(c, mapping, rm2, false);
+                assert_eq!(ms, if rm2 && c == '^' { 150 } else { 40 });
+                let (key, shift) = mapping;
+                if !shift {
+                    assert_eq!(
+                        events,
+                        [
+                            (EvdevEventType::KEY, key.code(), 1, 10),
+                            (EvdevEventType::KEY, key.code(), 0, 20),
+                            (EvdevEventType::SYNCHRONIZATION, 0, 0, 30),
+                        ]
+                    );
+                }
+                let paced = if rm2 {
+                    matches!(c, '=' | '^' | '\x08' | '\x1b' | '\t')
+                } else {
+                    !matches!(c, 'a'..='z' | '0'..='9' | ' ')
+                };
+                if !paced {
+                    ms = 0;
+                    for event in &mut events {
+                        event.3 = 0;
+                    }
+                }
+                assert_eq!(
+                    record(c, mapping, rm2, true),
+                    (events, ms),
+                    "{c:?}, rm2={rm2}"
+                );
+            }
         }
-        for c in ['A', '=', '^', '+', '?', '.', '\n', '\t'] {
-            let shifted = map[&c].1;
-            let paced = record(c, shifted, true);
-            assert_eq!(paced.1, if c == '^' { 150 } else { 40 });
-            assert_eq!(paced, record(c, shifted, false));
-        }
-        assert_eq!(record('a', true, true).1, 40);
     }
 }
