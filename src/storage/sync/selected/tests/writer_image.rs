@@ -2070,6 +2070,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         SharedNotice::Clarification,
         SharedNotice::NoSelection,
         SharedNotice::ProviderFailure,
+        SharedNotice::Unreadable,
         SharedNotice::SavedAnswer { reused: false },
         SharedNotice::SavedAnswer { reused: true },
     ] {
@@ -2377,6 +2378,7 @@ enum SharedNotice {
     Clarification,
     NoSelection,
     ProviderFailure,
+    Unreadable,
     SavedAnswer { reused: bool },
 }
 
@@ -2687,6 +2689,10 @@ fn check_installed_selected_first_page_using(
                     match notice {
                         Some(SharedNotice::Clarification) => {
                             marked_question_reading("And this?").to_string()
+                        }
+                        Some(SharedNotice::Unreadable) => {
+                            r#"{"intent":"reader","reading":"private malformed transcription"}"#
+                                .to_owned()
                         }
                         Some(SharedNotice::ProviderFailure) => {
                             return Err(crate::llm::ProviderRefused.into())
@@ -3178,7 +3184,11 @@ fn check_installed_selected_first_page_using(
         }
         if matches!(
             current_notice,
-            Some(SharedNotice::ProviderFailure | SharedNotice::NoSelection)
+            Some(
+                SharedNotice::ProviderFailure
+                    | SharedNotice::NoSelection
+                    | SharedNotice::Unreadable
+            )
         ) {
             let error = result.expect_err("failed recognition reported success");
             assert!(
@@ -3376,6 +3386,7 @@ fn check_installed_selected_first_page_using(
                     ),
                     SharedNotice::SavedAnswer { .. } => unreachable!(),
                     SharedNotice::NoSelection => (None, "No usable source selection was found."),
+                    SharedNotice::Unreadable => (None, "This request could not be completed."),
                     SharedNotice::ProviderFailure => (
                         None,
                         "The response service could not complete this request.",
@@ -4518,6 +4529,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         Provider,
         Local,
         NoSelection,
+        Unreadable(&'static str),
+        Oversized,
+        UnclearReading,
         Superseded,
     }
 
@@ -4579,8 +4593,26 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                     progress()?;
                     return Ok("4".into());
                 }
-                if self.failure == Failure::NoSelection {
-                    return Ok(json!({"intent":"reader","reading":{"status":"none"}}).to_string());
+                match self.failure {
+                    Failure::NoSelection => {
+                        return Ok(
+                            json!({"intent":"reader","reading":{"status":"none"}}).to_string()
+                        );
+                    }
+                    Failure::Unreadable(raw) => return Ok(raw.to_owned()),
+                    Failure::Oversized => {
+                        return Ok(format!(
+                            "{}{}",
+                            " ".repeat(8192),
+                            routed_reader_fixture("private text", true)
+                        ))
+                    }
+                    Failure::UnclearReading => {
+                        let mut reading = reader_metadata_fixture("private text", true);
+                        reading["request_web"]["intent"] = json!("unclear");
+                        return Ok(reading.to_string());
+                    }
+                    _ => {}
                 }
                 if self.switch_page {
                     assert!(!self.saved_scene.borrow().is_empty());
@@ -4614,6 +4646,22 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (1, false, false, Failure::Local, false),
         (3, false, false, Failure::Provider, true),
         (1, false, false, Failure::NoSelection, false),
+        (
+            1,
+            false,
+            false,
+            Failure::Unreadable(r#"{"intent":"reader"}"#),
+            false,
+        ),
+        (
+            1,
+            false,
+            false,
+            Failure::Unreadable(r#"{"intent":"unresolved"}"#),
+            false,
+        ),
+        (1, false, false, Failure::Oversized, false),
+        (1, false, false, Failure::UnclearReading, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
         let superseded = failure == Failure::Superseded;
@@ -4848,7 +4896,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 "No usable source selection was found.",
             ),
             Failure::Superseded => unreachable!("superseded answer was checked above"),
-            Failure::Local => (
+            Failure::Local
+            | Failure::Unreadable(_)
+            | Failure::Oversized
+            | Failure::UnclearReading => (
                 AttemptReason::RequestFailed,
                 "This request could not be completed.",
             ),
