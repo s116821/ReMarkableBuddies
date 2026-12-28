@@ -3162,7 +3162,7 @@ impl ResidentSourceOwner {
         ledger: &crate::conversation::Ledger,
         binding: &crate::conversation::HistoricalPageAssociation,
         retained_root: Option<crate::storage::Uuid>,
-    ) -> Result<()> {
+    ) -> Result<Box<crate::conversation::HistoricalPageAssociation>> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
         let receipt = binding.receipt();
         match ledger.inspect_page_association(
@@ -3174,7 +3174,7 @@ impl ResidentSourceOwner {
                 if current.binding_revision() == binding.binding_revision()
                     && retained_root.is_none_or(|root| current.root_revision() == root) =>
             {
-                Ok(())
+                Ok(current)
             }
             _ => {
                 self.foreground_interrupted = true;
@@ -4423,6 +4423,7 @@ impl ResidentSourceOwner {
             (Some(_), ResidentOutputText::Plain(_)) | (None, _) => text,
             (Some(_), _) => anyhow::bail!("Buddy already displayed a question for this request"),
         };
+        let mut verified_binding = None;
         let PlacedOutput {
             target,
             runtime,
@@ -4438,7 +4439,7 @@ impl ResidentSourceOwner {
                     }),
                 "opened Buddy page belongs to another request"
             );
-            self.check_opened_binding(ledger, &binding, retained_root)?;
+            verified_binding = Some(self.check_opened_binding(ledger, &binding, retained_root)?);
             #[cfg(feature = "installed-resident-output")]
             if matches!(text, ResidentOutputText::ReaderQuestion { .. })
                 && binding.receipt().source.evidence_procedure
@@ -4621,15 +4622,28 @@ impl ResidentSourceOwner {
             // Without an original baseline, keep the existing single-write exchange.
             return Ok(Outcome::Unavailable);
         }
-        let mut renderer = backend.renderer(
-            ledger,
-            conversation,
-            &runtime,
-            &target,
-            initial_display && !append,
-            end,
-            &mut || admitted_progress(end, || self.progress(health)),
-        )?;
+        let first_write = initial_display && !append;
+        let mut progress = || admitted_progress(end, || self.progress(health));
+        let mut renderer = match verified_binding.as_deref() {
+            Some(binding) => backend.opened_renderer(
+                ledger,
+                binding,
+                &runtime,
+                &target,
+                first_write,
+                end,
+                &mut progress,
+            )?,
+            None => backend.renderer(
+                ledger,
+                conversation,
+                &runtime,
+                &target,
+                first_write,
+                end,
+                &mut progress,
+            )?,
+        };
         admitted_progress(end, || self.progress(health))?;
         check_setup_target(self, health)?;
         // Check the binding once after reading back the heading or question.
@@ -4637,12 +4651,8 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let prefix_ready =
             !append || self.confirm_displayed_prefix(health, end, !showing_question)?;
-        if already_open {
-            self.check_opened_binding(
-                ledger,
-                association.context("opened output binding absent")?,
-                retained_root,
-            )?;
+        if let Some(binding) = verified_binding.as_deref() {
+            self.check_opened_binding(ledger, binding, retained_root)?;
         }
         #[cfg(feature = "installed-resident-output")]
         if append {
@@ -8465,6 +8475,40 @@ pub(crate) mod tests {
             }
             progress()?;
             Ok(input)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn opened_renderer(
+            &mut self,
+            ledger: &Ledger,
+            binding: &HistoricalPageAssociation,
+            runtime: &RuntimeIdentity,
+            target: &ReaderFacts,
+            first_write: bool,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Box<dyn ResidentRenderer + '_>> {
+            let receipt = binding.receipt();
+            assert_eq!(
+                receipt.observed_document.as_bytes(),
+                target.page().document.as_bytes()
+            );
+            assert_eq!(
+                receipt.observed_page.as_bytes(),
+                target.page().page.as_bytes()
+            );
+            if let Some(events) = &self.title_events {
+                events.borrow_mut().push("opened renderer");
+            }
+            self.renderer(
+                ledger,
+                receipt.conversation,
+                runtime,
+                target,
+                first_write,
+                deadline,
+                progress,
+            )
         }
 
         fn renderer(

@@ -1108,6 +1108,31 @@ impl NativeOutputBackend {
         }
         Ok(scene == read()?)
     }
+    fn prepare_renderer(
+        &mut self,
+        target: &ReaderFacts,
+        new: bool,
+        end: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+        format: impl FnOnce(&mut Self) -> Result<DisplayFormat>,
+    ) -> Result<Box<dyn ResidentRenderer + '_>> {
+        progress()?;
+        self.pin.current()?;
+        ensure!(Instant::now() < end, "renderer expired");
+        let display = format(self)?;
+        let first_notebook = self.first_notebook.as_ref().filter(|_| new);
+        if let Some(scene) = first_notebook {
+            ensure!(&scene.target == target, "first notebook target changed");
+        }
+        Ok(Box::new(Renderer {
+            keyboard: self.keyboard.clone(),
+            pin: self.pin.clone(),
+            new,
+            display,
+            first_notebook: first_notebook.cloned(),
+        }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bind(
         &mut self,
@@ -2287,6 +2312,28 @@ impl ResidentOutputBackend for NativeOutputBackend {
         pulse()?;
         Ok(fresh)
     }
+    fn opened_renderer(
+        &mut self,
+        _: &Ledger,
+        binding: &HistoricalPageAssociation,
+        _: &RuntimeIdentity,
+        target: &ReaderFacts,
+        first_write: bool,
+        end: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Box<dyn ResidentRenderer + '_>> {
+        self.prepare_renderer(target, first_write, end, progress, |backend| {
+            ensure!(backend.original.is_some(), "development original absent");
+            let receipt = binding.receipt();
+            ensure!(
+                receipt.observed_document == stored(target.page().document)
+                    && receipt.observed_page == stored(target.page().page),
+                "opened binding does not match the render target"
+            );
+            Ok(backend.pin.new_page_display().for_receipt(receipt))
+        })
+    }
+
     fn renderer(
         &mut self,
         ledger: &Ledger,
@@ -2297,32 +2344,19 @@ impl ResidentOutputBackend for NativeOutputBackend {
         end: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Box<dyn ResidentRenderer + '_>> {
-        progress()?;
-        self.pin.current()?;
-        ensure!(Instant::now() < end, "renderer expired");
-        // A first notebook scene is already bound, even while still blank.
-        // Never recreate a lost binding while setting up its heading.
-        let may_create = new && self.first_notebook.is_none();
-        let display = self.bind(
-            ledger,
-            conversation,
-            target,
-            may_create,
-            NewPageEvidence::Saved {
-                allow_unwritten: false,
-            },
-        )?;
-        let first_notebook = self.first_notebook.as_ref().filter(|_| new);
-        if let Some(scene) = first_notebook {
-            ensure!(&scene.target == target, "first notebook target changed");
-        }
-        Ok(Box::new(Renderer {
-            keyboard: self.keyboard.clone(),
-            pin: self.pin.clone(),
-            new,
-            display,
-            first_notebook: first_notebook.cloned(),
-        }))
+        self.prepare_renderer(target, new, end, progress, |backend| {
+            // Never recreate a lost binding for an already bound first scene.
+            let may_create = new && backend.first_notebook.is_none();
+            backend.bind(
+                ledger,
+                conversation,
+                target,
+                may_create,
+                NewPageEvidence::Saved {
+                    allow_unwritten: false,
+                },
+            )
+        })
     }
 }
 

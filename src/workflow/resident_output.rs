@@ -595,6 +595,30 @@ pub trait ResidentOutputBackend {
         deadline: Instant,
         pulse: &mut dyn FnMut() -> Result<()>,
     ) -> Result<RequestInput>;
+    /// A page already verified by the opening workflow. The binding can
+    /// determine formatting, but the owner must recheck it before input.
+    #[allow(clippy::too_many_arguments)]
+    fn opened_renderer(
+        &mut self,
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+        first_write: bool,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Box<dyn ResidentRenderer + '_>> {
+        self.renderer(
+            ledger,
+            binding.receipt().conversation,
+            runtime,
+            target,
+            first_write,
+            deadline,
+            progress,
+        )
+    }
+
     /// For a new target, perform existing Ledger association publication/CAS
     /// here and qualify that claim; never create a parallel target registry.
     /// Returns a non-cloneable live renderer lease after fresh current target /
