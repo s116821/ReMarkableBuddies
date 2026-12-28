@@ -246,28 +246,14 @@ impl Workflow {
                     match response? {
                         Route::Answer(reply) => {
                             let (accepted, generated) = *reply;
-                            let result = question
-                                .finish(
-                                    &scope,
-                                    workflow,
-                                    input,
-                                    &accepted,
-                                    &generated,
-                                    Some(identity),
-                                )
-                                .and_then(|saved| {
-                                    saved
-                                        .map(|(observation, page, root_revision)| {
-                                            StockTypedBaseline::saved_selected_reply(
-                                                observation,
-                                                scope.binding.binding_revision(),
-                                                root_revision,
-                                                page,
-                                            )
-                                        })
-                                        .transpose()
-                                });
-                            Ok(displayed(result))
+                            Ok(displayed(question.finish(
+                                &scope,
+                                workflow,
+                                input,
+                                &accepted,
+                                &generated,
+                                Some(identity),
+                            )))
                         }
                         Route::Writer(note) => {
                             let (request, _) = prepared?;
@@ -904,10 +890,57 @@ impl SharedStockReader {
             .failed_return(digest(&staged_question_scene(&heading)), reply, revision)?
             .context("Shared typed error was not eligible for return")?;
         deferred.check_tail(&heading, message)?;
+        self.check_notice(&selected, revision, message)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_saved_answer_notice(
+        &self,
+        claimed: &SelectionToken,
+        answer: &str,
+    ) -> Result<(
+        SourceObservation,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+        String,
+    )> {
+        let (selected, generated) = self.submitted.retain_answer(
+            &self.reader,
+            &self.policy,
+            &self.binding,
+            claimed,
+            answer,
+            None,
+        )?;
+        let message = crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE;
+        assert_eq!(
+            stock_answer_tail(answer, Keyboard::rm2_maps_text),
+            (format_answer_after_question(message), true),
+        );
+        self.check_notice(&selected, generated.turn.revision_id, message)
+    }
+
+    #[cfg(test)]
+    fn check_notice(
+        &self,
+        selected: &SelectionToken,
+        revision: Uuid,
+        message: &str,
+    ) -> Result<(
+        SourceObservation,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+        String,
+    )> {
+        use super::super::super::tests::staged_question_scene;
+        let question = self.user().text.as_deref().context("Missing question")?;
+        let heading = format!(
+            "{}\n\n{}",
+            crate::conversation_layout::CONVERSATION_TITLE,
+            crate::workflow::resident_output::format_question(question),
+        );
         let save = |confirmed: bool| {
             displayed(page::save_notice(
                 self,
-                &selected,
+                selected,
                 (revision, message),
                 |tail| {
                     ensure!(confirmed, "Save unconfirmed");
@@ -924,6 +957,7 @@ impl SharedStockReader {
         let armed = saved.next.context("Notice did not arm another edit")?;
         let history = format_exchange(question, message);
         assert_eq!(armed.history_boundary()?.1, history);
+        assert_eq!(armed.saved_notice_revision(), Some(revision));
         let title = crate::conversation_layout::CONVERSATION_TITLE;
         let draft = "Another one?";
         let scene = staged_question_scene(&format!("{title}\n{draft}\n{history}"));
@@ -939,7 +973,7 @@ impl SharedStockReader {
         live.content_revision = Some(digest(&scene));
         let (conversation, reopened) =
             StockTypedBaseline::reopen_shared(&self.reader, &live, order, &scene)?
-                .context("Verified failure notice did not reopen")?;
+                .context("Verified notice did not reopen")?;
         assert_eq!(conversation, self.user().conversation);
         assert_eq!(reopened.saved_notice_revision(), Some(revision));
         let display = reopened.writer_display.context("Missing notice")?;

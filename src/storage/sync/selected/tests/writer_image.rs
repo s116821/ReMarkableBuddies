@@ -5179,14 +5179,17 @@ fn check_shared_notice_followup(
         })
         .context("missing original image from the failed recognition")?;
     let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
-    let (policy, token) = ReaderPreferences::from_editor_binding(
-        store.clone(),
-        path.to_path_buf(),
-        &reader,
-        Instant::now(),
-        group_binding,
-        |_| panic!("clarification unexpectedly opened a transport"),
-    )?;
+    let open = || {
+        ReaderPreferences::from_editor_binding(
+            store.clone(),
+            path.to_path_buf(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("clarification unexpectedly opened a transport"),
+        )
+    };
+    let (policy, token) = open()?;
     let SelectedBindingInspection::HistoricalCandidate(binding) =
         reader.inspect_buddy_binding(&token, original.conversation, saved.document, saved.page)?
     else {
@@ -5251,7 +5254,7 @@ fn check_shared_notice_followup(
         &policy,
         &binding,
         &saved,
-        user,
+        user.clone(),
         QUESTION,
         WriterDisplay::Notice(revision),
     )?;
@@ -5328,6 +5331,49 @@ fn check_shared_notice_followup(
         .collect::<Vec<_>>();
     expected.push(submitted.user());
     assert_eq!(turns, expected);
+
+    // Continue after an unreadable second capture. The model's answer to
+    // the clarification is too long to type, but is still the latest reply.
+    if original.outcome == Outcome::Failed && !previous.is_empty() {
+        let (proof, _) = reused_editor(&binding, &saved)?;
+        let (editor, claim) = crate::workflow::SharedStockReader::claim_editor(
+            &reader, policy, *binding, submitted, &proof,
+        )?;
+        let full = "Division by six. ".repeat(40);
+        let (saved, display, draft) = editor.check_saved_answer_notice(&claim, &full)?;
+        let (policy, token) = open()?;
+        let SelectedBindingInspection::HistoricalCandidate(current) = reader
+            .inspect_buddy_binding(&token, original.conversation, saved.document, saved.page)?
+        else {
+            anyhow::bail!("saved-answer notice lost its binding");
+        };
+        let exchange = Uuid::new_v4();
+        let followup = Turn {
+            id: writer::stage(exchange, "composer-user"),
+            exchange,
+            text: Some(draft.clone()),
+            ..user
+        };
+        let next = |display| {
+            submit_native_after_writer(
+                &reader,
+                &policy,
+                &current,
+                &saved,
+                followup.clone(),
+                &draft,
+                display,
+            )
+        };
+        assert!(next(WriterDisplay::Notice(revision)).is_err());
+        let next = next(display)?.context(&reader, &policy, &current)?;
+        assert_eq!(next.source.resident_captures, [capture.as_ref().clone()]);
+        let answer = next.context.history().last().context("no prior answer")?;
+        assert_eq!(answer.exchange, editor.user().exchange);
+        assert_eq!(answer.text.as_deref(), Some(full.as_str()));
+        assert_eq!(answer.outcome, Outcome::Generated);
+        assert!(answer.completion.is_none());
+    }
     Ok(())
 }
 
