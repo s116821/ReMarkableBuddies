@@ -2067,7 +2067,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
-    check_installed_selected_first_page(None, false, false)?;
+    check_installed_selected_first_page_using(None, false, false, FollowUp::ResumeUnwritten)?;
     for notice in [
         SharedNotice::Clarification,
         SharedNotice::NoSelection,
@@ -2406,6 +2406,7 @@ fn check_installed_selected_first_page(
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 enum FollowUp {
     Answer,
+    ResumeUnwritten,
     Notice(SharedNotice),
     Submit(NativeSubmitVisit),
 }
@@ -3059,8 +3060,9 @@ fn check_installed_selected_first_page_using(
         return Ok(());
     }
 
+    let resume_unwritten = matches!(next, FollowUp::ResumeUnwritten);
     let (expected_notice, native_submit) = match next {
-        FollowUp::Answer => (None, None),
+        FollowUp::Answer | FollowUp::ResumeUnwritten => (None, None),
         FollowUp::Notice(notice) => (Some(notice), None),
         FollowUp::Submit(visit) => (None, Some(visit)),
     };
@@ -3096,7 +3098,11 @@ fn check_installed_selected_first_page_using(
         }
         Rc::new(RefCell::new(events))
     });
-    for follow_up in [false, true] {
+    for (interrupted, follow_up) in [(true, false), (false, false), (false, true)] {
+        if interrupted && !resume_unwritten {
+            continue;
+        }
+        session.interrupt_before_receive = interrupted;
         let visible = Rc::new(RefCell::new(Vec::new()));
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (mut policy, token) = ReaderPreferences::from_binding(
@@ -3178,6 +3184,34 @@ fn check_installed_selected_first_page_using(
                 model,
             )
         };
+        if interrupted {
+            result?;
+            assert_eq!(calls.get(), 0);
+            assert!(visible.borrow().is_empty());
+            assert!(saved.borrow().is_empty());
+            let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+            let binding = snapshot
+                .selected_records
+                .iter()
+                .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                    Record::Binding(binding) if binding.receipt.source.page == source => {
+                        Some(binding)
+                    }
+                    _ => None,
+                })
+                .context("interrupted opening did not bind the inserted page")?;
+            let records = SelectedDomainProjection::from_snapshot(&snapshot)?
+                .inspect(binding.conversation)?;
+            assert!(records.iter().any(|record| matches!(record,
+                Record::Root(root) if root.next_sequence == 0
+            )));
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(_))));
+            observed.set(Some(binding.receipt.observed_page));
+            original = Some(binding.conversation);
+            continue;
+        }
         if let Some((timing, acquisition)) = recognition_timing {
             eprintln!(
                 "{timing:?}: request ended at {:?}, provider calls {}",
@@ -3288,6 +3322,9 @@ fn check_installed_selected_first_page_using(
                 _ => None,
             })
             .context("inserted shared binding absent")?;
+        if resume_unwritten {
+            assert_eq!(Some(binding.conversation), original);
+        }
         let target = observed.get().context("never observed selected target")?;
         assert_eq!(binding.receipt.expected_order, [source]);
         assert_eq!(binding.receipt.observed_order, [source, target]);

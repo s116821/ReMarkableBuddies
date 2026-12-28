@@ -229,7 +229,21 @@ pub(in crate::workflow) fn open_using(
     SelectedAdmission::with_gates(&gates, |store| {
         policy.verify_locked(store, reader, token, &mut reads)
     })?;
-    let history = if owner.blank_start_requested() {
+    // An interrupted opening can leave a binding before its first output.
+    // Only the original blank page may use the initial renderer on a later hold.
+    let blank_start = owner.blank_start_requested();
+    if !blank_start
+        && owner.unstarted_shared_heading == Some(binding.binding_revision())
+        && !context_only
+        && binding.binding_actor() == reader.writer_store().actor_id
+        && binding.receipt().acquisition.is_inserted()
+        && matches!(binding.unused_page_revision(), Some(bound)
+            if backend.resume_blank_notebook(&target, bound)?)
+    {
+        policy.require_unfenced_document()?;
+        return Ok(Some(Opened::first(binding, target, backend)));
+    }
+    let history = if blank_start {
         None
     } else {
         history.reader_history_prompt()?
@@ -385,7 +399,10 @@ impl Opened {
         mut blank_start: Option<resident_source::SelectedSave>,
     ) -> Result<()> {
         use crate::{
-            conversation::{Record, SelectedDomainProjection},
+            conversation::{
+                selected_reader_output::first_reader_scene_operation, Record,
+                SelectedDomainProjection,
+            },
             storage::Namespace,
             workflow::resident_output::ResidentOutputText,
         };
@@ -425,8 +442,10 @@ impl Opened {
                             &mut reads,
                         )?;
                         let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                        let claim = Ledger::receipt_id(first_reader_scene_operation(&binding));
                         ensure!(
                             binding.binding_actor() == store.actor_id
+                                && projection.head(Namespace::Conversation, claim).is_none()
                                 && matches!(
                                     projection.head(Namespace::Conversation, receipt.conversation),
                                     Some((head, Some(Record::Root(root))))
