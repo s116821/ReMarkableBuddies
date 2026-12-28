@@ -150,7 +150,7 @@ impl<'a> Question<'a> {
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
         native: Option<&RuntimeIdentity>,
-    ) -> Result<Option<(SourceObservation, native_text::NativeText, Uuid)>> {
+    ) -> Result<Option<StockTypedBaseline>> {
         let target = self.target;
         if let Err(error) = confirm_stock(target.notebook, target.opened, input) {
             // Only a departure before any answer claim or keystroke may
@@ -204,7 +204,7 @@ impl<'a> Question<'a> {
         self.output
             .write(workflow, target, input, &tail, Some(&self.revision))?;
         let expected = format!("{}{tail}", self.prefix);
-        if native.is_some() && pending.is_some() {
+        if native.is_some() {
             workflow.listen_for_typed_save(target.opened, &scope.previous, &expected);
         }
         let end = scope
@@ -225,10 +225,6 @@ impl<'a> Question<'a> {
             },
         )?;
         drop(pin);
-        let Some(pending) = pending else {
-            // Only the notice was saved. The full answer still has no display receipt.
-            return Ok(None);
-        };
         let saved = if let Some(identity) = native {
             // The last key has already been released. A new edit can share
             // the save, so keep checking the original visit and input health
@@ -239,18 +235,41 @@ impl<'a> Question<'a> {
             );
             let mut saved = native_observation(identity, target, &revision)?;
             input.poll()?;
+            if pending.is_none() {
+                // The notice can accept another draft. The full answer still
+                // has no display receipt and remains Generated in history.
+                return arm_notice(
+                    scope,
+                    token,
+                    (
+                        generated.turn.revision_id,
+                        crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+                    ),
+                    saved,
+                    page,
+                );
+            }
             saved.order_revision = proof.source().order_revision.clone();
             saved.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
             saved
         } else {
             submitted_observation(target.opened, revision)?
         };
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
         let root_revision = if native.is_some() {
             pending.complete_editor_answer(&saved, Some(&page))?
         } else {
             pending.complete_with_root(saved.clone())?
         };
-        Ok(Some((saved, page, root_revision)))
+        StockTypedBaseline::saved_selected_reply(
+            saved,
+            scope.binding.binding_revision(),
+            root_revision,
+            page,
+        )
+        .map(Some)
     }
 
     pub(super) fn finish_writer(
@@ -447,6 +466,16 @@ pub(super) fn save_notice(
     let tail = format_answer_after_question(message);
     let (saved, page) = write(&tail)?;
     drop(pin);
+    arm_notice(scope, token, (revision, message), saved, page)
+}
+
+fn arm_notice(
+    scope: &SharedStockReader,
+    token: &SelectionToken,
+    (revision, message): (Uuid, &str),
+    saved: SourceObservation,
+    page: native_text::NativeText,
+) -> Result<Option<StockTypedBaseline>> {
     let current = bound_page(&scope.reader, token, scope.user().conversation, &saved)?;
     ensure!(
         current.binding_revision() == scope.binding.binding_revision(),
@@ -459,9 +488,10 @@ pub(super) fn save_notice(
         page,
         revision,
     )?;
-    if [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
-        .iter()
-        .any(|reason| message == crate::conversation_feedback::describe_reason(reason, false).2)
+    if message == crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+        || [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
+            .iter()
+            .any(|reason| message == crate::conversation_feedback::describe_reason(reason, false).2)
     {
         scope.reader.remember_shared_input(
             armed.observation(),

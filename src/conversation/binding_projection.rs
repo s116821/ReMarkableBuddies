@@ -195,7 +195,7 @@ impl SelectedAdmission {
                                 head.actor_id == store.actor_id && head.revision_id == revision
                             })
                         && (typed
-                            || super::selected_reviewed_save::saved_answer_question(
+                            || super::selected_reviewed_save::saved_answer_source(
                                 &projection,
                                 receipt,
                                 store.actor_id,

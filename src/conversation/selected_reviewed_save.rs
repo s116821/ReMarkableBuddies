@@ -44,7 +44,7 @@ pub(crate) type SelectedSubmittedReader = SelectedSubmission<false>;
 // Only an interrupted question or a saved failure overrides the normal
 // target choice. A matching selection on that question can still be used.
 #[derive(Clone, Copy)]
-enum FollowupSource {
+pub(super) enum FollowupSource {
     Conversation,
     Notice(Uuid),
     Question(Uuid),
@@ -1241,8 +1241,8 @@ fn commit<const SAVE: bool>(
                 match display {
                     WriterDisplay::Notice(revision) => {
                         let previous = turns.next();
-                        let saved_question =
-                            saved_answer_question(&p, receipt, store.actor_id, last, previous);
+                        let saved_source =
+                            saved_answer_source(&p, receipt, store.actor_id, last, previous);
                         let selection_notice =
                             handwritten_notice.is_some_and(|(_, notice, _)| notice.id == last.id);
                         ensure!(
@@ -1260,11 +1260,11 @@ fn commit<const SAVE: bool>(
                                         && (last.mode == Mode::Writer
                                             || typed_reader_notice(last, previous)
                                             || selection_notice))
-                                    || saved_question.is_some()),
+                                    || saved_source.is_some()),
                             "Notice does not match its original turn"
                         );
-                        if let Some(question) = saved_question {
-                            followup_source = FollowupSource::Question(question);
+                        if let Some(source) = saved_source {
+                            followup_source = source;
                         }
                     }
                     WriterDisplay::Draft(revision) => {
@@ -1439,20 +1439,17 @@ pub(crate) fn native_answer_visit(
             && observation.order_revision.is_none()))
 }
 
-// A verified saved-answer notice points to the generated turn, not a
-// provider failure. Only its own handwritten capture can supply the source.
-pub(super) fn saved_answer_question(
+// The saved notice references the generated answer. A typed question
+// inherits the conversation source, while handwriting owns its capture.
+pub(super) fn saved_answer_source(
     projection: &SelectedDomainProjection,
     binding: &BindingReceipt,
     actor: Uuid,
     answer: &Turn,
     previous: Option<&Turn>,
-) -> Option<Uuid> {
+) -> Option<FollowupSource> {
     let question = previous?;
-    let [source] = question.sources.as_slice() else {
-        return None;
-    };
-    (answer.role == Role::Assistant
+    let matches_exchange = answer.role == Role::Assistant
         && answer.mode == Mode::Reader
         && answer.outcome == Outcome::Generated
         && answer.completion.is_none()
@@ -1465,15 +1462,27 @@ pub(super) fn saved_answer_question(
         && question.sequence.checked_add(1) == Some(answer.sequence)
         && projection
             .head(Namespace::Conversation, question.id)
-            .is_some_and(|(head, _)| head.actor_id == actor)
-        && matches!(projection.head(Namespace::Source, *source),
+            .is_some_and(|(head, _)| head.actor_id == actor);
+    if !matches_exchange {
+        return None;
+    }
+    if question.id == crate::writer::stage(question.exchange, "composer-user") {
+        return (question.sources.is_empty()
+            && answer.id == crate::writer::stage(question.exchange, "reader-draft")
+            && answer.sources.is_empty())
+        .then_some(FollowupSource::Conversation);
+    }
+    let [source] = question.sources.as_slice() else {
+        return None;
+    };
+    matches!(projection.head(Namespace::Source, *source),
             Some((head, Some(Record::ResidentCapture(capture))))
                 if head.actor_id == actor
                     && capture.turn == question.id
                     && capture.conversation == answer.conversation
                     && capture.before.document == binding.source.document
-                    && capture.before.page == binding.source.page))
-    .then_some(question.id)
+                    && capture.before.page == binding.source.page)
+    .then_some(FollowupSource::Question(question.id))
 }
 
 pub(super) fn typed_reader_notice(turn: &Turn, previous: Option<&Turn>) -> bool {
