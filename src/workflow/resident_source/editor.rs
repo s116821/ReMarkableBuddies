@@ -1063,7 +1063,7 @@ impl ResidentSourceOwner {
 }
 
 impl Workflow {
-    pub(in crate::workflow) fn insert_typed_answer(
+    pub(in crate::workflow) fn insert_typed_text(
         &mut self,
         session: &str,
         conversation: Uuid,
