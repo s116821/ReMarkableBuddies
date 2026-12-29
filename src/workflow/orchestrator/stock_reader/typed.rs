@@ -1648,31 +1648,33 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
         self.recheck_display()
     }
 
-    fn supports_typed_answer(&self, answer: &str) -> bool {
-        self.output.as_ref().is_some_and(|output| {
-            output
-                .check_text(&format_answer_after_question(answer))
-                .is_ok()
-        })
-    }
-
-    fn prepare_reader_answer(&mut self, answer: &str) -> bool {
-        if let TypedVisit::Native {
-            edit_target: Some((conversation, page)),
-            ..
-        } = self.visit
-        {
-            let content = &self.state.content;
-            self.native_answer = typed_insertion(
-                page,
-                &content.header,
-                &content.unrelated,
-                &self.prefix,
-                format_answer_after_question(answer),
-            )
-            .map(|edit| (conversation, edit));
-        }
-        self.native_answer.is_some() || self.supports_typed_answer(answer)
+    fn prepare_typed_reply(&mut self, action: EditAction, text: &str) -> bool {
+        let tail = format_answer_after_question(text);
+        self.native_answer = match (action, &self.visit) {
+            (
+                EditAction::PresentAnswer,
+                TypedVisit::Native {
+                    edit_target: Some((conversation, page)),
+                    ..
+                },
+            ) => {
+                let content = &self.state.content;
+                typed_insertion(
+                    *page,
+                    &content.header,
+                    &content.unrelated,
+                    &self.prefix,
+                    tail.clone(),
+                )
+                .map(|edit| (*conversation, edit))
+            }
+            _ => None,
+        };
+        self.native_answer.is_some()
+            || self
+                .output
+                .as_ref()
+                .is_some_and(|output| output.check_text(&tail).is_ok())
     }
 
     fn observe_source(&mut self) -> Result<SourceObservation> {

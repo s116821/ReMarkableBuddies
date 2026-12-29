@@ -221,15 +221,10 @@ pub trait SubmittedReaderPage: PageBackend {
         self.observe_source()
     }
 
-    /// Whether the page can represent the complete generated answer.
-    fn supports_typed_answer(&self, _answer: &str) -> bool {
+    /// Choose an output path before claiming the edit. An answer may be a
+    /// Reader reply or the display text of a saved Writer draft.
+    fn prepare_typed_reply(&mut self, _action: EditAction, _text: &str) -> bool {
         true
-    }
-
-    /// Select the Reader answer renderer before claiming output. Writer and
-    /// notices retain the ordinary display check.
-    fn prepare_reader_answer(&mut self, answer: &str) -> bool {
-        self.supports_typed_answer(answer)
     }
 
     /// Accept the edit against its current owner and revision. The conversation
