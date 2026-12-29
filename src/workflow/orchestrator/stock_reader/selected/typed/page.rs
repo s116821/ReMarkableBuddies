@@ -335,7 +335,7 @@ impl<'a> Question<'a> {
     }
 
     pub(super) fn finish_writer(
-        self,
+        mut self,
         scope: &SharedStockReader,
         workflow: &mut Workflow,
         input: &mut RequestInput,
@@ -343,25 +343,28 @@ impl<'a> Question<'a> {
         (draft, about): (&SelectedWriterAcknowledgment, Option<&str>),
         identity: &RuntimeIdentity,
     ) -> Result<Option<StockTypedBaseline>> {
-        let markdown = draft
-            .written
-            .text
-            .as_deref()
-            .context("Missing Writer draft")?;
-        let rendered = writer_draft_text(markdown, about)?;
-        let full = format_answer_after_question(&rendered);
-        let fits = self.output.check_text(&full).is_ok();
-        let tail = if fits {
-            full
+        let editor = crate::workflow::resident_source::editor::matches_preview(identity)
+            .then_some((&scope.previous, self.target.opened, self.prefix.as_str()));
+        let (full, edit) = writer_tail(draft, about, editor)?;
+        let (saved, page) = if let Some(edit) = edit {
+            let proof = self.confirm_tail(scope, input, identity)?;
+            let _pin =
+                self.output
+                    .insert_shared(workflow, self.target, input, &proof, edit, || {
+                        pin_writer_output(scope, token, draft)
+                    })?;
+            self.wait_for_tail(scope, workflow, input, &full, identity)?
         } else {
-            format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE)
+            let _pin = pin_writer_output(scope, token, draft)?;
+            self.confirm_tail(scope, input, identity)?;
+            if self.output.check_text(&full).is_err() {
+                let notice =
+                    format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE);
+                self.write_confirmed_tail(scope, workflow, input, &notice, identity)?;
+                return Ok(None);
+            }
+            self.write_confirmed_tail(scope, workflow, input, &full, identity)?
         };
-        let _pin = pin_writer_output(scope, token, draft)?;
-        self.confirm_tail(scope, input, identity)?;
-        let (saved, page) = self.write_confirmed_tail(scope, workflow, input, &tail, identity)?;
-        if !fits {
-            return Ok(None);
-        }
         Ok(Some(StockTypedBaseline::remember_shared_writer(
             &scope.reader,
             saved,
@@ -438,7 +441,7 @@ impl<'a> Question<'a> {
         scope: &SharedStockReader,
         input: &mut RequestInput,
         identity: &RuntimeIdentity,
-    ) -> Result<()> {
+    ) -> Result<SelectedFirstOutputTarget> {
         let target = self.target;
         confirm_stock(target.notebook, target.opened, input)?;
         let current = native_observation(identity, target, &self.revision)?;
@@ -447,8 +450,7 @@ impl<'a> Question<'a> {
             target.opened,
             &self.revision,
             &current,
-        )?;
-        Ok(())
+        )
     }
 
     fn write_confirmed_tail(
@@ -462,6 +464,18 @@ impl<'a> Question<'a> {
         let target = self.target;
         self.output
             .write(workflow, target, input, tail, Some(&self.revision))?;
+        self.wait_for_tail(scope, workflow, input, tail, identity)
+    }
+
+    fn wait_for_tail(
+        mut self,
+        scope: &SharedStockReader,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        tail: &str,
+        identity: &RuntimeIdentity,
+    ) -> Result<(SourceObservation, native_text::NativeText)> {
+        let target = self.target;
         let expected = format!("{}{tail}", self.prefix);
         workflow.listen_for_typed_save(target.opened, &scope.previous, &expected);
         let end = scope
@@ -687,6 +701,26 @@ pub(super) fn claim_question<'a>(
             )
         },
     )
+}
+
+pub(super) fn writer_tail(
+    draft: &SelectedWriterAcknowledgment,
+    about: Option<&str>,
+    editor: Option<(&native_text::NativeText, &Selection, &str)>,
+) -> Result<(String, Option<TextInsertion>)> {
+    let markdown = draft
+        .written
+        .text
+        .as_deref()
+        .context("Missing Writer draft")?;
+    let full = format_answer_after_question(&writer_draft_text(markdown, about)?);
+    let edit = match editor {
+        Some((previous, opened, prefix)) => {
+            editor_insertion(previous, opened, prefix, full.clone())?
+        }
+        None => None,
+    };
+    Ok((full, edit))
 }
 
 fn editor_insertion(

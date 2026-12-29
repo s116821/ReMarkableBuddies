@@ -220,10 +220,14 @@ impl SharedStockReader {
         policy: ReaderPreferences,
         binding: SelectedBindingCandidate,
         submitted: SelectedSubmittedReader,
-        proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+        (proof, opened, history): (
+            &crate::workflow::resident_source::SelectedFirstOutputTarget,
+            &Selection,
+            &mut String,
+        ),
         model: &mut impl LLMEngine,
         revise: bool,
-    ) -> Result<crate::conversation::SelectedWriterAcknowledgment> {
+    ) -> Result<(crate::conversation::SelectedWriterAcknowledgment, String)> {
         let (scope, request, token) =
             Self::claimed_editor_question(reader, policy, binding, submitted, proof)?;
         assert!(matches!(
@@ -277,15 +281,57 @@ impl SharedStockReader {
         assert!(!publication.replayed);
         assert_eq!(acknowledgment.written.outcome, Outcome::Generated);
         assert_eq!(acknowledgment.written.exchange, scope.user().exchange);
-        drop(page::pin_writer_output(
-            &scope,
-            &publication.token,
-            &acknowledgment,
-        )?);
+        // Script the saved scene around the real selected publication. A note
+        // larger than the keyboard limit must still be available for revision.
+        use crate::workflow::orchestrator::stock_reader::staged_question_scene;
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        let previous = format!("{title}\n\n{history}");
+        let cleared = native_text::read(&staged_question_scene(&previous))?;
+        let question = scope
+            .user()
+            .text
+            .as_deref()
+            .context("Missing Writer question")?;
+        let prefix = crate::workflow::resident_output::format_question(question);
+        let (tail, edit) =
+            page::writer_tail(&acknowledgment, None, Some((&cleared, opened, &prefix)))?;
+        let edit = edit.context("Writer draft did not fit the editor")?;
+        assert_eq!(edit.page, opened.facts.page());
+        assert_eq!(edit.before, format!("{title}\n\n{prefix}"));
+        assert_eq!(edit.after, *history);
+        assert_eq!(edit.text, tail);
+        if !revise {
+            assert!(tail.chars().count() > KEYBOARD_MAX_CHARACTERS);
+            assert!(tail.contains("24 ÷ 6 = 4"));
+        }
+        let pin = page::pin_writer_output(&scope, &publication.token, &acknowledgment)?;
+        let saved = staged_question_scene(&format!("{}{}{}", edit.before, edit.text, edit.after));
+        let mut observed = scope.submitted.visit().clone();
+        let saved_revision = digest(&saved);
+        observed.content_revision = Some(saved_revision.clone());
+        let armed = StockTypedBaseline::remember_shared_writer(
+            reader,
+            observed,
+            scope.binding.binding_revision(),
+            acknowledgment.root.revision_id,
+            native_text::read(&saved)?,
+            acknowledgment.turn.revision_id,
+        )?;
+        drop(pin);
+        assert_eq!(
+            armed.writer_display.and_then(|display| display.draft()),
+            Some(acknowledgment.turn.revision_id)
+        );
+        crate::workflow::resident_source::editor::check_typed_listener(
+            &previous,
+            &format!("{prefix}{tail}"),
+            &armed,
+        )?;
         assert!(page::pin_writer_output(&scope, &token, &acknowledgment).is_err());
         if let Ok(stale) = run(&token) {
             assert!(stale.publication.is_none());
         }
-        Ok(*acknowledgment)
+        history.insert_str(0, &format!("{prefix}{tail}"));
+        Ok((*acknowledgment, saved_revision))
     }
 }
