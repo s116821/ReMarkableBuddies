@@ -2068,6 +2068,43 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn require_fixture_research(store: &Store, path: &Path, opt_out: bool) -> Result<()> {
+    let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    // Exercise the installed default. An explicit opt-out needs no credentials.
+    config.as_object_mut().unwrap().remove("research_policy");
+    if !opt_out {
+        files::atomic(
+            &store.paths.credentials.join("fixture_model_key"),
+            b"PRIVATE_RESEARCH_FIXTURE",
+        )?;
+        config["model"] = json!("gpt-6.1-terra");
+        config["base_url"] = json!("https://api.openai.com");
+        config["model_credential"] = json!("fixture_model_key");
+    }
+    files::atomic_json(path, &config)?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_handwritten_lookup(
+    request: &serde_json::Value,
+    question: &str,
+    source: Uuid,
+) -> Result<()> {
+    let text = request["input"][0]["content"][0]["text"]
+        .as_str()
+        .context("missing research context")?;
+    let context: serde_json::Value = serde_json::from_str(text)?;
+    assert_eq!(context["request_context"]["request"]["text"], question);
+    assert_eq!(
+        context["request_context"]["source"]["kind"],
+        "captured-page"
+    );
+    assert!(text.contains(&source.to_string()));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_shared_handwritten_reader_applies_research_policy_after_question() -> Result<()> {
     use super::researched_reader::SearchPeer;
@@ -2170,21 +2207,9 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
             path,
             ..
         } = shared_reader_fixture()?;
-        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         if !disabled {
-            // Exercise the installed default, including a Required provider failure.
-            config.as_object_mut().unwrap().remove("research_policy");
+            require_fixture_research(&store, &path, opt_out)?;
         }
-        if researches {
-            files::atomic(
-                &store.paths.credentials.join("fixture_model_key"),
-                b"PRIVATE_RESEARCH_FIXTURE",
-            )?;
-            config["model"] = json!("gpt-6.1-terra");
-            config["base_url"] = json!("https://api.openai.com");
-            config["model_credential"] = json!("fixture_model_key");
-        }
-        files::atomic_json(&path, &config)?;
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
             store.clone(),
@@ -2241,16 +2266,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
         let requests = peer.requests.lock().unwrap();
         assert_eq!(requests.len(), usize::from(researches));
         if let [request] = requests.as_slice() {
-            let text = request["input"][0]["content"][0]["text"]
-                .as_str()
-                .context("missing research context")?;
-            let context: serde_json::Value = serde_json::from_str(text)?;
-            assert_eq!(context["request_context"]["request"]["text"], question);
-            assert_eq!(
-                context["request_context"]["source"]["kind"],
-                "captured-page"
-            );
-            assert!(text.contains(&source.to_string()));
+            check_handwritten_lookup(request, question, source)?;
         }
         if refused {
             assert!(
@@ -4843,13 +4859,16 @@ fn check_installed_selected_first_page_using(
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()> {
+    use super::researched_reader::HeldSearchPeer;
     use crate::conversation::{
         AttemptReason, Mode, Outcome, Record, Role, SelectedDomainProjection,
     };
     use crate::storage::selection::{SelectedReadBudget, SelectionToken};
+    use crate::workflow::orchestrator::researched_fixture;
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
+        sync::OnceLock,
     };
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4861,13 +4880,14 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         Oversized,
         UnclearReading,
         Superseded,
+        SupersededDuringLookup,
     }
 
-    type SubmitFollowup = Box<dyn FnOnce(Uuid, &str) -> Result<()>>;
+    type SubmitFollowup = Box<dyn FnOnce(Uuid, &str) -> Result<()> + Send>;
 
     struct FailingReader {
         observation: PathBuf,
-        opened: Rc<Cell<Option<Uuid>>>,
+        opened: Arc<OnceLock<Uuid>>,
         calls: Rc<Cell<usize>>,
         fail_at: usize,
         switch_page: bool,
@@ -4897,9 +4917,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             let call = self.calls.get() + 1;
             handoff(&mut || {
                 let page = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
-                if let Some(first) = self.opened.replace(Some(page)) {
-                    assert_eq!(first, page);
-                }
+                assert_eq!(*self.opened.get_or_init(|| page), page);
                 self.calls.set(call);
                 Ok(())
             })?;
@@ -4914,7 +4932,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 if let Some(submit) = self.submit_followup.take() {
                     // A failure in the injected Submit must not turn into a model failure.
                     submit(
-                        self.opened.get().expect("Reader page absent"),
+                        *self.opened.get().expect("Reader page absent"),
                         &self.saved_scene.borrow().concat(),
                     )
                     .expect("Submit during the shared handwritten answer");
@@ -4970,6 +4988,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (2, false, false, Failure::Provider, false),
         (2, true, false, Failure::Provider, false),
         (2, false, false, Failure::Superseded, false),
+        (2, false, false, Failure::SupersededDuringLookup, false),
         (2, false, true, Failure::Provider, false),
         (1, false, false, Failure::Local, false),
         (3, false, false, Failure::Provider, true),
@@ -5001,7 +5020,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (1, false, false, Failure::UnclearReading, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
-        let superseded = failure == Failure::Superseded;
+        let during_lookup = failure == Failure::SupersededDuringLookup;
+        let superseded = during_lookup || failure == Failure::Superseded;
         let expect_notice = !edit_prefix && !depart_during_question && !superseded;
         let SharedReaderFixture {
             store,
@@ -5012,6 +5032,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             path,
             ..
         } = shared_reader_fixture_with_handwriting(false, missed_selection)?;
+        if during_lookup {
+            require_fixture_research(&store, &path, false)?;
+        }
         let correction_heads = |store: &Store| -> Result<Vec<SelectionToken>> {
             let mut reads =
                 SelectedReadBudget::new(64, MAX_ITEMS as u64, MAX_METADATA as u64, MAX_MEDIA);
@@ -5054,7 +5077,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         );
         let calls = Rc::new(Cell::new(0));
         let provider_calls = Rc::new(Cell::new(0));
-        let opened = Rc::new(Cell::new(None));
+        let opened = Arc::new(OnceLock::new());
         let notice = Rc::new(RefCell::new(None));
         let fixture = crate::workflow::FirstAnswerFixture {
             writes: Default::default(),
@@ -5064,7 +5087,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             depart_during_question,
             progress_events: None,
         };
-        let submit_followup = superseded.then(|| {
+        let mut submit_followup = superseded.then(|| {
             let reader = reader.clone();
             let reopen = policy.fixture_reopener();
             Box::new(move |target: Uuid, saved: &str| {
@@ -5072,6 +5095,22 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                     reopen(&reader).context("reopen shared Reader preferences")?;
                 submit_during_handwritten_answer(&reader, &policy, &token, document, target, saved)
             }) as SubmitFollowup
+        });
+        let lookup = during_lookup.then(|| {
+            // Submit only after the complete request arrives. Withholding the
+            // response distinguishes cancellation from discarding a late answer.
+            let page = opened.clone();
+            let submit = submit_followup.take().unwrap();
+            let peer = HeldSearchPeer::new(
+                Default::default(),
+                false,
+                Some(Box::new(move || {
+                    submit(*page.get().expect("Reader page absent"), SAVED_QUESTION)
+                        .expect("Submit during the shared handwritten lookup");
+                })),
+            );
+            let network = researched_fixture::Scope::new(Some(peer.endpoint.clone()), false);
+            (peer, network, policy.deadline())
         });
         let result = crate::workflow::bound_writer_fixture_using(
             reader,
@@ -5094,7 +5133,15 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 submit_followup,
             },
         );
-        let expected_calls = fail_at.min(2);
+        if let Some((mut peer, network, deadline)) = lookup {
+            let observed = peer.finish()?;
+            assert_eq!(network.constructions(), 1);
+            // The peer fails before the transport timeout. Exclude expiry of
+            // the parent request as another possible reason for closure.
+            assert!(observed.closed_at < deadline);
+            check_handwritten_lookup(&observed.request, "24 / 6", source)?;
+        }
+        let expected_calls = if during_lookup { 1 } else { fail_at.min(2) };
         assert_eq!(calls.get(), expected_calls);
         assert_eq!(
             provider_calls.get(),
@@ -5104,7 +5151,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 expected_calls
             }
         );
-        let target = opened
+        let target = *opened
             .get()
             .context("conversation did not open before provider dispatch")?;
         let paths = store.paths.clone();
@@ -5138,6 +5185,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 assert_eq!(turn.outcome, Outcome::Interpreted, "{result:?}");
                 assert_eq!(turn.text.as_deref(), Some(text), "{result:?}");
             }
+            assert_eq!(
+                fixture.saved.as_ref().unwrap().borrow().concat(),
+                SAVED_QUESTION
+            );
             assert_eq!(
                 fixture.writes.borrow().as_slice(),
                 [FIRST_PAGE_HEADING, "About: arithmetic\nQ: 24 / 6\n"]
@@ -5232,7 +5283,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 AttemptReason::NoSelection,
                 "No usable source selection was found.",
             ),
-            Failure::Superseded => unreachable!("superseded answer was checked above"),
+            Failure::Superseded | Failure::SupersededDuringLookup => {
+                unreachable!("superseded answer was checked above")
+            }
             Failure::Local
             | Failure::Unreadable(_)
             | Failure::Oversized
@@ -5318,6 +5371,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
 const EARLY_CLARIFICATION: &str = "I meant 30 divided by 6.";
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+const SAVED_QUESTION: &str = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n";
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn submit_during_handwritten_answer(
     reader: &SelectedAdmission,
     policy: &ReaderPreferences,
@@ -5368,7 +5424,7 @@ fn submit_during_handwritten_answer(
     let [capture] = question.sources.as_slice() else {
         anyhow::bail!("expected one source for the handwritten question");
     };
-    assert_eq!(text, "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n");
+    assert_eq!(text, SAVED_QUESTION);
     let root = projection.current_reference(Namespace::Conversation, conversation)?;
     let user = projection.current_reference(Namespace::Conversation, question.id)?;
     let saved = SourceObservation {
