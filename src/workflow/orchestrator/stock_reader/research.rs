@@ -1,4 +1,4 @@
-//! Research for an already opened ordinary stock Reader exchange.
+//! Research for an already opened notebook Reader exchange.
 use super::*;
 use crate::workflow::conversation_dispatch::Dispatch;
 use crate::{
@@ -40,7 +40,10 @@ pub(crate) fn if_required<T>(
     }
 }
 
-pub(super) fn requires_lookup(policy: ResearchPolicy, intent: Option<Intent>) -> Result<bool> {
+pub(in crate::workflow::orchestrator) fn requires_lookup(
+    policy: ResearchPolicy,
+    intent: Option<Intent>,
+) -> Result<bool> {
     if policy == ResearchPolicy::Disabled {
         return Ok(false);
     }
@@ -57,25 +60,35 @@ type SelectedMemory<'a> = (
     &'a crate::memory::QueryResult,
 );
 
-pub(super) fn answer_selected(
+/// Only confirm runs under the store gates. Polling a newly submitted reply
+/// may need to write the next turn and must happen outside those gates.
+pub(in crate::workflow::orchestrator) struct SelectedProgress<'a> {
+    pub poll: &'a mut dyn FnMut() -> Result<()>,
+    pub confirm: &'a mut dyn FnMut() -> Result<()>,
+    pub started: &'a dyn Fn(Instant),
+}
+
+pub(in crate::workflow::orchestrator) fn answer_selected(
     ledger: &Ledger,
     engine: &mut dyn LLMEngine,
     attempt: &Attempt,
     binding: &crate::conversation::SelectedBindingCandidate,
     (question, preference): (&str, &PersonalizationSnapshot),
     memory: Option<SelectedMemory<'_>>,
-    check_owner: &mut dyn FnMut() -> Result<()>,
+    SelectedProgress {
+        poll,
+        confirm,
+        started,
+    }: SelectedProgress<'_>,
 ) -> Result<String> {
     let selected = attempt.selected_first_answer()?;
     let (policy, _) = selected.first_output_admission()?;
-    let owner = RefCell::new(check_owner);
     let mut check = || {
         attempt.model_progress()?;
-        (owner.borrow_mut())()
+        poll()
     };
-    let mut confirm = || (owner.borrow_mut())();
     check()?;
-    let context = selected.stock_research_context(binding, question)?;
+    let context = selected.notebook_research_context(binding, question)?;
     let images = FollowupAttachments::acquire(
         ledger,
         &context,
@@ -93,7 +106,8 @@ pub(super) fn answer_selected(
         })
         .transpose()?;
     let count = |text: &str| Ok(text.len());
-    let context = context.with_selected_stock_memory(input, followup_research::budget(), count)?;
+    let context =
+        context.with_selected_notebook_memory(input, followup_research::budget(), count)?;
     let joined = memory.map(|(provider, _, view)| (provider, view));
     let options = ResearchOptions {
         now_ms: clock_ms()?,
@@ -106,7 +120,7 @@ pub(super) fn answer_selected(
         .run_model_with_guard(
             &mut check,
             joined,
-            &mut confirm,
+            confirm,
             |progress, handoff, deadline| {
                 followup_research::lookup_required(
                     context,
@@ -115,7 +129,11 @@ pub(super) fn answer_selected(
                     options,
                     deadline,
                     progress,
-                    handoff,
+                    &mut |submit| {
+                        handoff(submit)?;
+                        started(deadline);
+                        Ok(())
+                    },
                 )
             },
         )
@@ -129,13 +147,13 @@ pub(super) fn answer_selected(
                 error
             }
         })
-        .context("send selected stock web lookup")?;
+        .context("send selected notebook web lookup")?;
     check()?;
     let draft = selected
         .run_model_with_guard(
             &mut check,
             joined,
-            &mut confirm,
+            confirm,
             |progress, handoff, deadline| {
                 answer::answer_followup_guarded(
                     &context,
@@ -149,7 +167,7 @@ pub(super) fn answer_selected(
                 )
             },
         )
-        .context("send selected stock researched answer")?;
+        .context("send selected notebook researched answer")?;
     check()?;
     answer::render_references(&draft)
 }

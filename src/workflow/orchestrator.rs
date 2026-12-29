@@ -113,6 +113,16 @@ pub(super) struct AnalysisResult {
     about: Option<String>,
 }
 
+/// Keep the source even when a lost foreground renderer cannot show the answer.
+pub(super) struct BoundContext {
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) history: Option<String>,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) binding: crate::conversation::SelectedBindingCandidate,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) intent: Option<super::reader_intent::Intent>,
+}
+
 impl AnalysisResult {
     fn source_target_about(&self) -> Result<String> {
         match self.target.as_ref() {
@@ -219,12 +229,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             policy,
             crate::storage::sync::selected::ReaderPhase::Result,
         )?;
-        let (analysis, history, context, first_answer) = reading.into_parts();
+        let (analysis, source, context, first_answer) = reading.into_parts();
         attempt.accept_bound_interpretation(&analysis, context)?;
         self.selected_first_answer = first_answer;
         let result = match analysis {
             BoundAnalysis::Answer { reading, .. } => {
-                self.run_prepared_with(&mut attempt, Some((reading, history)))
+                self.run_prepared_with(&mut attempt, Some((reading, source)))
             }
             BoundAnalysis::MarkedOnly { question, .. } => {
                 // Keep the question and ask for clarification on the opened
@@ -263,7 +273,10 @@ impl<M: LLMEngine> Orchestrator<M> {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(super) fn validate_bound_reading(
         text: &str,
-    ) -> Result<super::selected_resident_reader::bound::BoundAnalysis> {
+    ) -> Result<(
+        super::selected_resident_reader::bound::BoundAnalysis,
+        Option<super::reader_intent::Intent>,
+    )> {
         use super::selected_resident_reader::bound::BoundAnalysis;
         use anyhow::Context as _;
 
@@ -276,10 +289,13 @@ impl<M: LLMEngine> Orchestrator<M> {
         {
             let marked = Self::parse_marked_fragment(text)
                 .context("bound Reader marked question unavailable")?;
-            return Ok(BoundAnalysis::MarkedOnly {
-                question: marked.text,
-                region: marked.region,
-            });
+            return Ok((
+                BoundAnalysis::MarkedOnly {
+                    question: marked.text,
+                    region: marked.region,
+                },
+                None,
+            ));
         }
         let header = super::reader_intent::parse_ordinary_pdf_header(&text[..separator])?;
         let result =
@@ -296,10 +312,13 @@ impl<M: LLMEngine> Orchestrator<M> {
         let marked_region = Self::parse_marked_fragment(text)
             .filter(|mark| mark.text == result.question && mark.region != [0, 0, 768, 1024])
             .map(|mark| mark.region);
-        Ok(BoundAnalysis::Answer {
-            reading: result,
-            marked_region,
-        })
+        Ok((
+            BoundAnalysis::Answer {
+                reading: result,
+                marked_region,
+            },
+            Some(header.intent()),
+        ))
     }
 
     #[cfg(target_os = "linux")]
@@ -1218,7 +1237,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     fn run_prepared_with(
         &mut self,
         attempt: &mut Attempt,
-        bound_reading: Option<(AnalysisResult, Option<String>)>,
+        bound_reading: Option<(AnalysisResult, BoundContext)>,
     ) -> Result<()> {
         let shared_interpretation = bound_reading.is_some();
         let personalization = self.personalization.clone();
@@ -1237,22 +1256,20 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             None
         };
-        let (result, marked, confirmed_context, retained, history) =
-            if let Some((result, history)) = bound_reading {
-                (Some(result), None, None, Some(images), history)
-            } else {
-                self.prepare_handwriting_context(attempt, &images)?;
-                let context = self
-                    .handwriting_operation
-                    .as_ref()
-                    .and_then(|c| c.context.clone());
-                let (result, marked) = self.analyze_and_answer(
-                    attempt,
-                    encode_model_images(images),
-                    context.as_deref(),
-                )?;
-                (result, marked, context, None, None)
-            };
+        let (result, marked, confirmed_context, retained, source) = if let Some((result, source)) =
+            bound_reading
+        {
+            (Some(result), None, None, Some(images), Some(source))
+        } else {
+            self.prepare_handwriting_context(attempt, &images)?;
+            let context = self
+                .handwriting_operation
+                .as_ref()
+                .and_then(|c| c.context.clone());
+            let (result, marked) =
+                self.analyze_and_answer(attempt, encode_model_images(images), context.as_deref())?;
+            (result, marked, context, None, None)
+        };
 
         match result {
             None => {
@@ -1360,8 +1377,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         &mut result,
                         &verification,
                         &personalization,
-                        shared_interpretation,
-                        history.as_deref(),
+                        source.as_ref(),
                     );
                     // A submitted replacement is already the shared winner,
                     // even if the transport wrapped the cancellation error.
@@ -2292,9 +2308,18 @@ impl<M: LLMEngine> Orchestrator<M> {
         result: &mut AnalysisResult,
         images: &[String],
         preference: &crate::config::PersonalizationSnapshot,
-        require_answer: bool,
-        prior_history: Option<&str>,
+        source: Option<&BoundContext>,
     ) -> Result<Option<crate::memory::QueryResult>> {
+        let require_answer = source.is_some();
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let lookup = if let Some(source) = source {
+            let (policy, _) = attempt.selected_first_answer()?.first_output_admission()?;
+            let saved = policy.config().research_policy_snapshot()?.policy();
+            stock_reader::research::requires_lookup(saved, source.intent)?
+                .then_some(&source.binding)
+        } else {
+            None
+        };
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let answering = std::cell::Cell::new(false);
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2322,7 +2347,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             Ok(())
         };
-        let retrieved = self
+        let (_query, retrieved) = self
             .memory
             .as_ref()
             .map(|memory| -> Result<_> {
@@ -2335,11 +2360,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                 let mut query = crate::memory::Query::new(result.question.clone(), now);
                 query.document =
                     attempt.memory_document(self.workflow.uses_installed_reader_history())?;
-                attempt
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                if lookup.is_some() {
+                    let view = attempt.selected_first_answer()?.query_memory(
+                        memory.as_ref(),
+                        &query,
+                        true,
+                    )?;
+                    return Ok((query, view));
+                }
+                let view = attempt
                     .query_memory(memory.as_ref(), &query)
-                    .map_err(|_| anyhow::anyhow!("subject memory retrieval failed"))
+                    .map_err(|_| anyhow::anyhow!("subject memory retrieval failed"))?;
+                Ok((query, view))
             })
-            .transpose()?;
+            .transpose()?
+            .unzip();
         attempt.check_selected()?;
         progress_check(&mut self.workflow)?;
         use crate::memory::Status;
@@ -2362,52 +2398,81 @@ impl<M: LLMEngine> Orchestrator<M> {
                 && !view.context.facts.is_empty()
         });
         let workflow = &mut self.workflow;
-        #[cfg(not(any(target_os = "linux", test)))]
-        let _ = prior_history;
         #[cfg(any(target_os = "linux", test))]
         if attempt.selected_resident() {
+            let prior_history = source.and_then(|source| source.history.as_deref());
             let joined = self.memory.as_deref().zip(retrieved.as_ref());
             let target = if require_answer {
                 crate::memory::context::AnswerTarget::Notebook
             } else {
                 crate::memory::context::AnswerTarget::Ascii
             };
-            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            let mut request_failure = None;
             let workflow = std::cell::RefCell::new(workflow);
-            let answer = crate::memory::context::answer_with_resident_handoff(
-                &mut self.llm,
-                &result.question,
-                images,
-                usable,
-                preference,
-                (prior_history, target),
-                &mut || {
-                    attempt
-                        .model_progress()
-                        .and_then(|_| progress_check(&mut workflow.borrow_mut()))
-                },
-                &mut |engine, progress| {
-                    let result =
-                        attempt.execute_enrichment(engine, progress, joined, |_deadline| {
-                            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-                            if let Some(page) = progress_page {
-                                answering.set(true);
-                                let workflow = &mut **workflow.borrow_mut();
-                                if let (Some(owner), Some(health)) =
-                                    (&mut workflow.resident_source, &mut workflow.service_health)
-                                {
-                                    owner.offer_reader_progress(health, page, _deadline);
-                                }
-                            }
-                        });
-                    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-                    if let Err(error) = &result {
-                        request_failure = error.downcast_ref::<super::selected_resident_reader::feedback::RequestFailure>().cloned();
+            let started = |_deadline: std::time::Instant| {
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                if let Some(page) = progress_page {
+                    answering.set(true);
+                    let workflow = &mut **workflow.borrow_mut();
+                    if let (Some(owner), Some(health)) =
+                        (&mut workflow.resident_source, &mut workflow.service_health)
+                    {
+                        owner.offer_reader_progress(health, page, _deadline);
                     }
-                    result
-                },
-            );
+                }
+            };
+            let direct = |engine: &mut dyn LLMEngine, poll: &mut dyn FnMut() -> Result<()>| {
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                let mut request_failure = None;
+                let answer = crate::memory::context::answer_with_resident_handoff(
+                    engine,
+                    &result.question,
+                    images,
+                    usable,
+                    preference,
+                    (prior_history, target),
+                    &mut || attempt.model_progress().and_then(|_| poll()),
+                    &mut |engine, progress| {
+                        let result = attempt.execute_enrichment(engine, progress, joined, started);
+                        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                        if let Err(error) = &result {
+                            request_failure = error.downcast_ref::<super::selected_resident_reader::feedback::RequestFailure>().cloned();
+                        }
+                        result
+                    },
+                );
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                if let Some(failure) = request_failure {
+                    return Err(failure.into());
+                }
+                answer
+            };
+            let mut poll = || progress_check(&mut workflow.borrow_mut());
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let answer = if let Some(binding) = lookup {
+                stock_reader::research::answer_selected(
+                    &self.ledger,
+                    &mut self.llm,
+                    attempt,
+                    binding,
+                    (&result.question, preference),
+                    joined
+                        .zip(_query.as_ref())
+                        .map(|((provider, view), query)| (provider, query, view)),
+                    stock_reader::research::SelectedProgress {
+                        poll: &mut poll,
+                        confirm: &mut || {
+                            workflow
+                                .borrow_mut()
+                                .check_captured_selected_answer_progress()
+                        },
+                        started: &started,
+                    },
+                )
+            } else {
+                direct(&mut self.llm, &mut poll)
+            };
+            #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+            let answer = direct(&mut self.llm, &mut poll);
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             {
                 let workflow = workflow.into_inner();
@@ -2416,9 +2481,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 if answering.replace(false) {
                     workflow.end_next_message_wait();
-                }
-                if let Some(failure) = request_failure {
-                    return Err(failure.into());
                 }
             }
             result.answer = answer?;

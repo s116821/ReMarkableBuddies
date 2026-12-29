@@ -1190,8 +1190,10 @@ fn shared_reader_fixture_with_handwriting(
     super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
     let path = f.storage.0.join("shared-reader.json");
     let settings = json!({"reader_enabled":true,"writer_enabled":writer_enabled});
-    let mut config =
-        json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings});
+    let mut config = json!({
+        "paths": f.a.paths, "reader":{"selection": scope},
+        "product_settings":settings, "research_policy":"disabled"
+    });
     if handwriting_enabled {
         config["handwriting"] = json!({"enabled": true, "profile": f.owner.profile});
     }
@@ -2061,6 +2063,245 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
     assert_eq!(follow_up_mark["region"], json!([12, 24, 48, 16]));
     assert_ne!(follow_up_mark["capture"], first_mark["capture"]);
     drop((store, storage));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_shared_handwritten_reader_applies_research_policy_after_question() -> Result<()> {
+    use super::researched_reader::SearchPeer;
+    use crate::{
+        conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection},
+        workflow::orchestrator::researched_fixture,
+    };
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    const OPT_OUT: &str = "Don't use the internet.";
+    const ANSWER: &str = "Four.";
+    const RESEARCHED: &str = "Four [R1].";
+
+    struct ResearchModel<'a> {
+        reading: String,
+        researches: bool,
+        question: &'a str,
+        saved: Rc<RefCell<Vec<String>>>,
+        peer: &'a SearchPeer,
+        calls: Rc<Cell<usize>>,
+        prompt: Vec<String>,
+    }
+
+    impl LLMEngine for ResearchModel<'_> {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn add_text_content(&mut self, text: &str) {
+            self.prompt.push(text.to_owned());
+        }
+
+        fn add_image_content(&mut self, _: &str) {}
+
+        fn clear_content(&mut self) {
+            self.prompt.clear();
+        }
+
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded Shared Reader request")
+        }
+
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                self.calls.set(self.calls.get() + 1);
+                Ok(())
+            })?;
+            match self.calls.get() {
+                1 => {
+                    assert_eq!(self.saved.borrow().as_slice(), [FIRST_PAGE_HEADING]);
+                    Ok(self.reading.clone())
+                }
+                2 => {
+                    let saved = self.saved.borrow().concat();
+                    assert!(saved.contains(&format!("Q: {}\n", self.question)));
+                    assert!(!saved.contains("\nA: "));
+                    assert_eq!(
+                        self.peer.requests.lock().unwrap().len(),
+                        usize::from(self.researches)
+                    );
+                    if self.researches {
+                        assert!(self
+                            .prompt
+                            .concat()
+                            .contains("Provider fixture summary, unverified"));
+                        Ok(
+                            json!({"status":"answered","text":RESEARCHED,"citations":["R1"]})
+                                .to_string(),
+                        )
+                    } else {
+                        Ok(ANSWER.to_owned())
+                    }
+                }
+                _ => panic!("extra Shared Reader model handoff"),
+            }
+        }
+    }
+
+    for (disabled, opt_out, refused) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let researches = !disabled && !opt_out;
+        let SharedReaderFixture {
+            store,
+            document,
+            group_binding,
+            storage: _storage,
+            scope,
+            path,
+            ..
+        } = shared_reader_fixture()?;
+        let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if !disabled {
+            // Exercise the installed default, including a Required provider failure.
+            config.as_object_mut().unwrap().remove("research_policy");
+        }
+        if researches {
+            files::atomic(
+                &store.paths.credentials.join("fixture_model_key"),
+                b"PRIVATE_RESEARCH_FIXTURE",
+            )?;
+            config["model"] = json!("gpt-6.1-terra");
+            config["base_url"] = json!("https://api.openai.com");
+            config["model_credential"] = json!("fixture_model_key");
+        }
+        files::atomic_json(&path, &config)?;
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path,
+            &reader,
+            Instant::now(),
+            group_binding,
+            |_| panic!("unexpected transport"),
+        )?;
+        let peer =
+            SearchPeer::with_status(Default::default(), None, if refused { 503 } else { 200 });
+        let network = researched_fixture::Scope::new(Some(peer.endpoint.clone()), false);
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        let question = if opt_out {
+            "What is 24 / 6? Don't use the internet."
+        } else {
+            "What is 24 / 6?"
+        };
+        let mut reading = reader_metadata_fixture(question, true);
+        if opt_out {
+            reading["request_web"] = json!({"version":1,"intent":"no-internet","quote":OPT_OUT});
+        }
+        let source = Uuid::new_v4();
+        let calls = Rc::new(Cell::new(0));
+        let result = crate::workflow::bound_writer_fixture_using(
+            reader,
+            policy,
+            token,
+            document,
+            &[source],
+            (true, None),
+            Some(crate::workflow::FirstAnswerFixture {
+                writes: Default::default(),
+                saved: Some(saved.clone()),
+                notice: None,
+                early_draft: None,
+                depart_during_question: false,
+                progress_events: None,
+            }),
+            |_| ResearchModel {
+                reading: json!({"intent":"reader","reading":reading}).to_string(),
+                researches,
+                question,
+                saved: saved.clone(),
+                peer: &peer,
+                calls: calls.clone(),
+                prompt: Vec::new(),
+            },
+        );
+        assert_eq!(calls.get(), if refused { 1 } else { 2 }, "{result:?}");
+        assert_eq!(network.constructions(), usize::from(researches));
+        let requests = peer.requests.lock().unwrap();
+        assert_eq!(requests.len(), usize::from(researches));
+        if let [request] = requests.as_slice() {
+            let text = request["input"][0]["content"][0]["text"]
+                .as_str()
+                .context("missing research context")?;
+            let context: serde_json::Value = serde_json::from_str(text)?;
+            assert_eq!(context["request_context"]["request"]["text"], question);
+            assert_eq!(
+                context["request_context"]["source"]["kind"],
+                "captured-page"
+            );
+            assert!(text.contains(&source.to_string()));
+        }
+        if refused {
+            assert!(
+                result.is_err(),
+                "Required research refusal became an answer"
+            );
+        } else {
+            result?;
+        }
+        let snapshot = store
+            .selected_snapshot(&scope, MAX_ITEMS)?
+            .context("missing Shared Reader result")?;
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let binding = snapshot
+            .selected_records
+            .iter()
+            .find_map(|record| match Ledger::decode(record).unwrap() {
+                Record::Binding(binding) if binding.receipt.source.page == source => Some(binding),
+                _ => None,
+            })
+            .context("missing opened Shared page")?;
+        let records = projection.inspect(binding.conversation)?;
+        assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
+        let answer = records
+            .iter()
+            .find_map(|record| match record {
+                Record::Turn(turn) if turn.role == Role::Assistant => Some(turn),
+                _ => None,
+            })
+            .context("missing Shared Reader answer")?;
+        if refused {
+            assert!(records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(turn)
+                if turn.role == Role::User && turn.text.as_deref() == Some(question)
+                && turn.exchange == answer.exchange && turn.outcome == Outcome::Failed)));
+            assert_eq!(answer.outcome, Outcome::Failed);
+            let message = answer.text.as_deref().context("missing failure message")?;
+            assert!(saved
+                .borrow()
+                .concat()
+                .contains(&format!("Q: {question}\n\nA: {message}\n")));
+            continue;
+        }
+        assert_eq!(answer.outcome, Outcome::Completed);
+        assert_eq!(
+            answer.completion.as_ref().unwrap().observation.page,
+            binding.receipt.observed_page
+        );
+        assert!(saved
+            .borrow()
+            .concat()
+            .contains(if researches { RESEARCHED } else { ANSWER }));
+    }
     Ok(())
 }
 

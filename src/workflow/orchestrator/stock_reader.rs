@@ -1338,7 +1338,7 @@ fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, 
             ))
         }
         Err(error) => match Orchestrator::<M>::validate_bound_reading(response) {
-            Ok(marked @ BoundAnalysis::MarkedOnly { .. }) => Ok((marked, None)),
+            Ok(marked @ (BoundAnalysis::MarkedOnly { .. }, None)) => Ok(marked),
             _ => Err(error),
         },
     }

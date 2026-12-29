@@ -1199,14 +1199,21 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(in crate::workflow) fn stock_research_context(
+    pub(in crate::workflow) fn notebook_research_context(
         &self,
         opening: &crate::conversation::SelectedBindingCandidate,
         question: &str,
     ) -> Result<crate::conversation::receiving::FrozenRequestContext> {
+        // The bound editor recognizes the question before creating this
+        // attempt. The stock reader uses the attempt's first model dispatch.
+        let bound = self.bound_question.as_ref().is_some_and(|accepted| {
+            accepted.text == question
+                && self.interpretation.is_some()
+                && self.model_stage.get() == 0
+        });
         anyhow::ensure!(
-            self.stock && self.model_stage.get() == 1,
-            "stock research requires a fresh stock interpretation"
+            (self.stock && self.model_stage.get() == 1) || bound,
+            "notebook research requires a fresh interpretation"
         );
         let (policy, admission) = self.first_output_admission()?;
         let mut reads = policy.reads(ReaderPhase::Result)?;
@@ -1228,7 +1235,7 @@ impl Selected {
                             .current_reference(Namespace::Conversation, binding)?
                             .revision_id
                             == opening.binding_revision(),
-                    "stock research request or binding changed"
+                    "notebook research request or binding changed"
                 );
                 Ok((
                     request,
