@@ -5180,10 +5180,21 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             ),
             false,
         ),
+        (
+            1,
+            false,
+            false,
+            Failure::Unreadable(
+                r#"{"intent":"writer-circled","request":"Make a note","target":{"subject":"Two possible circles","geometry":null,"understanding":{"status":"uncertain","reason":"The circles overlap"}}}"#,
+            ),
+            false,
+        ),
         (1, false, false, Failure::Oversized, false),
         (1, false, false, Failure::UnclearReading, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
+        let circled_note =
+            matches!(failure, Failure::Unreadable(raw) if raw.contains("writer-circled"));
         let during_lookup = failure == Failure::SupersededDuringLookup;
         let after_generation = failure == Failure::SupersededAfterGeneration;
         let superseded = during_lookup || after_generation || failure == Failure::Superseded;
@@ -5196,7 +5207,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             scope,
             path,
             ..
-        } = shared_reader_fixture_with_handwriting(false, missed_selection)?;
+        } = shared_reader_fixture_with_handwriting(circled_note, missed_selection)?;
         if during_lookup {
             require_fixture_research(&store, &path, false)?;
         }
@@ -5337,6 +5348,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let records =
             SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        if circled_note {
+            assert!(!records.iter().any(|r| matches!(r, Record::Export(_))));
+        }
         let marks = records.iter().filter(|record| {
             matches!(
                 record, Record::Receipt(receipt) if receipt.marked_question.is_some()
