@@ -1324,8 +1324,20 @@ impl Attempt {
         scene_sha256: Option<&str>,
     ) -> Result<()> {
         let draft = self.assistant.clone().context("Reader answer absent")?;
-        self.assistant =
-            Some(ledger.defer_resident_reader_answer(draft, &self.user, opened, scene_sha256)?);
+        let retained =
+            ledger.defer_resident_reader_answer(draft, &self.user, opened, scene_sha256)?;
+        match &retained.outcome {
+            Outcome::AwaitingPage {
+                prewrite: Some(_), ..
+            } => {
+                log::info!("Reader answer retained for the original page, awaiting display");
+            }
+            _ if scene_sha256.is_some() => {
+                log::warn!("Reader answer retained in history only: page proof refused");
+            }
+            _ => log::warn!("Reader answer retained in history only: no verified page save"),
+        }
+        self.assistant = Some(retained);
         Ok(())
     }
 
