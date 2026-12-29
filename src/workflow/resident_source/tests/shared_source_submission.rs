@@ -5799,7 +5799,9 @@ fn check_ordinary_submissions(
                 std::fs::remove_file(&switch)?;
                 std::fs::remove_file(&observed_open_page)?;
                 steps.set(usize::from(!writer_enabled));
+                super::super::REUSED_OPENING_LOOKUPS.set(0);
                 service.run_iteration_with_trigger(true, Some(&dispatch), Some(&config))?;
+                assert_eq!(super::super::REUSED_OPENING_LOOKUPS.get(), 1);
                 assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
                 assert_eq!(
                     std::fs::read_to_string(&observed_open_page)?,

@@ -389,6 +389,7 @@ enum OutputPurpose<'a> {
     Open {
         retained: &'a HistoricalCapture,
         recover_confirmed: bool,
+        index_unchanged: &'a dyn Fn() -> Result<bool>,
     },
     Render(super::resident_output::ResidentOutputText<'a>),
 }
@@ -2025,8 +2026,15 @@ impl ResidentSourceOwner {
     }
 }
 
+#[cfg(all(test, feature = "installed-resident-output"))]
+thread_local! {
+    static REUSED_OPENING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 enum InsertionFence {
     Blocked(Uuid),
+    #[cfg(feature = "installed-resident-output")]
+    ConfirmedNeighbor(Uuid),
     #[cfg(feature = "installed-resident-output")]
     Recover(Box<super::resident_client::HistoricalAttempt>),
 }
@@ -2166,7 +2174,7 @@ struct ReaderOpening<'a> {
     binding: Option<&'a crate::conversation::HistoricalPageAssociation>,
 }
 
-fn unsettled_output_insertion(
+fn inspect_output_insertion(
     ledger: &crate::conversation::Ledger,
     facts: &remarkable_open_sdk::native_adapter::ReaderFacts,
     conversation: crate::storage::Uuid,
@@ -2179,7 +2187,7 @@ fn unsettled_output_insertion(
     let page = facts.page();
     let document = StoredUuid::from_bytes(*page.document.as_bytes());
     #[cfg(feature = "installed-resident-output")]
-    let mut recover = None;
+    let mut fence = None;
     for attempt in super::resident_client::attempts(ledger.store())? {
         let Some(insertion) = attempt.possible_insertion() else {
             continue;
@@ -2232,8 +2240,7 @@ fn unsettled_output_insertion(
             return Ok(Some(InsertionFence::Blocked(insertion.target)));
         }
         // Insertion and binding can have different operation IDs. Match the
-        // original pages and orders here. The neighbor is inspected afresh
-        // before and after the page turn.
+        // original pages and orders here. Keep checking every other attempt.
         #[cfg(feature = "installed-resident-output")]
         if source == page
             && attempt.conversation == conversation
@@ -2245,6 +2252,7 @@ fn unsettled_output_insertion(
                         && matches_native_binding(binding.receipt(), &attempt)
                 })
         {
+            fence = Some(InsertionFence::ConfirmedNeighbor(insertion.target));
             continue;
         }
         let target = StoredUuid::from_bytes(*insertion.target.as_bytes());
@@ -2263,7 +2271,7 @@ fn unsettled_output_insertion(
         }) = opening
         {
             let previous = &attempt.request.frame().scope.runtime;
-            if recover.is_none()
+            if fence.is_none()
                 && source == page
                 && after_order == facts.order()
                 && runtime.profile_sha256 == previous.profile_sha256
@@ -2275,7 +2283,7 @@ fn unsettled_output_insertion(
                     )
                 )
             {
-                recover = Some(InsertionFence::Recover(Box::new(attempt)));
+                fence = Some(InsertionFence::Recover(Box::new(attempt)));
                 continue;
             }
         }
@@ -2284,8 +2292,8 @@ fn unsettled_output_insertion(
         return Ok(Some(InsertionFence::Blocked(insertion.target)));
     }
     #[cfg(not(feature = "installed-resident-output"))]
-    let recover = None;
-    Ok(recover)
+    let fence = None;
+    Ok(fence)
 }
 
 impl ResidentSourceOwner {
@@ -3006,15 +3014,13 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_submission_page(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         ledger: &crate::conversation::Ledger,
-        conversation: crate::storage::Uuid,
-        association: Option<&crate::conversation::HistoricalPageAssociation>,
-        retained: &HistoricalCapture,
+        fresh_conversation: crate::storage::Uuid,
+        capture: &crate::conversation::ResidentSourceCapture,
         continue_captured_reader: bool,
     ) -> Result<()> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
@@ -3023,6 +3029,11 @@ impl ResidentSourceOwner {
             self.opened_output.is_none(),
             "Buddy page already opened for this request"
         );
+        let index_unchanged = ledger.store().watch_index()?;
+        let association = ledger.resident_answer_association(capture)?;
+        let association = association.as_ref();
+        let conversation =
+            association.map_or(fresh_conversation, |binding| binding.receipt().conversation);
         // Only an immediate Reader opening keeps the capture peer. Its next
         // Observe or InsertAfter runs full admission under this same deadline.
         let end = if self.reconnect {
@@ -3037,8 +3048,9 @@ impl ResidentSourceOwner {
                 ledger,
                 conversation,
                 OutputPurpose::Open {
-                    retained,
+                    retained: capture.original_capture(),
                     recover_confirmed: continue_captured_reader,
+                    index_unchanged: &index_unchanged,
                 },
                 association,
                 &mut || Ok(()),
@@ -3634,7 +3646,7 @@ impl ResidentSourceOwner {
                 )
             ))
         .then_some(runtime.boot);
-        let fence = unsettled_output_insertion(
+        let fence = inspect_output_insertion(
             ledger,
             &original,
             conversation,
@@ -3646,6 +3658,8 @@ impl ResidentSourceOwner {
                 binding: association,
             }),
         )?;
+        #[cfg(feature = "installed-resident-output")]
+        let mut confirmed_neighbor = None;
         let recovering = match fence {
             Some(InsertionFence::Blocked(target)) => {
                 log::info!(
@@ -3655,6 +3669,11 @@ impl ResidentSourceOwner {
             }
             #[cfg(feature = "installed-resident-output")]
             Some(InsertionFence::Recover(attempt)) => Some(attempt),
+            #[cfg(feature = "installed-resident-output")]
+            Some(InsertionFence::ConfirmedNeighbor(target)) => {
+                confirmed_neighbor = Some(target);
+                None
+            }
             None => None,
         };
         #[cfg(not(feature = "installed-resident-output"))]
@@ -3823,6 +3842,17 @@ impl ResidentSourceOwner {
                 .map_err(|error| anyhow::anyhow!("target facts: {error:?}"))?;
             #[cfg(feature = "installed-resident-output")]
             let neighbor = match neighbor {
+                // Only the exact, fully inspected insertion can skip a second
+                // history read. Selection still requires a fresh inspection.
+                Some(next)
+                    if confirmed_neighbor == Some(next.page().page)
+                        && matches!(purpose, OutputPurpose::Open { index_unchanged, .. }
+                        if index_unchanged()?) =>
+                {
+                    #[cfg(test)]
+                    REUSED_OPENING_LOOKUPS.with(|count| count.set(count.get() + 1));
+                    Some(next)
+                }
                 // Fresh placement can identify an ordinary neighbor even when
                 // this request cannot recover a prior Reader insertion.
                 Some(next) if recover_confirmed || association.is_none() => {

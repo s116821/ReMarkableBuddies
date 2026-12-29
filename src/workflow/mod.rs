@@ -395,17 +395,12 @@ impl Workflow {
             .service_health
             .as_mut()
             .expect("installed health absent");
-        let association = ledger.resident_answer_association(capture)?;
-        let conversation = association
-            .as_ref()
-            .map_or(fresh_conversation, |binding| binding.receipt().conversation);
         owner.open_submission_page(
             health,
             backend,
             ledger,
-            conversation,
-            association.as_ref(),
-            capture.original_capture(),
+            fresh_conversation,
+            capture,
             continue_captured_reader,
         )
     }

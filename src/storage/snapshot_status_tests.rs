@@ -30,6 +30,7 @@ fn status_snapshot_keeps_coupled_heads_while_a_writer_waits() {
         })
         .collect();
     store.commit(original.clone(), BTreeMap::new()).unwrap();
+    let unchanged = store.watch_index().unwrap();
     let root_key = (Namespace::Conversation, original[0].record_id);
     let missing = (Namespace::Conversation, Uuid::new_v4());
     let (status, root_only) = store
@@ -40,6 +41,7 @@ fn status_snapshot_keeps_coupled_heads_while_a_writer_waits() {
     assert_eq!(status, 0);
     assert_eq!(root_only.len(), 1);
     assert_eq!(root_only[0].revision_id, original[0].revision_id);
+    assert!(unchanged().unwrap());
     let replacements: Vec<_> = original
         .iter()
         .map(|old| {
@@ -88,11 +90,37 @@ fn status_snapshot_keeps_coupled_heads_while_a_writer_waits() {
     );
     assert!(snapshot.iter().all(|e| e.payload["epoch"] == 0));
     writer.join().unwrap();
+    assert!(!unchanged().unwrap());
+    drop(unchanged);
     let (status, after) = store
         .snapshot_heads_matching_with_status(&[Namespace::Conversation], 2, |_| true)
         .unwrap();
     assert_eq!(status, 0);
     assert!(after.iter().all(|e| e.payload["epoch"] == 1));
+    // Even an import that leaves the two original heads alone matters. A
+    // newly linked record could change the validity of a conversation.
+    {
+        let unchanged = store.watch_index().unwrap();
+        let other = Envelope {
+            record_id: Uuid::new_v4(),
+            revision_id: Uuid::new_v4(),
+            operation_id: Uuid::new_v4(),
+            ..original[0].clone()
+        };
+        let (manifest, objects) =
+            Store::ordinary_transaction(vec![other], BTreeMap::new()).unwrap();
+        store.import(manifest, objects).unwrap();
+        assert!(!unchanged().unwrap());
+        let reloaded = store.watch_index().unwrap();
+        let generation = store.inner.lock().unwrap().generation;
+        let rebuilt = store.recover(generation).unwrap();
+        store.inner.lock().unwrap().index = rebuilt;
+        assert!(!reloaded().unwrap());
+        let available = store.watch_index().unwrap();
+        assert!(available().unwrap());
+        store.inner.lock().unwrap().index.unavailable += 1;
+        assert!(!available().unwrap());
+    }
     drop(store);
     assert_eq!(root.parent(), Some(std::env::temp_dir().as_path()));
     assert!(root

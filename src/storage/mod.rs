@@ -104,6 +104,10 @@ pub enum Fault {
 
 #[derive(Default)]
 struct Index {
+    // A reader can compare two observations without retaining any records.
+    // Allocated on demand, discarded on publication or index replacement.
+    #[cfg(any(test, all(target_os = "linux", feature = "installed-resident-output")))]
+    observation: Option<Arc<()>>,
     records: BTreeMap<Uuid, (Envelope, String)>,
     operations: BTreeMap<Uuid, String>,
     heads: BTreeMap<(Namespace, Uuid), BTreeSet<Uuid>>,
@@ -1001,11 +1005,38 @@ impl Store {
         }
         Ok(())
     }
+    /// Observe the entire in-memory index across a read-only operation. No
+    /// lock spans the operation, and even an unrelated publication invalidates it.
+    #[cfg(any(test, all(target_os = "linux", feature = "installed-resident-output")))]
+    pub(crate) fn watch_index(&self) -> Result<impl Fn() -> Result<bool> + '_> {
+        let observed = {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+            inner.index.observation.get_or_insert_default().clone()
+        };
+        Ok(move || {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+            Ok(inner.index.unavailable == 0
+                && inner
+                    .index
+                    .observation
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &observed)))
+        })
+    }
+
     fn apply_index(
         index: &mut Index,
         manifests: impl IntoIterator<Item = Manifest>,
         records: Vec<(Envelope, String)>,
     ) {
+        #[cfg(any(test, all(target_os = "linux", feature = "installed-resident-output")))]
+        index.observation.take();
         for manifest in manifests {
             for reference in &manifest.records {
                 index
