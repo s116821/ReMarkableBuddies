@@ -225,44 +225,32 @@ impl<'a> Question<'a> {
             },
         )?;
         drop(pin);
-        let saved = if let Some(identity) = native {
-            // The last key has already been released. A new edit can share
-            // the save, so keep checking the original visit and input health
-            // without treating the next draft as a failed write.
-            ensure!(
-                target.notebook.select_in(&target.opened.session)? == *target.opened,
-                "Shared Reader destination changed during save"
-            );
-            let mut saved = native_observation(identity, target, &revision)?;
+        if let Some(mut original) = current {
             input.poll()?;
-            if pending.is_none() {
-                // The notice can accept another draft. The full answer still
-                // has no display receipt and remains Generated in history.
-                return arm_notice(
-                    scope,
-                    token,
-                    (
-                        generated.turn.revision_id,
-                        crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
-                    ),
-                    saved,
-                    page,
-                );
+            // After the last key, wait_for_submitted_text verifies the original
+            // file, page order, session and exact reply even if the user left.
+            if let Some(pending) = pending {
+                return saved_native_answer(&proof, &pending, revision, page).map(Some);
             }
-            saved.order_revision = proof.source().order_revision.clone();
-            saved.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
-            saved
-        } else {
-            submitted_observation(target.opened, revision)?
-        };
+            // Only the notice was typed. Cache its draft boundary on the
+            // original page without giving the full answer a display receipt.
+            original.content_revision = Some(revision);
+            return arm_notice(
+                scope,
+                token,
+                (
+                    generated.turn.revision_id,
+                    crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+                ),
+                original,
+                page,
+            );
+        }
         let Some(pending) = pending else {
             return Ok(None);
         };
-        let root_revision = if native.is_some() {
-            pending.complete_editor_answer(&saved, Some(&page))?
-        } else {
-            pending.complete_with_root(saved.clone())?
-        };
+        let saved = submitted_observation(target.opened, revision)?;
+        let root_revision = pending.complete_with_root(saved.clone())?;
         StockTypedBaseline::saved_selected_reply(
             saved,
             scope.binding.binding_revision(),
@@ -467,6 +455,19 @@ pub(super) fn save_notice(
     let (saved, page) = write(&tail)?;
     drop(pin);
     arm_notice(scope, token, (revision, message), saved, page)
+}
+
+pub(super) fn saved_native_answer(
+    proof: &SelectedFirstOutputTarget,
+    pending: &crate::conversation::selected_reader_output::Pending,
+    revision: String,
+    page: native_text::NativeText,
+) -> Result<StockTypedBaseline> {
+    let mut saved = proof.source().clone();
+    saved.content_revision = Some(revision);
+    saved.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
+    let root = pending.complete_editor_answer(&saved, Some(&page))?;
+    StockTypedBaseline::saved_selected_reply(saved, pending.binding_revision(), root, page)
 }
 
 fn arm_notice(

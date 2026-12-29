@@ -249,14 +249,18 @@ impl Workflow {
                     match response? {
                         Route::Answer(reply) => {
                             let (accepted, generated) = *reply;
-                            Ok(displayed(question.finish(
+                            let saved = question.finish(
                                 &scope,
                                 workflow,
                                 input,
                                 &accepted,
                                 &generated,
                                 Some(identity),
-                            )))
+                            );
+                            Ok(displayed_answer(saved, |revision| {
+                                notebook.select_in(&opened.session).as_ref().ok() == Some(&opened)
+                                    && page::native_observation(identity, &target, revision).is_ok()
+                            }))
                         }
                         Route::Writer(note) => {
                             let (request, _) = prepared?;
@@ -293,6 +297,22 @@ impl Workflow {
             }
         }
     }
+}
+
+// The original save settles delivery. Only the same live visit can accept
+// the next Submit. Returning later reopens the saved boundary on a fresh visit.
+fn displayed_answer(
+    result: Result<Option<StockTypedBaseline>>,
+    still_open: impl FnOnce(&str) -> bool,
+) -> EditorReply {
+    let mut reply = displayed(result);
+    reply.next = reply.next.filter(|next| {
+        next.observation()
+            .content_revision
+            .as_deref()
+            .is_some_and(still_open)
+    });
+    reply
 }
 
 fn displayed(result: Result<Option<StockTypedBaseline>>) -> EditorReply {
@@ -808,18 +828,17 @@ impl SharedStockReader {
             page.text(),
             format!("{heading}Q: What is two plus two?\n\nA: 4\n")
         );
-        let mut observed = proof.source().clone();
-        observed.content_revision = Some(revision);
-        observed.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
-        let root = pending
-            .context("First answer not claimed")?
-            .complete_editor_answer(&observed, Some(&page))?;
-        let next = StockTypedBaseline::saved_selected_reply(
-            observed,
-            self.binding.binding_revision(),
-            root,
+        let baseline = page::saved_native_answer(
+            &proof,
+            &pending.context("First answer not claimed")?,
+            revision.clone(),
             page,
         )?;
+        let away = displayed_answer(Ok(Some(baseline.clone())), |_| false);
+        assert_eq!(away.delivery?, TypedReplyDelivery::Confirmed);
+        assert!(away.next.is_none(), "another notebook cannot accept Submit");
+        let same = displayed_answer(Ok(Some(baseline)), |seen| seen == revision);
+        let next = same.next.context("Original visit lost the listener")?;
         crate::workflow::resident_source::editor::check_typed_listener(
             &heading,
             &format!("{prefix}{tail}"),
@@ -827,6 +846,21 @@ impl SharedStockReader {
         )?;
         let (_, draft) = next.saved_draft(&saved)?.context("Missing next draft")?;
         assert_eq!(draft, "double that");
+        let mut returned = live.clone();
+        returned.visit = "return-after-answer-save".into();
+        returned.content_revision = Some(revision);
+        let (conversation, reopened) =
+            StockTypedBaseline::reopen_shared(&self.reader, &returned, &opened.order(), &saved)?
+                .context("Missing original input after return")?;
+        assert_eq!(conversation, self.user().conversation);
+        assert_eq!(reopened.observation().visit, returned.visit);
+        assert_eq!(
+            reopened
+                .saved_draft(&saved)?
+                .context("Lost draft on return")?
+                .1,
+            draft
+        );
         Ok(())
     }
 
