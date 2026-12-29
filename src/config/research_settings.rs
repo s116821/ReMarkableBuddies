@@ -21,7 +21,13 @@ use std::{
 pub(super) fn present_policy<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<Option<ResearchPolicy>>, D::Error> {
-    Option::<ResearchPolicy>::deserialize(deserializer).map(Some)
+    let declared = Option::<ResearchPolicy>::deserialize(deserializer)?;
+    if declared == Some(ResearchPolicy::Automatic) {
+        return Err(serde::de::Error::custom(
+            "research_policy can be required, disabled, or null",
+        ));
+    }
+    Ok(Some(declared))
 }
 
 /// Captured saved policy/default, not disk or runtime authority.

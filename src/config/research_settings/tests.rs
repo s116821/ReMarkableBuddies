@@ -101,8 +101,12 @@ fn defaults_null_snapshot_and_fixed_broad_projection_stay_distinct() {
     broad.write_to(&mut out).unwrap();
     let baseline: Value = serde_json::from_slice(&out).unwrap();
     for (declared, origin, expected) in [
-        (None, "default", ResearchPolicy::Required),
-        (Some(Value::Null), "declared-null", ResearchPolicy::Required),
+        (None, "default", ResearchPolicy::Automatic),
+        (
+            Some(Value::Null),
+            "declared-null",
+            ResearchPolicy::Automatic,
+        ),
         (
             Some(json!("required")),
             "declared",
@@ -239,6 +243,7 @@ fn strict_patch_binding_original_conditions_and_busy_never_repair() {
         json!({"research_policy":{"action":"clear","extra":1}}),
         json!({"research_policy":{"action":"set","value":null}}),
         json!({"research_policy":{"action":"set","value":"Disabled"}}),
+        json!({"research_policy":{"action":"set","value":"automatic"}}),
         json!({"model":{"action":"clear"}}),
     ] {
         assert_eq!(f.prepare(&invalid)["status"], "invalid-input");

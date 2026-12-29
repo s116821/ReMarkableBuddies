@@ -1199,7 +1199,7 @@ fn compose_answer<M: LLMEngine>(
     let selected = attempt.selected_first_answer()?;
     let (policy, _) = selected.first_output_admission()?;
     let saved = policy.config().research_policy_snapshot()?.policy();
-    let research = research::requires_lookup(saved, intent);
+    let research = research::uses_web_policy(saved, intent);
     let web_lookup = matches!(&research, Ok(true));
     let memory = provider
         .map(|provider| {

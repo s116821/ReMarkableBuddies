@@ -69,6 +69,7 @@ fn omitted_sparse_null_and_disabled_preferences_do_not_materialize_defaults() {
 fn whole_source_validation_and_recursive_duplicate_refusal_precede_projection() {
     for bytes in [
         br#"{"log_level":"bad"}"#.as_slice(),
+        br#"{"research_policy":"automatic"}"#,
         br#"{"reader":{"unexpected":1}}"#,
         br#"{"personalization":{"text":"a","text":"b"}}"#,
         br#"{"research_policy":null,"research_policy":null}"#,

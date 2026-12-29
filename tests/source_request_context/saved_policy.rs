@@ -160,6 +160,7 @@ impl rr::Provider for Research<'_> {
 fn saved_policy_feeds_real_frozen_source_memory_with_exact_history_and_opt_out_priority() {
     for (policy, no_internet, fail) in [
         (None, false, false),
+        (None, true, false),
         (Some("required"), false, false),
         (Some("disabled"), false, false),
         (Some("required"), true, false),
@@ -176,10 +177,10 @@ fn saved_policy_feeds_real_frozen_source_memory_with_exact_history_and_opt_out_p
         let saved = config.research_policy_snapshot().unwrap();
         assert_eq!(
             saved.policy(),
-            if policy == Some("disabled") {
-                rr::ResearchPolicy::Disabled
-            } else {
-                rr::ResearchPolicy::Required
+            match policy {
+                None => rr::ResearchPolicy::Automatic,
+                Some("disabled") => rr::ResearchPolicy::Disabled,
+                _ => rr::ResearchPolicy::Required,
             }
         );
         let original = prior.encoded_json().to_owned();
@@ -211,7 +212,10 @@ fn saved_policy_feeds_real_frozen_source_memory_with_exact_history_and_opt_out_p
             counter,
         );
         let skipped = no_internet || policy == Some("disabled");
-        assert_eq!(research.calls.get(), usize::from(!skipped));
+        assert_eq!(
+            research.calls.get(),
+            usize::from(!skipped && policy.is_some())
+        );
         if fail {
             let error = result.unwrap_err();
             assert_eq!(
@@ -226,6 +230,11 @@ fn saved_policy_feeds_real_frozen_source_memory_with_exact_history_and_opt_out_p
                 context.research().status(),
                 if skipped {
                     rr::Status::Disabled
+                } else if policy.is_none() {
+                    assert!(context.research().identity().is_none());
+                    assert!(context.research().queries().is_empty());
+                    assert!(context.research().sources().is_empty());
+                    rr::Status::Offered
                 } else {
                     rr::Status::CompleteEmpty
                 }

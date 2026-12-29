@@ -123,7 +123,7 @@ fn effective_config_changes_only_preferences_and_leaves_the_local_snapshot_intac
     );
     assert_eq!(
         effective.research_policy_snapshot().unwrap().policy(),
-        ResearchPolicy::Required
+        ResearchPolicy::Automatic
     );
     let base = serde_json::to_value(snapshot.base_config()).unwrap();
     let actual = serde_json::to_value(&effective).unwrap();

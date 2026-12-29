@@ -2,7 +2,10 @@
 use super::*;
 use crate::{
     conversation::{
-        receiving::answer::{followup_payload, send_followup, AnswerRefusal, FollowupAnswer},
+        receiving::answer::{
+            followup_payload, send_answer, send_followup, AnswerRefusal, FollowupAnswer,
+            FollowupPolicy,
+        },
         selected_reviewed_save::{LiveHandwrittenQuestion, LiveReaderQuestion},
         SelectedReaderAcknowledgment,
     },
@@ -658,17 +661,22 @@ impl SharedStockReader {
             engine,
             (payload, images),
             &preference,
-            (composer, self.policy.config().reader_enabled()),
+            FollowupPolicy::for_request(
+                composer,
+                self.policy.config().reader_enabled(),
+                self.policy.config().research_policy_snapshot()?.policy(),
+                text,
+            ),
             part.as_deref(),
             &mut || {
                 progress()?;
                 self.policy.check_progress(&self.reader, token)
             },
-            |engine, progress| {
+            |engine, progress, web| {
                 self.send(
                     token,
                     joined,
-                    engine,
+                    (engine, web),
                     progress,
                     require_handoff,
                     &mut dispatched,
@@ -1042,7 +1050,7 @@ impl SharedStockReader {
         &self,
         token: &SelectionToken,
         memory: Option<(&dyn Provider, &QueryResult)>,
-        engine: &mut dyn LLMEngine,
+        (engine, web): (&mut dyn LLMEngine, bool),
         progress: &mut dyn FnMut() -> Result<()>,
         require_handoff: &mut dyn FnMut() -> Result<()>,
         dispatched: &mut bool,
@@ -1050,7 +1058,8 @@ impl SharedStockReader {
         let policy = &self.policy;
         let mut attempted = false;
         let mut sent = false;
-        let result = engine.execute_with_deadline(
+        let result = send_answer(
+            engine,
             progress,
             &mut |submit| {
                 *dispatched = false;
@@ -1086,6 +1095,7 @@ impl SharedStockReader {
                 authorized
             },
             policy.deadline(),
+            web,
         );
         if sent {
             policy.finish_model_wait();
