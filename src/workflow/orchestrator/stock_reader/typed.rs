@@ -589,7 +589,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     (&scene, previous),
                     operation,
                     TypedVisit::Native {
-                        answer_target: crate::workflow::resident_source::editor::matches_preview(
+                        edit_target: crate::workflow::resident_source::editor::matches_preview(
                             identity,
                         )
                         .then_some((conversation, selected.facts.page())),
@@ -960,7 +960,7 @@ pub(super) fn stock_observation(selected: &Selection, seal: String) -> Result<So
 enum TypedVisit<'a> {
     Stock,
     Native {
-        answer_target: Option<(Uuid, PageKey)>,
+        edit_target: Option<(Uuid, PageKey)>,
         config: &'a crate::config::Config,
         editor: String,
         keyboard: ReplyKeyboard,
@@ -1209,7 +1209,7 @@ impl<'a> StockTypedPage<'a> {
         Ok(selected)
     }
 
-    fn send_reader_answer(
+    fn send_native_edit(
         &mut self,
         edit: &Edit,
         conversation: Uuid,
@@ -1219,12 +1219,27 @@ impl<'a> StockTypedPage<'a> {
     ) -> Result<Effect> {
         let selected = self.selected_page()?;
         ensure!(
-            edit.action == EditAction::PresentAnswer
-                && selected.facts.page() == insertion.page
+            selected.facts.page() == insertion.page
                 && Self::delta(&self.state, self.exchange, edit)? == insertion.text,
-            "Prepared Reader answer changed"
+            "Prepared typed edit changed"
         );
-        let mut output = self.output.take().context("Saved typed question absent")?;
+        let mut output = match (&self.visit, edit.action) {
+            (TypedVisit::Native { keyboard, .. }, EditAction::PresentUser) => {
+                let mut output = StockWrite::watch_keyboard(
+                    self.notebook.scene_path(&selected)?,
+                    keyboard.clone(),
+                )?;
+                output.check_text(&insertion.text)?;
+                // The editor confirms text, not the caret. A later keyboard
+                // reply must start after the exact question we verify below.
+                output.cursor = keyboard_after_question(&insertion);
+                output
+            }
+            (_, EditAction::PresentAnswer) => {
+                self.output.take().context("Saved typed question absent")?
+            }
+            _ => anyhow::bail!("Unexpected native typed edit"),
+        };
         let expected = format!("{}{}", self.prefix, insertion.text);
         let target = StockOutputTarget {
             notebook: &self.notebook,
@@ -1232,7 +1247,7 @@ impl<'a> StockTypedPage<'a> {
             baseline: Some(self.baseline),
             inserted: false,
         };
-        let reply = self.workflow.insert_typed_answer(
+        let reply = self.workflow.insert_typed_text(
             &self.state.owner.session,
             conversation,
             insertion,
@@ -1251,7 +1266,7 @@ impl<'a> StockTypedPage<'a> {
         match reply {
             Reply::TextInserted => {}
             Reply::Rejected(_) => return Ok(Effect::RejectedByEditor),
-            _ => anyhow::bail!("Typed Reader insertion unconfirmed"),
+            _ => anyhow::bail!("Typed insertion unconfirmed"),
         }
         self.confirm(edit, selected, output, expected)
     }
@@ -1439,14 +1454,17 @@ impl<'a> StockTypedPage<'a> {
     }
 }
 
-fn typed_answer_edit(
+fn keyboard_after_question(insertion: &TextInsertion) -> StockCursor {
+    StockCursor::AfterHeading(insertion.before.chars().count() + insertion.text.chars().count())
+}
+
+fn typed_insertion(
     page: PageKey,
     header: &str,
     history: &str,
     prefix: &str,
-    answer: &str,
+    text: String,
 ) -> Option<TextInsertion> {
-    let text = format_answer_after_question(answer);
     let before = format!("{header}\n\n{prefix}");
     if text.contains('\0')
         || text.chars().count() > KEYBOARD_MAX_CHARACTERS
@@ -1641,17 +1659,17 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
 
     fn prepare_reader_answer(&mut self, answer: &str) -> bool {
         if let TypedVisit::Native {
-            answer_target: Some((conversation, page)),
+            edit_target: Some((conversation, page)),
             ..
         } = self.visit
         {
             let content = &self.state.content;
-            self.native_answer = typed_answer_edit(
+            self.native_answer = typed_insertion(
                 page,
                 &content.header,
                 &content.unrelated,
                 &self.prefix,
-                answer,
+                format_answer_after_question(answer),
             )
             .map(|edit| (conversation, edit));
         }
@@ -1665,11 +1683,30 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
 
     fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
         let mut started = false;
-        if let Some((conversation, insertion)) = self.native_answer.take() {
+        let native = match (&self.visit, edit.action) {
+            (
+                TypedVisit::Native {
+                    edit_target: Some((conversation, page)),
+                    ..
+                },
+                EditAction::PresentUser,
+            ) => {
+                let text = match Self::delta(&self.state, self.exchange, edit) {
+                    Ok(text) => text,
+                    Err(_) => return TypedPageEdit::Immediate(Effect::Refused),
+                };
+                let content = &self.state.content;
+                typed_insertion(*page, &content.header, &content.unrelated, "", text)
+                    .map(|edit| (*conversation, edit))
+            }
+            (_, EditAction::PresentAnswer) => self.native_answer.take(),
+            _ => None,
+        };
+        if let Some((conversation, insertion)) = native {
             return TypedPageEdit::Journaled(Box::new(move |current| {
-                self.send_reader_answer(edit, conversation, insertion, current, &mut started)
+                self.send_native_edit(edit, conversation, insertion, current, &mut started)
                     .unwrap_or_else(|error| {
-                        log::debug!("Typed Reader answer not confirmed: {error:#}");
+                        log::debug!("Typed edit not confirmed: {error:#}");
                         if started {
                             Effect::Unknown
                         } else {

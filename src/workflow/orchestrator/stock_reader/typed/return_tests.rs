@@ -200,7 +200,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             ..writer.observation.clone()
         };
         let visit = super::TypedVisit::Native {
-            answer_target: None,
+            edit_target: None,
             config: &crate::config::Config::default(),
             editor: target.opened.session.clone(),
             keyboard: super::ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
@@ -389,8 +389,33 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         page: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
     };
     assert!(!Keyboard::rm2_maps_text(answer));
-    let insert =
-        |prior: &str, reply: &str| super::typed_answer_edit(target, title, prior, &staged, reply);
+    let question_edit =
+        |prior: &str| super::typed_insertion(target, title, prior, "", staged.clone());
+    let asked = question_edit(history).expect("native question");
+    assert_eq!(asked.before, format!("{title}\n\n"));
+    assert_eq!(asked.text, staged);
+    assert_eq!(asked.after, history);
+    assert_eq!(
+        scene(&format!("{}{}{}", asked.before, asked.text, asked.after)),
+        original
+    );
+    assert!(
+        matches!(super::keyboard_after_question(&asked), super::StockCursor::AfterHeading(steps) if steps == cursor)
+    );
+    let mut full_question = "a".repeat(60_000 - prefix.len());
+    assert!(question_edit(&full_question).is_some());
+    full_question.push('a');
+    assert!(question_edit(&full_question).is_none());
+
+    let insert = |prior: &str, reply: &str| {
+        super::typed_insertion(
+            target,
+            title,
+            prior,
+            &staged,
+            format_answer_after_question(reply),
+        )
+    };
     let native = insert(history, answer).expect("native math answer");
     assert_eq!(native.page, target);
     assert_eq!(native.before, prefix);
