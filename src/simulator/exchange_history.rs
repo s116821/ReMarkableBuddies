@@ -67,7 +67,7 @@ pub(super) struct ModeledPage {
     #[cfg(test)]
     pub(super) on_typed_save: Option<TypedSave>,
     #[cfg(test)]
-    pub(super) supports_answer: Option<fn(&str) -> bool>,
+    pub(super) supports_answer: Option<fn(EditAction, &str) -> bool>,
 }
 
 fn source_observation(page: &PageState, order_revision: Option<&str>) -> SourceObservation {
@@ -90,8 +90,9 @@ impl SubmittedReaderPage for ModeledPage {
     }
 
     #[cfg(test)]
-    fn supports_typed_answer(&self, answer: &str) -> bool {
-        self.supports_answer.is_none_or(|supports| supports(answer))
+    fn prepare_typed_reply(&mut self, action: EditAction, text: &str) -> bool {
+        self.supports_answer
+            .is_none_or(|supports| supports(action, text))
     }
 
     fn observe_source(&mut self) -> Result<SourceObservation> {

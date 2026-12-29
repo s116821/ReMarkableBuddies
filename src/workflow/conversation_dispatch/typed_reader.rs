@@ -388,7 +388,11 @@ impl Dispatch<'_> {
         };
         let answer_text = draft.text.as_deref().context("generated answer missing")?;
         let (destination, current) = match destination {
-            Some(destination) if page.prepare_reader_answer(answer_text) => destination,
+            Some(destination)
+                if page.prepare_typed_reply(EditAction::PresentAnswer, answer_text) =>
+            {
+                destination
+            }
             unwritten => {
                 ledger.store().with_current_heads(
                     generation,
@@ -597,7 +601,12 @@ impl RequestScope {
             "submitted Writer turn changed"
         );
         let mut expected = before.content.clone();
-        let supported = page.supports_typed_answer(&rendered);
+        let (operation, action) = if reply.failed {
+            (reply.head.0, EditAction::PresentFeedback)
+        } else {
+            (self.operation, EditAction::PresentAnswer)
+        };
+        let supported = page.prepare_typed_reply(action, &rendered);
         let (operation, action) = if supported {
             expected.exchanges[0].turns.push(PresentedTurn {
                 id: reply.head.0,
@@ -605,14 +614,13 @@ impl RequestScope {
                 text: rendered.clone(),
                 about: None,
             });
-            if reply.failed {
-                (reply.head.0, EditAction::PresentFeedback)
-            } else {
-                (self.operation, EditAction::PresentAnswer)
-            }
+            (operation, action)
         } else {
             let notice = crate::conversation_feedback::SAVED_DRAFT_NOTICE;
-            if reply.failed || !expected.status.is_empty() || !page.supports_typed_answer(notice) {
+            if reply.failed
+                || !expected.status.is_empty()
+                || !page.prepare_typed_reply(EditAction::PresentFeedback, notice)
+            {
                 return Ok(TypedReplyDelivery::AwaitingPage);
             }
             expected.status = notice.into();

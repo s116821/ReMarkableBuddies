@@ -182,12 +182,27 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
     with_saved_page(|target, save, present| {
         let title = conversation_layout::CONVERSATION_TITLE;
         let binding = Uuid::new_v4();
-        let draft = super::format_exchange(
-            "Note",
-            conversation_layout::writer_draft_text("# One\n\nInk", None)?,
-        );
+        let note = format!("# One\n\n{}", "24 ÷ 6 = 4. ".repeat(50).trim_end());
+        let projected = conversation_layout::writer_draft_text(&note, None)?;
+        let draft = super::format_exchange("Note", &projected);
+        let insertion = super::typed_insertion(
+            target.opened.facts.page(),
+            title,
+            "",
+            &format_question("Note"),
+            format_answer_after_question(&projected),
+        )
+        .expect("full Writer note fits one editor insertion");
+        assert!(insertion.text.chars().count() > super::KEYBOARD_MAX_CHARACTERS);
         let first = format!("{title}\n\n{draft}");
-        let initial = staged_question_scene(&first);
+        let initial = staged_question_scene(&format!(
+            "{}{}{}",
+            insertion.before, insertion.text, insertion.after
+        ));
+        assert_eq!(native_text::read(&initial)?.text(), first);
+        assert!(conversation_layout::stock_draft_matches(
+            &draft, "Note", &projected, &projected
+        ));
         let edited = staged_question_scene(&format!("{title}\nrevise\n\n{draft}"));
         let writer = present(binding, &first, &edited)?;
         // The installed path uses the same writer and saved bytes, but its

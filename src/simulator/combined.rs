@@ -2241,7 +2241,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             pair_operation: None,
             on_source_read: None,
             on_typed_save: None,
-            supports_answer: Some(str::is_ascii),
+            supports_answer: Some(|_, text| text.is_ascii()),
         };
         let source = page.observe_source()?;
         let request = scope(&ledger, conversation, &source)?;
@@ -2517,12 +2517,15 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
 fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     use super::exchange_history::seed;
     use crate::workflow::{
-        conversation_dispatch::TypedReplyDelivery, exchange_history::SubmittedReaderPage,
+        conversation_dispatch::TypedReplyDelivery,
+        exchange_history::{EditAction, SubmittedReaderPage},
     };
     use anyhow::Context as _;
 
-    const ORIGINAL: &str =
-        "# Cabinet\n\nJuniper-49 is where the notebooks and their receipt are kept.";
+    let markdown = format!(
+        "# Cabinet\n\nJuniper-49 stores the notebooks.\n\n{}",
+        "Shelf × 4. ".repeat(50).trim_end()
+    );
     const SHORTER: &str = "# Cabinet\n\nNotebooks and receipt: Juniper-49.";
     const REFINE: &str = "  make that note shorter  ";
     let files = SimulatorLedger::new();
@@ -2530,6 +2533,12 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     let (conversation, owner, _, export, _) = seed(&ledger, 1)?;
     let config = Config::default();
     let mut initial_page = modeled_note_page(&ledger, conversation, owner.clone())?;
+    initial_page.supports_answer = Some(|action, projected| {
+        action == EditAction::PresentAnswer
+            && projected.starts_with("Cabinet\n\n")
+            && projected.chars().count() > 512
+            && projected.contains('×')
+    });
     let source = initial_page.observe_source()?;
     let scope_before_draft = scope(&ledger, conversation, &source)?;
     let submitted = submit_typed_question(
@@ -2539,7 +2548,7 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     )?;
     let original_id = writer::stage(submitted.turn().exchange, "draft");
     let mut model = DraftModel(Model {
-        replies: [r#"{"kind":"conversation-draft"}"#.into(), ORIGINAL.into()].into(),
+        replies: [r#"{"kind":"conversation-draft"}"#.into(), markdown.clone()].into(),
         ..Default::default()
     });
     assert_eq!(
@@ -2553,6 +2562,10 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
         TypedReplyDelivery::Confirmed
     );
     let original = ledger.writer_turn(original_id, conversation)?;
+    assert_eq!(
+        initial_page.state.content.exchanges[0].turns[1].text,
+        markdown.trim_start_matches("# ")
+    );
     let source_id = original.sources[0];
     let original_source = ledger
         .store()
@@ -2594,7 +2607,7 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     let frame: Value =
         serde_json::from_str(generation.last().context("refinement input missing")?)?;
     assert_eq!(frame["request"], REFINE);
-    assert_eq!(frame["selected_draft"], ORIGINAL);
+    assert_eq!(frame["selected_draft"], markdown);
     let history = frame["history"]
         .as_array()
         .context("refinement history missing")?;
@@ -2712,7 +2725,7 @@ fn modeled_note_page(
         pair_operation: None,
         on_source_read: None,
         on_typed_save: None,
-        supports_answer: Some(str::is_ascii),
+        supports_answer: Some(|_, text| text.is_ascii()),
     })
 }
 
@@ -3918,7 +3931,7 @@ fn unrenderable_typed_answer_survives_the_page_notice_and_reopen() -> Result<()>
         pair_operation: None,
         on_source_read: None,
         on_typed_save: None,
-        supports_answer: Some(str::is_ascii),
+        supports_answer: Some(|_, text| text.is_ascii()),
     };
     let source = page.observe_source()?;
     let request = scope(&ledger, conversation, &source)?;
