@@ -2430,12 +2430,11 @@ pub(in crate::workflow) fn first_question_editor(
 #[cfg(feature = "installed-resident-output")]
 impl ResidentRenderer for SharedInsertion {
     fn editor_tail_fits(&self, text: &str) -> Option<bool> {
-        Some(
-            !text.contains('\0')
-                && text.chars().count() <= KEYBOARD_MAX_CHARACTERS
-                && self.before.len() + text.len() + self.after.len()
-                    <= crate::workflow::resident_source::EDIT_BYTES,
-        )
+        Some(crate::workflow::resident_source::reader_edit_fits(
+            &self.before,
+            text,
+            &self.after,
+        ))
     }
 
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
@@ -4152,7 +4151,17 @@ mod tests {
             let tail = format_answer_after_question("4 × 2 = 8");
             assert_eq!(editor.editor_tail_fits(&tail), Some(true));
             assert_eq!(editor.editor_tail_fits(&draft), Some(true));
-            assert_eq!(editor.editor_tail_fits(&format!("{draft}!")), Some(false));
+            let cited = format_answer_after_question(&format!(
+                "{draft}\n\nReferences:\nhttps://example.invalid/result"
+            ));
+            assert_eq!(editor.editor_tail_fits(&cited), Some(true));
+            assert!(display
+                .text_for_keyboard(false, ResidentOutputText::Plain(&cited), str::is_ascii)
+                .is_none());
+            let mut limit = "x".repeat(16_384 - "Q: double that\n".len());
+            assert_eq!(editor.editor_tail_fits(&limit), Some(true));
+            limit.push('x');
+            assert_eq!(editor.editor_tail_fits(&limit), Some(false));
             assert_eq!(editor.editor_tail_fits("x\0"), Some(false));
             editor.after = "x".repeat(
                 crate::workflow::resident_source::EDIT_BYTES - editor.before.len() - tail.len(),

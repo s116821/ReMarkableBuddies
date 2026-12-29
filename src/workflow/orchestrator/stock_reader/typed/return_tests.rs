@@ -383,7 +383,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     let (cursor, before_paragraphs) = return_question_position(&previous, question, None)?;
     assert_eq!(cursor, prefix.len());
     assert_eq!(before_paragraphs, 3);
-    use super::super::revisit::{question_boundary, return_edit};
+    use super::super::revisit::{local_return_edit, question_boundary, return_edit};
     let target = PageKey {
         document: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
         page: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
@@ -422,10 +422,31 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     assert_eq!(native.text, tail);
     assert_eq!(native.after, history);
 
-    let mut longest = "×".repeat(512 - format_answer_after_question("").len());
-    assert!(insert(history, &longest).is_some());
-    longest.push('×');
+    let mut longest = "×".repeat(260);
+    longest.push_str("\n\nReferences:\nhttps://example.invalid/");
+    longest.push_str(
+        &"x".repeat(16_384 - staged.len() - format_answer_after_question(&longest).len()),
+    );
+    let limit = insert(history, &longest).expect("full Unicode exchange");
+    assert_eq!(staged.len() + limit.text.len(), 16_384);
+    assert_eq!(limit.text, format_answer_after_question(&longest));
+    let returned = |page: &native_text::NativeText, reply: &str| {
+        local_return_edit(target, page, question, reply, false, None)
+    };
+    let (exact, _, notice) = returned(&previous, &longest)?.expect("full returned exchange");
+    assert!(!notice);
+    assert_eq!(exact.text, limit.text);
+    longest.push('x');
     assert!(insert(history, &longest).is_none());
+    let (feedback, _, notice) = returned(&previous, &longest)?.expect("notice fits");
+    assert!(notice);
+    assert_eq!(feedback.after, history);
+    assert_eq!(
+        feedback.text,
+        format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE)
+    );
+    let packed = native_text::read(&scene(&format!("{prefix}{full_question}")))?;
+    assert!(returned(&packed, &longest)?.is_none());
     let mut full = "a".repeat(60_000 - prefix.len() - tail.len());
     assert!(insert(&full, answer).is_some());
     full.push('a');

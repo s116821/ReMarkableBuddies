@@ -138,6 +138,32 @@ pub(super) fn return_edit(
     question_edit(page, saved, question, answer, handwritten)
 }
 
+/// A deferred reply can arrive after a heading alone or a complete question.
+/// Plan any notice before claiming the original reply, never after a send.
+pub(super) fn local_return_edit(
+    page: remarkable_open_sdk::PageKey,
+    saved: &native_text::NativeText,
+    question: &str,
+    answer: &str,
+    handwritten: bool,
+    about: Option<&str>,
+) -> Result<Option<(TextInsertion, usize, bool)>> {
+    for (body, notice) in [
+        (answer, false),
+        (
+            crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+            true,
+        ),
+    ] {
+        let (edit, paragraphs) = return_edit(page, saved, question, body, handwritten, about)?;
+        if crate::workflow::resident_source::reader_edit_fits(&edit.before, &edit.text, &edit.after)
+        {
+            return Ok(Some((edit, paragraphs, notice)));
+        }
+    }
+    Ok(None)
+}
+
 fn question_edit(
     page: remarkable_open_sdk::PageKey,
     saved: &native_text::NativeText,
@@ -246,14 +272,17 @@ fn selected_page(
     };
 
     let previous = native_text::read(&bytes)?;
-    let (request, before_paragraphs) = return_edit(
+    let Some((request, before_paragraphs, notice)) = local_return_edit(
         opened.facts.page(),
         &previous,
         &reply.question,
         &reply.answer,
         reply.handwritten,
         reply.installed_about.as_deref(),
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     write_return(
         notebook,
         opened,
@@ -262,13 +291,14 @@ fn selected_page(
         (request, before_paragraphs),
         binding.binding_revision(),
         |request, _, _| {
-            let completion = ledger.try_write_reader_return(reply, |start| {
-                match insert(binding.receipt().conversation, request, start)? {
-                    Reply::TextInserted => Ok(true),
-                    Reply::Rejected(_) => Ok(false),
-                    _ => anyhow::bail!("Editor insertion unconfirmed"),
-                }
-            })?;
+            let completion =
+                ledger.try_write_reader_return(reply, notice, |start| {
+                    match insert(binding.receipt().conversation, request, start)? {
+                        Reply::TextInserted => Ok(true),
+                        Reply::Rejected(_) => Ok(false),
+                        _ => anyhow::bail!("Editor insertion unconfirmed"),
+                    }
+                })?;
             Ok(Completion::Local(completion))
         },
     )
@@ -373,7 +403,7 @@ impl ReturnedAnswer {
                     observation.clone(),
                     answer,
                 )?,
-            // The failed exchange stays failed. Its verified save only arms input.
+            // A notice save only arms input. It never confirms an answer.
             Completion::Local(ReaderReadback::Baseline(root)) => *root,
         };
         if !StockTypedBaseline::remember_native_reply(ledger, observation, binding, root, page) {
