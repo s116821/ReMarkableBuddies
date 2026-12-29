@@ -1,5 +1,8 @@
 //! Guarded output on the original typed submission's cleared page.
 use super::*;
+use crate::workflow::orchestrator::stock_reader::typed::{
+    keyboard_after_question, typed_insertion,
+};
 use crate::{
     conversation::{
         selected_reader_output::reader_scene_operation, SelectedDomainProjection,
@@ -16,6 +19,41 @@ pub(super) struct Question<'a> {
     prefix: String,
     revision: String,
     save_budget: Duration,
+}
+
+impl StockWrite {
+    // Claim only after the editor has reserved its journal entry. Neither
+    // a rejected edit nor a lost reply permits a second write.
+    fn insert_shared<T>(
+        &mut self,
+        workflow: &mut Workflow,
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        proof: &SelectedFirstOutputTarget,
+        edit: TextInsertion,
+        mut claim: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let source = proof.source();
+        let revision = source
+            .content_revision
+            .as_deref()
+            .context("Shared typed revision absent")?;
+        let mut claimed = None;
+        let reply =
+            workflow.insert_typed_text(&source.session, proof.conversation(), edit, &mut || {
+                ensure!(claimed.is_none(), "Shared typed edit already claimed");
+                confirm_stock(target.notebook, target.opened, input)?;
+                self.scene.require_revision(target, Some(revision))?;
+                input.require_quiet()?;
+                claimed = Some(claim()?);
+                Ok(())
+            })?;
+        ensure!(
+            matches!(reply, Reply::TextInserted),
+            "Shared typed edit unconfirmed"
+        );
+        claimed.context("Shared typed edit claim absent")
+    }
 }
 
 impl<'a> Question<'a> {
@@ -38,6 +76,7 @@ impl<'a> Question<'a> {
         input: &mut RequestInput,
         native: Option<(
             &SourceObservation,
+            &RuntimeIdentity,
             crate::workflow::resident_output::ReplyKeyboard,
         )>,
     ) -> Result<(Self, SelectionToken)> {
@@ -45,7 +84,7 @@ impl<'a> Question<'a> {
         let origin = scope.submitted.visit();
         let session = native
             .as_ref()
-            .map_or(target.opened.session.as_str(), |(observation, _)| {
+            .map_or(target.opened.session.as_str(), |(observation, ..)| {
                 observation.session.as_str()
             });
         ensure!(
@@ -66,7 +105,7 @@ impl<'a> Question<'a> {
             question,
             about: None,
         };
-        let (mut output, prefix, baseline) = if let Some((_, keyboard)) = &native {
+        let (mut output, prefix, baseline) = if let Some((_, _, keyboard)) = &native {
             ensure!(
                 Instant::now() < deadline,
                 "Shared Reader question expired before publication"
@@ -97,13 +136,31 @@ impl<'a> Question<'a> {
             baseline
                 .as_deref()
                 .context("Cleared scene revision absent")?,
-            native.as_ref().map(|(observation, _)| *observation),
+            native.as_ref().map(|(observation, ..)| *observation),
         )?;
-        let (pin, token) = claim_question(scope, &proof)?;
-        confirm_stock(target.notebook, target.opened, input)?;
-        let written = output.write(workflow, target, input, &prefix, baseline.as_deref());
-        drop(pin);
-        written?;
+        let edit = match &native {
+            Some((_, identity, _))
+                if crate::workflow::resident_source::editor::matches_preview(identity) =>
+            {
+                editor_question(&scope.previous, target.opened, &prefix)?
+            }
+            _ => None,
+        };
+        let token = if let Some((edit, cursor)) = edit {
+            let (pin, token) =
+                output.insert_shared(workflow, target, input, &proof, edit, || {
+                    claim_question(scope, &proof)
+                })?;
+            drop(pin);
+            output.cursor = cursor;
+            token
+        } else {
+            let (pin, token) = claim_question(scope, &proof)?;
+            confirm_stock(target.notebook, target.opened, input)?;
+            output.write(workflow, target, input, &prefix, baseline.as_deref())?;
+            drop(pin);
+            token
+        };
         let mut save_budget = SAVE_BUDGET;
         let (revision, page) = wait_for_question(
             workflow,
@@ -114,7 +171,7 @@ impl<'a> Question<'a> {
             &prefix,
             (deadline, &mut save_budget),
         )?;
-        if let Some((cleared, _)) = native {
+        if let Some((cleared, ..)) = native {
             // Listen before dispatch, even when the reply beats the first provider tick.
             // The save already verified this exact question on the cleared visit.
             let mut observation = cleared.clone();
@@ -205,27 +262,11 @@ impl<'a> Question<'a> {
         };
         let (pin, pending, tail) = if let Some(edit) = edit {
             let tail = edit.text.clone();
-            let mut claim = None;
-            let reply = workflow.insert_typed_text(
-                &proof.source().session,
-                scope.binding.receipt().conversation,
-                edit,
-                &mut || {
-                    ensure!(claim.is_none(), "Shared typed answer already claimed");
-                    confirm_stock(target.notebook, target.opened, input)?;
-                    self.output
-                        .scene
-                        .require_revision(target, Some(&self.revision))?;
-                    input.require_quiet()?;
-                    claim = Some(claim_generation(scope, &proof, token, generated)?);
-                    Ok(())
-                },
-            )?;
-            ensure!(
-                matches!(reply, Reply::TextInserted),
-                "Shared typed answer edit unconfirmed"
-            );
-            let (pin, pending) = claim.context("Shared typed answer claim absent")?;
+            let (pin, pending) =
+                self.output
+                    .insert_shared(workflow, target, input, &proof, edit, || {
+                        claim_generation(scope, &proof, token, generated)
+                    })?;
             (pin, Some(pending), tail)
         } else {
             let claimed = claim_answer(scope, &proof, token, generated, |text| {
@@ -648,29 +689,56 @@ pub(super) fn claim_question<'a>(
     )
 }
 
+fn editor_insertion(
+    cleared: &native_text::NativeText,
+    opened: &Selection,
+    prefix: &str,
+    text: String,
+) -> Result<Option<TextInsertion>> {
+    let previous = cleared.text();
+    let (header, history) = previous
+        .split_once("\n\n")
+        .context("Missing cleared Shared heading")?;
+    Ok(typed_insertion(
+        opened.facts.page(),
+        header,
+        history,
+        prefix,
+        text,
+    ))
+}
+
+pub(super) fn editor_question(
+    cleared: &native_text::NativeText,
+    opened: &Selection,
+    question: &str,
+) -> Result<Option<(TextInsertion, StockCursor)>> {
+    // A later Writer draft, notice or keyboard answer must select the end
+    // of this question even if the editor left the caret in older history.
+    Ok(
+        editor_insertion(cleared, opened, "", question.to_owned())?.map(|edit| {
+            let cursor = keyboard_after_question(&edit);
+            (edit, cursor)
+        }),
+    )
+}
+
 pub(super) fn editor_answer(
     scope: &SharedStockReader,
     opened: &Selection,
     prefix: &str,
     generated: &SelectedReaderAcknowledgment,
 ) -> Result<Option<TextInsertion>> {
-    let previous = scope.previous.text();
-    let (header, history) = previous
-        .split_once("\n\n")
-        .context("Missing cleared Shared heading")?;
     let answer = generated
         .written
         .text
         .as_deref()
         .context("Typed answer absent")?;
-    Ok(
-        crate::workflow::orchestrator::stock_reader::typed::typed_insertion(
-            opened.facts.page(),
-            header,
-            history,
-            prefix,
-            format_answer_after_question(answer),
-        ),
+    editor_insertion(
+        &scope.previous,
+        opened,
+        prefix,
+        format_answer_after_question(answer),
     )
 }
 

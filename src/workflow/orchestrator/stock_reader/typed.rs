@@ -1454,7 +1454,7 @@ impl<'a> StockTypedPage<'a> {
     }
 }
 
-fn keyboard_after_question(insertion: &TextInsertion) -> StockCursor {
+pub(super) fn keyboard_after_question(insertion: &TextInsertion) -> StockCursor {
     StockCursor::AfterHeading(insertion.before.chars().count() + insertion.text.chars().count())
 }
 
