@@ -38,6 +38,11 @@ pub(in crate::workflow) const KEYBOARD_MAX_CHARACTERS: usize =
 const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const HEADING_ROWS: std::ops::Range<u32> = 110..330;
 const HEADING_COLUMNS: std::ops::Range<u32> = 200..1240;
+// Keep the one-pixel border used to match antialiased ink at all four edges.
+const BAND_LEFT: u32 = HEADING_COLUMNS.start - 1;
+const BAND_TOP: u32 = HEADING_ROWS.start - 1;
+const BAND_WIDTH: u32 = HEADING_COLUMNS.end + 1 - BAND_LEFT;
+const BAND_HEIGHT: u32 = HEADING_ROWS.end + 1 - BAND_TOP;
 pub(crate) const REPEAT_PROFILE: &str =
     "40b1ddfc7a85d856e8c0091f136196f57dbdef99df29886bcca0947911d68070";
 pub(crate) const REPEAT_ADAPTER: &str =
@@ -175,9 +180,10 @@ pub(in crate::workflow) fn test_recognizes_ordinary_page(
         // Compare the existing notebook scenarios with the full-frame reference.
         let heading = NativeOutputBackend::notebook_heading(capture)?;
         let full = image::load_from_memory(capture.png())?.into_rgba8();
-        assert!(heading
-            .pixels()
-            .eq(full.rows().take(HEADING_ROWS.end as usize + 1).flatten()));
+        assert_eq!(heading.dimensions(), (1042, 222));
+        for (x, y, pixel) in heading.enumerate_pixels() {
+            assert_eq!(pixel, full.get_pixel(x + 199, y + 109));
+        }
     }
     NativeOutputBackend::recognizes_ordinary_page(
         root,
@@ -896,8 +902,12 @@ impl NativeOutputBackend {
         )
     }
 
-    // The SDK has already decoded and verified the entire PNG. Ordinary ink
-    // checks read just the heading, including one extra row for nearby_ink.
+    fn heading_band(image: &image::RgbaImage) -> image::RgbaImage {
+        image::imageops::crop_imm(image, BAND_LEFT, BAND_TOP, BAND_WIDTH, BAND_HEIGHT).to_image()
+    }
+
+    // The SDK verified the entire PNG. Decode through the heading, keeping
+    // only the columns and rows we need before converting to RGBA.
     fn notebook_heading(capture: &HistoricalCapture) -> Result<image::RgbaImage> {
         use png::{BitDepth, ColorType};
 
@@ -906,19 +916,24 @@ impl NativeOutputBackend {
         let mut reader = decoder.read_info()?;
         let (color, depth) = reader.output_color_type();
         if reader.info().interlaced || depth != BitDepth::Eight {
-            return Ok(image::load_from_memory(capture.png())?.into_rgba8());
+            return Ok(Self::heading_band(
+                &image::load_from_memory(capture.png())?.into_rgba8(),
+            ));
         }
 
-        let width = reader.info().width;
-        let rows = HEADING_ROWS.end + 1;
-        let stride = reader
-            .output_line_size(width)
-            .context("invalid heading width")?;
-        let mut band = vec![0; stride * rows as usize];
-        for row in band.chunks_exact_mut(stride) {
-            reader
-                .read_row(row)?
-                .context("incomplete notebook heading")?;
+        let (width, rows) = (BAND_WIDTH, BAND_HEIGHT);
+        let start = BAND_LEFT as usize * color.samples();
+        let stride = width as usize * color.samples();
+        let mut band = Vec::with_capacity(stride * rows as usize);
+        for y in 0..BAND_TOP + rows {
+            let row = reader.next_row()?.context("incomplete notebook heading")?;
+            if y >= BAND_TOP {
+                band.extend_from_slice(
+                    row.data()
+                        .get(start..start + stride)
+                        .context("short notebook row")?,
+                );
+            }
         }
         use image::DynamicImage as Image;
         Ok(match color {
@@ -992,8 +1007,12 @@ impl NativeOutputBackend {
             .as_ref()
             .is_some_and(|image| clear(image, 110..1720));
         let notebook_image = || match blank_check {
-            Some(image) => Ok(image),
+            Some(image) => Ok(Self::heading_band(&image)),
             None => Self::notebook_heading(capture),
+        };
+        let clear_heading = |band: &image::RgbaImage| {
+            (1..BAND_HEIGHT - 1)
+                .all(|y| (1..BAND_WIDTH - 1).all(|x| blank_pixel(band.get_pixel(x, y))))
         };
         let scene = Self::scene_path(root, facts);
         let ordinary = match page {
@@ -1001,8 +1020,11 @@ impl NativeOutputBackend {
             OrdinaryPage::Notebook if plan.is_none() => {
                 Self::stable_scene(&scene, owner, blank_notebook, |saved| {
                     if crate::device::native_text::recognizes_ink_only(saved)? {
+                        if blank_notebook {
+                            return Ok(true);
+                        }
                         let image = notebook_image()?;
-                        return Ok(clear(&image, HEADING_ROWS)
+                        return Ok(clear_heading(&image)
                             || Self::heading_matches_saved_ink(&image, saved)?);
                     }
                     // The editor capture already includes text and ink together.
@@ -1014,7 +1036,7 @@ impl NativeOutputBackend {
                 })?
             }
             OrdinaryPage::Notebook if plan.is_none_or(|plan| plan.recognize_plain_notebook) => {
-                clear(&notebook_image()?, HEADING_ROWS)
+                (blank_notebook || clear_heading(&notebook_image()?))
                     && Self::stable_scene(
                         &scene,
                         owner,
@@ -1071,12 +1093,13 @@ impl NativeOutputBackend {
         };
         Ok((HEADING_ROWS.start..HEADING_ROWS.end).all(|y| {
             (HEADING_COLUMNS.start..HEADING_COLUMNS.end).all(|x| {
-                let live = image.get_pixel(x, y);
+                let (col, row) = (x - BAND_LEFT, y - BAND_TOP);
+                let live = image.get_pixel(col, row);
                 let saved_ink = !blank_pixel(saved.get_pixel(x, y));
                 live[3] == 255
                     && match (!blank_pixel(live), saved_ink) {
                         (true, false) => nearby_ink(&saved, x, y),
-                        (false, true) => nearby_ink(image, x, y),
+                        (false, true) => nearby_ink(image, col, row),
                         _ => true,
                     }
             })
