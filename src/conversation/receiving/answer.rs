@@ -209,7 +209,7 @@ fn local_source_only(words: &[&str], only: usize) -> bool {
         "supplied" | "provided" | "notebook" => true,
         "page" | "document" | "material" | "notes" => match &words[..i] {
             [.., "this" | "that" | "these" | "those" | "my" | "our" | "attached" | "provided"
-            | "supplied", _] => true,
+            | "supplied" | "uploaded" | "local", _] => true,
             [.., "official" | "release" | "web" | "online" | "download" | "product"] => false,
             _ => true,
         },
@@ -1257,6 +1257,7 @@ mod guarded_tests {
             "Use only local notes",
             "Use only my release notes",
             "Use only the uploaded document",
+            "Use only the uploaded release notes",
             "Only use what's in my notebook",
             "Use my notes only, even for the latest release",
             "Don't search the web. Cite only the official release page.",
