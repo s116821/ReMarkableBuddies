@@ -4414,9 +4414,10 @@ impl ResidentSourceOwner {
                 pending.is_none(),
                 "Writer draft acquired Reader delivery authority"
             );
-            let confirm_draft = draft.is_some() && self.editor.enabled();
             let mut progress = || admitted_progress(end, || self.progress(health));
-            let saved = if confirm_draft {
+            // A later handwritten request needs the verified draft boundary
+            // even without a typing shortcut. arm_selected checks it separately.
+            let saved = if draft.is_some() {
                 output
                     .watch
                     .confirm_writer_draft(&expected, end, &mut progress)?
