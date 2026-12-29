@@ -3305,13 +3305,19 @@ impl ResidentRenderer for SavedSceneOutput {
             .context("expected a saved conversation")?
             .clone();
         drop(scene);
-        if matches!(lease.cursor, StockCursor::AfterHeading(_)) {
-            assert!(
-                self.output.text.borrow().is_empty(),
-                "question inserted twice"
-            );
+        if matches!(lease.reply_save, super::super::ReplySavePhase::Inactive) {
             assert_eq!(edit.before, "ReMarkableBuddies\n\n");
-            assert!(edit.after.starts_with("Q: Earlier question\n"));
+            if edit.after.is_empty() {
+                assert!(matches!(lease.cursor, StockCursor::AfterOwnedPrefix));
+                assert_eq!(self.output.text.borrow().as_slice(), [edit.before.as_str()]);
+            } else {
+                assert!(matches!(lease.cursor, StockCursor::AfterHeading(_)));
+                assert!(
+                    self.output.text.borrow().is_empty(),
+                    "question inserted twice"
+                );
+                assert!(edit.after.starts_with("Q: Earlier question\n"));
+            }
             assert_eq!(edit.text, format!("About: 24 / 6\nQ: {QUESTION}\n"));
             self.check_question(QUESTION)?;
             self.render(&edit.text, lease)?;
@@ -3362,6 +3368,11 @@ impl ResidentRenderer for SavedSceneOutput {
         if let Some(opened) = &lease.owner.opened_output {
             if opened.prefix.is_some() {
                 assert!(matches!(lease.cursor, StockCursor::AfterOwnedPrefix));
+                assert!(
+                    self.editor_scene.is_none()
+                        || !matches!(text, ResidentOutputText::ReaderQuestion { .. }),
+                    "the editor inserts the question below a saved heading"
+                );
             } else if !self.newly_created
                 && matches!(text, ResidentOutputText::ReaderQuestion { .. })
             {
@@ -4970,8 +4981,9 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
-            // A reopened native question must also work without a key mapping.
-            refuse_new_reader_text: reuse && saved_readback == Some(SavedReadback::Exact),
+            // Both saved headings and reopened questions work without a key mapping.
+            refuse_new_reader_text: (reuse && saved_readback == Some(SavedReadback::Exact))
+                || title_save == Some(TitleSave::BeforeAnswer),
             editor_answer: math_answer
                 || (reuse && (saved_readback == Some(SavedReadback::Exact) || missing_key))
                 || uncertain_answer,

@@ -501,6 +501,11 @@ pub(in crate::workflow) const EDIT_BYTES: usize = 60_000;
 
 #[cfg(feature = "installed-resident-output")]
 impl DisplayedReaderPrefix {
+    fn heading_only(&self) -> bool {
+        self.question.is_none()
+            && self.typed == format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
+    }
+
     fn question_edit(
         page: remarkable_open_sdk::PageKey,
         heading: &str,
@@ -3473,11 +3478,7 @@ impl ResidentSourceOwner {
                     Some(text) => attempt.user.text.as_deref() == Some(text),
                     // Only an acknowledged first heading can stand in for a
                     // question we never started typing. An uncertain edit cannot.
-                    None => {
-                        !opened.render_started
-                            && shown.typed
-                                == format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
-                    }
+                    None => !opened.render_started && shown.heading_only(),
                 }
             })
             .and_then(DisplayedReaderPrefix::saved_revision);
@@ -4598,6 +4599,23 @@ impl ResidentSourceOwner {
             .is_some_and(|shown| shown.editor_question);
         #[cfg(feature = "installed-resident-output")]
         let mut edit = match (&self.opened_output, output) {
+            (Some(page), ResidentOutputText::ReaderQuestion { .. })
+                if editor_available && append =>
+            {
+                // Prepare without waiting. The append check below must still
+                // witness this exact heading before the editor can insert.
+                let heading = page
+                    .prefix
+                    .as_ref()
+                    .filter(|shown| shown.heading_only())
+                    .context("Expected only the first Reader heading")?;
+                DisplayedReaderPrefix::question_edit(
+                    page.placement.target.page(),
+                    &heading.typed,
+                    "",
+                    output,
+                )
+            }
             (Some(page), ResidentOutputText::Plain(tail))
                 if (bound_answer || (failure_notice && editor_question))
                     && question_on_page.is_some()
@@ -4677,7 +4695,7 @@ impl ResidentSourceOwner {
                     }
                     return Err(super::resident_output::ReaderTextUnavailable.into());
                 }
-            } else if !backend.supports_page_text(output, new_page)? {
+            } else if !using_editor && !backend.supports_page_text(output, new_page)? {
                 #[cfg(not(feature = "installed-resident-output"))]
                 return Ok(Outcome::Unavailable);
                 #[cfg(feature = "installed-resident-output")]
@@ -5116,12 +5134,18 @@ impl DevelopmentTargetLease<'_> {
         insertion: &remarkable_open_sdk::native_adapter::TextInsertion,
     ) -> Result<()> {
         let question = matches!(self.reply_save, ReplySavePhase::Inactive)
-            && matches!(self.cursor, StockCursor::AfterHeading(_))
-            && self
-                .owner
-                .opened_output
-                .as_ref()
-                .is_some_and(|page| !page.initial_display && page.prefix.is_none());
+            && self.owner.opened_output.as_ref().is_some_and(|page| {
+                !page.initial_display
+                    && match (self.cursor, &page.prefix) {
+                        (StockCursor::AfterHeading(_), None) => true,
+                        (StockCursor::AfterOwnedPrefix, Some(shown)) => {
+                            shown.heading_only()
+                                && insertion.before == shown.typed
+                                && insertion.after.is_empty()
+                        }
+                        _ => false,
+                    }
+            });
         let reply = matches!(self.reply_save, ReplySavePhase::Typing)
             && matches!(self.cursor, StockCursor::AfterOwnedPrefix)
             && self
