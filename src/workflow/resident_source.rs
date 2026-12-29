@@ -487,6 +487,8 @@ fn tracks_first_notebook_output(binding: &crate::conversation::HistoricalPageAss
 #[cfg(feature = "installed-resident-output")]
 struct DisplayedReaderPrefix {
     question: Option<String>,
+    // A direct insertion does not position the keyboard for a later notice.
+    editor_question: bool,
     typed: String,
     // Confirm all staged text and the final answer against the original scene.
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
@@ -496,6 +498,36 @@ struct DisplayedReaderPrefix {
 
 #[cfg(feature = "installed-resident-output")]
 impl DisplayedReaderPrefix {
+    const EDIT_BYTES: usize = 60_000;
+
+    fn question_edit(
+        page: remarkable_open_sdk::PageKey,
+        heading: &str,
+        history: &str,
+        question: super::resident_output::ResidentOutputText<'_>,
+    ) -> Option<remarkable_open_sdk::native_adapter::TextInsertion> {
+        use super::resident_output::development::{
+            unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
+        };
+        let text = unified_stock_reader_text(false, question, |s| {
+            s.chars().count() <= KEYBOARD_MAX_CHARACTERS
+        });
+        // Choose typing before any edit if the next bounded reply might not fit.
+        if heading.len() + history.len() + text.len() + 4 * KEYBOARD_MAX_CHARACTERS
+            > Self::EDIT_BYTES
+            || text.chars().count() > KEYBOARD_MAX_CHARACTERS
+            || text.contains('\0')
+        {
+            return None;
+        }
+        Some(remarkable_open_sdk::native_adapter::TextInsertion {
+            page,
+            before: heading.to_owned(),
+            after: history.to_owned(),
+            text,
+        })
+    }
+
     /// The save watch verified exactly this addition to its original scene.
     /// The editor must still match both sides, including any older exchanges.
     fn answer_edit(
@@ -511,7 +543,9 @@ impl DisplayedReaderPrefix {
         let previous = self.watch.prior_transcript();
         // Above the SDK's full-span byte limit, retain the ordinary typing
         // path. This choice is final before any input is claimed.
-        if previous.as_ref().map_or(0, String::len) + self.typed.len() + text.len() > 60_000 {
+        if previous.as_ref().map_or(0, String::len) + self.typed.len() + text.len()
+            > Self::EDIT_BYTES
+        {
             return Ok(None);
         }
         let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
@@ -4532,14 +4566,24 @@ impl ResidentSourceOwner {
         };
         let mut verified_binding = None;
         #[cfg(feature = "installed-resident-output")]
-        let edit = match (&self.opened_output, output) {
+        let editor_available = self.opened_output.as_ref().is_some_and(|page| {
+            self.installed_output_selected()
+                && page.association.receipt().source.evidence_procedure
+                    == super::resident_output::development::UNIFIED_BINDING_PROCEDURE
+                && backend.supports_local_insertion(&page.placement.runtime)
+        });
+        #[cfg(feature = "installed-resident-output")]
+        let editor_question = self
+            .opened_output
+            .as_ref()
+            .and_then(|page| page.prefix.as_ref())
+            .is_some_and(|shown| shown.editor_question);
+        #[cfg(feature = "installed-resident-output")]
+        let mut edit = match (&self.opened_output, output) {
             (Some(page), ResidentOutputText::Plain(tail))
-                if bound_answer
+                if (bound_answer || (failure_notice && editor_question))
                     && question_on_page.is_some()
-                    && self.installed_output_selected()
-                    && page.association.receipt().source.evidence_procedure
-                        == super::resident_output::development::UNIFIED_BINDING_PROCEDURE
-                    && backend.supports_answer_insertion(&page.placement.runtime) =>
+                    && editor_available =>
             {
                 page.prefix
                     .as_ref()
@@ -4550,6 +4594,11 @@ impl ResidentSourceOwner {
         };
         #[cfg(feature = "installed-resident-output")]
         let using_editor = edit.is_some();
+        #[cfg(feature = "installed-resident-output")]
+        ensure!(
+            !editor_question || using_editor,
+            "Reader question has no keyboard continuation"
+        );
         #[cfg(not(feature = "installed-resident-output"))]
         let using_editor = false;
         let PlacedOutput {
@@ -4815,8 +4864,7 @@ impl ResidentSourceOwner {
             None
         };
         #[cfg(feature = "installed-resident-output")]
-        // A swipe can leave the caret anywhere in an earlier conversation.
-        // Position once, then continue at the end of our own verified text.
+        // Keep the same save watch and prewrite check for both input methods.
         let cursor = if append {
             StockCursor::AfterOwnedPrefix
         } else if let Some(previous) = watch
@@ -4825,7 +4873,13 @@ impl ResidentSourceOwner {
             .and_then(|watch| watch.prior_transcript())
         {
             let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
-            ensure!(previous.starts_with(&heading), "Reader heading changed");
+            let history = previous
+                .strip_prefix(&heading)
+                .context("Reader heading changed")?;
+            if showing_question && editor_available {
+                edit =
+                    DisplayedReaderPrefix::question_edit(target.page(), &heading, history, output);
+            }
             StockCursor::AfterHeading(heading.chars().count())
         } else {
             StockCursor::Body
@@ -4879,9 +4933,11 @@ impl ResidentSourceOwner {
         };
         let render_started = Instant::now();
         #[cfg(feature = "installed-resident-output")]
+        let inserted_question = showing_question && edit.is_some();
+        #[cfg(feature = "installed-resident-output")]
         let _typed = if let Some(edit) = edit {
             let inserted = edit.text.clone();
-            renderer.insert_answer(conversation, edit, &mut lease)?;
+            renderer.insert_local_text(conversation, edit, &mut lease)?;
             Some(inserted)
         } else {
             renderer.render_output(output, &mut lease)?
@@ -4923,6 +4979,7 @@ impl ResidentSourceOwner {
             };
             opened.prefix = Some(DisplayedReaderPrefix {
                 question,
+                editor_question: inserted_question,
                 typed,
                 watch,
                 prewrite: Ok(None),
@@ -5007,16 +5064,23 @@ pub struct DevelopmentTargetLease<'a> {
 }
 impl DevelopmentTargetLease<'_> {
     #[cfg(feature = "installed-resident-output")]
-    pub(in crate::workflow) fn insert_local_answer(
+    pub(in crate::workflow) fn insert_local_text(
         &mut self,
         conversation: crate::storage::Uuid,
         insertion: remarkable_open_sdk::native_adapter::TextInsertion,
     ) -> Result<()> {
+        let question = matches!(self.reply_save, ReplySavePhase::Inactive)
+            && matches!(self.cursor, StockCursor::AfterHeading(_))
+            && self
+                .owner
+                .opened_output
+                .as_ref()
+                .is_some_and(|page| !page.initial_display && page.prefix.is_none());
+        let reply = matches!(self.reply_save, ReplySavePhase::Typing)
+            && self.owner.displayed_reader_question().is_some();
         ensure!(
-            !self.selected_target
-                && matches!(self.reply_save, ReplySavePhase::Typing)
-                && self.owner.displayed_reader_question().is_some(),
-            "Local Reader insertion needs the original question"
+            !self.selected_target && (question || reply),
+            "Local Reader insertion needs a bound question or reply"
         );
         self.observe_render_target()?;
         self.insert_editor_text(conversation, insertion)
@@ -8442,7 +8506,7 @@ pub(crate) mod tests {
             Ok(!self.refuse_new_reader_text)
         }
         #[cfg(feature = "installed-resident-output")]
-        fn supports_answer_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
+        fn supports_local_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
             self.editor_answer
         }
         #[cfg(feature = "installed-resident-output")]

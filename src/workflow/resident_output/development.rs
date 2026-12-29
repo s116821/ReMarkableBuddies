@@ -1780,7 +1780,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn supports_answer_insertion(&self, runtime: &RuntimeIdentity) -> bool {
+    fn supports_local_insertion(&self, runtime: &RuntimeIdentity) -> bool {
         matches!(self.pin.as_ref(), OutputPin::Installed(pin) if pin.admits(runtime))
             && crate::workflow::resident_source::editor::matches_preview(runtime)
     }
@@ -2610,7 +2610,7 @@ pub(in crate::workflow) fn fits_test_bound_keyboard(
 
 impl ResidentRenderer for Renderer {
     #[cfg(feature = "installed-resident-output")]
-    fn insert_answer(
+    fn insert_local_text(
         &mut self,
         conversation: Uuid,
         edit: remarkable_open_sdk::native_adapter::TextInsertion,
@@ -2619,9 +2619,9 @@ impl ResidentRenderer for Renderer {
         self.pin.current()?;
         ensure!(
             !self.new && self.display == DisplayFormat::Unified,
-            "Expected a saved Buddy question"
+            "Expected an existing Buddy conversation"
         );
-        lease.insert_local_answer(conversation, edit)
+        lease.insert_local_text(conversation, edit)
     }
 
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {

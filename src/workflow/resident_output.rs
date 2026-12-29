@@ -462,7 +462,7 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn supports_answer_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
+    fn supports_local_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
         false
     }
 
@@ -647,7 +647,7 @@ pub trait ResidentRenderer {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()>;
 
     #[cfg(feature = "installed-resident-output")]
-    fn insert_answer(
+    fn insert_local_text(
         &mut self,
         _conversation: Uuid,
         _edit: remarkable_open_sdk::native_adapter::TextInsertion,
