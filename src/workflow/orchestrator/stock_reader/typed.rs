@@ -1466,9 +1466,8 @@ pub(super) fn typed_insertion(
     text: String,
 ) -> Option<TextInsertion> {
     let before = format!("{header}\n\n{prefix}");
-    if text.contains('\0')
-        || text.chars().count() > KEYBOARD_MAX_CHARACTERS
-        || before.len() + text.len() + history.len() > crate::workflow::resident_source::EDIT_BYTES
+    if (prefix.is_empty() && text.chars().count() > KEYBOARD_MAX_CHARACTERS)
+        || !crate::workflow::resident_source::reader_edit_fits(&before, &text, history)
     {
         return None;
     }

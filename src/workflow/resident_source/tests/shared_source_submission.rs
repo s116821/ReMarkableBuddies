@@ -2321,6 +2321,14 @@ struct PageFirstModel {
 const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
 const IN_FLIGHT_WRITER_EDIT: &str = "Use a different style.";
 
+// A short response can exceed the keyboard limit after attribution.
+fn cited_math_answer() -> String {
+    format!(
+        "24 ÷ 6 = 4\n\nReferences:\nhttps://example.invalid/{}",
+        "source/".repeat(70)
+    )
+}
+
 fn oversized_reader_answer() -> String {
     format!(
         "{}The final answer is four.",
@@ -3334,7 +3342,10 @@ impl ResidentRenderer for SavedSceneOutput {
             assert!(edit.after.is_empty());
             assert_eq!(
                 edit.text,
-                format!("About: 24 / 6\nQ: {QUESTION}\n\nA: 24 ÷ 6 = 4\n")
+                format!(
+                    "About: 24 / 6\nQ: {QUESTION}\n\nA: {}\n",
+                    cited_math_answer()
+                )
             );
         } else {
             assert!(edit.before.ends_with(&format!("Q: {QUESTION}\n")));
@@ -4929,7 +4940,11 @@ fn check_ordinary_submissions(
             title_save,
             Some(TitleSave::BeforeAnswer | TitleSave::DuringAnswer)
         );
-        let short_answer = if math_answer { "24 ÷ 6 = 4" } else { "Four." };
+        let expected_answer = if math_answer {
+            cited_math_answer()
+        } else {
+            "Four.".to_owned()
+        };
         let mut backend = RecognitionProbe {
             conversation: was_classified.clone(),
             confirmed_source: true,
@@ -5090,7 +5105,7 @@ fn check_ordinary_submissions(
             first: true,
             answer: long_answer
                 .clone()
-                .unwrap_or_else(|| short_answer.to_owned()),
+                .unwrap_or_else(|| expected_answer.clone()),
             legacy_answer_binding,
             refuse_at,
             submit_during_answer,
@@ -5383,7 +5398,7 @@ fn check_ordinary_submissions(
                     }
                     assert_eq!(
                         writes.concat(),
-                        format!("{heading}About: 24 / 6\nQ: {QUESTION}\n\nA: {short_answer}\n")
+                        format!("{heading}About: 24 / 6\nQ: {QUESTION}\n\nA: {expected_answer}\n")
                     );
                     scene.borrow_mut().push(writes.concat());
                     let mut workflow = service.into_workflow();
@@ -5393,7 +5408,7 @@ fn check_ordinary_submissions(
                         .unwrap()
                         .progress_idle(workflow.service_health.as_mut().unwrap())?;
                     assert!(ledger.inspect(attempt.conversation, false)?.iter().any(|record| {
-                        matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some(short_answer)
+                        matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some(expected_answer.as_str())
                             && turn.outcome == Outcome::Completed && turn.completion.is_some())
                     }));
                     drop(workflow);
@@ -5428,7 +5443,7 @@ fn check_ordinary_submissions(
                     assert_eq!(returned.answer, "Four.");
                     assert_eq!(returned.installed_about.as_deref(), Some("About: 24 / 6"));
                     // A lost acknowledgment after dispatch cannot repeat this edit.
-                    let uncertain = ledger.try_write_reader_return(returned, |start| {
+                    let uncertain = ledger.try_write_reader_return(returned, false, |start| {
                         start()?;
                         anyhow::bail!("fixture lost editor acknowledgment")
                     });

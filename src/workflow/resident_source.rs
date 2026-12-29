@@ -499,6 +499,19 @@ struct DisplayedReaderPrefix {
 #[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) const EDIT_BYTES: usize = 60_000;
 
+/// Reader prepends at the empty input boundary. Count the whole exchange
+/// (including any staged About line and question) so Undo can remove it in
+/// one SDK edit. Only keyboard output is limited by the number of key events.
+#[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) fn reader_edit_fits(before: &str, text: &str, after: &str) -> bool {
+    let Some((_, staged)) = before.split_once("\n\n") else {
+        return false;
+    };
+    !text.contains('\0')
+        && staged.len() + text.len() <= 16_384
+        && before.len() + text.len() + after.len() <= EDIT_BYTES
+}
+
 #[cfg(feature = "installed-resident-output")]
 impl DisplayedReaderPrefix {
     fn heading_only(&self) -> bool {
@@ -518,7 +531,7 @@ impl DisplayedReaderPrefix {
         let text = unified_stock_reader_text(false, question, |s| {
             s.chars().count() <= KEYBOARD_MAX_CHARACTERS
         });
-        // Choose typing before any edit if the next bounded reply might not fit.
+        // Keep room for a short reply. A longer answer is checked once known.
         if heading.len() + history.len() + text.len() + 4 * KEYBOARD_MAX_CHARACTERS > EDIT_BYTES
             || text.chars().count() > KEYBOARD_MAX_CHARACTERS
             || text.contains('\0')
@@ -540,17 +553,7 @@ impl DisplayedReaderPrefix {
         page: remarkable_open_sdk::PageKey,
         text: &str,
     ) -> Result<Option<remarkable_open_sdk::native_adapter::TextInsertion>> {
-        ensure!(
-            text.chars().count() <= super::resident_output::development::KEYBOARD_MAX_CHARACTERS
-                && !text.contains('\0'),
-            super::resident_output::ReaderTextUnavailable
-        );
         let previous = self.watch.prior_transcript();
-        // Above the SDK's full-span byte limit, retain the ordinary typing
-        // path. This choice is final before any input is claimed.
-        if previous.as_ref().map_or(0, String::len) + self.typed.len() + text.len() > EDIT_BYTES {
-            return Ok(None);
-        }
         let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
         let (before, after) = match previous {
             Some(previous) => {
@@ -564,6 +567,16 @@ impl DisplayedReaderPrefix {
                 (self.typed.clone(), String::new())
             }
         };
+        if !reader_edit_fits(&before, text, &after) {
+            // A directly inserted question leaves no known keyboard caret.
+            // Report a definite pre-write refusal so the saved-answer notice
+            // can use the same verified editor boundary.
+            ensure!(
+                !self.editor_question,
+                super::resident_output::ReaderTextUnavailable
+            );
+            return Ok(None);
+        }
         Ok(Some(remarkable_open_sdk::native_adapter::TextInsertion {
             page,
             before,
@@ -4664,16 +4677,13 @@ impl ResidentSourceOwner {
             (Some(page), ResidentOutputText::Reader { .. }) if editor_available && append => {
                 // The title saved while the model was answering. Insert the
                 // whole exchange below it without requiring keyboard mappings.
-                use super::resident_output::development::{
-                    unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
-                };
-                let combined = unified_stock_reader_text(false, output, |s| {
-                    s.chars().count() <= KEYBOARD_MAX_CHARACTERS
-                });
-                page.prefix
-                    .as_ref()
-                    .context("Reader title prefix absent")?
-                    .answer_edit(page.placement.target.page(), &combined)?
+                let prefix = page.prefix.as_ref().context("Reader title prefix absent")?;
+                let combined = super::resident_output::development::unified_stock_reader_text(
+                    false,
+                    output,
+                    |s| reader_edit_fits(&prefix.typed, s, ""),
+                );
+                prefix.answer_edit(page.placement.target.page(), &combined)?
             }
             _ => None,
         };

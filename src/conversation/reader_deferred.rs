@@ -259,20 +259,12 @@ impl Ledger {
         notice: bool,
         write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<ReaderReadback> {
-        self.write_reader_return_with(reply, notice, |start| write(start).map(|()| true))
+        self.try_write_reader_return(reply, notice, |start| write(start).map(|()| true))
     }
 
     /// A confirmed refusal can release the claim after dispatch. Any other
     /// error after starting leaves the edit uncertain and the claim in place.
     pub(crate) fn try_write_reader_return(
-        &self,
-        reply: UnwrittenReaderReply,
-        write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<bool>,
-    ) -> Result<ReaderReadback> {
-        self.write_reader_return_with(reply, false, write)
-    }
-
-    fn write_reader_return_with(
         &self,
         reply: UnwrittenReaderReply,
         notice: bool,
@@ -910,7 +902,7 @@ mod tests {
                     .context("saved answer absent after restart")?;
                 let reply = if installed {
                     let error = ledger
-                        .try_write_reader_return(reply, |start| {
+                        .try_write_reader_return(reply, false, |start| {
                             start()?;
                             Ok(false)
                         })
