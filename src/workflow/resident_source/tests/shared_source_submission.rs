@@ -3265,8 +3265,32 @@ pub(super) struct SavedSceneOutput {
     pub(super) edit_at_release: bool,
 }
 
+impl SavedSceneOutput {
+    fn check_question(&self, question: &str) -> Result<()> {
+        let records = self.ledger.inspect(self.conversation, false)?;
+        let request = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.role == Role::User && turn.mode == Mode::Reader => {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .max_by_key(|turn| turn.sequence)
+            .context("verified Reader question missing")?;
+        assert_eq!(request.outcome, Outcome::Interpreted);
+        assert_eq!(request.text.as_deref(), Some(question));
+        assert_ne!(
+            crate::conversation::evidence::LAST_CONTEXT_REQUEST.get(),
+            Some(request.id),
+            "show the saved question before preparing the answer context"
+        );
+        Ok(())
+    }
+}
+
 impl ResidentRenderer for SavedSceneOutput {
-    fn insert_answer(
+    fn insert_local_text(
         &mut self,
         conversation: ConversationId,
         edit: remarkable_open_sdk::native_adapter::TextInsertion,
@@ -3275,11 +3299,33 @@ impl ResidentRenderer for SavedSceneOutput {
         assert_eq!(conversation, self.conversation);
         assert_eq!(edit.page, self.output.target);
         let scene = self.editor_scene.as_ref().unwrap().borrow();
-        let saved = scene.last().context("question was not saved")?;
-        assert_eq!(format!("{}{}", edit.before, edit.after), *saved);
+        let saved = scene
+            .last()
+            .context("expected a saved conversation")?
+            .clone();
+        drop(scene);
+        if matches!(lease.cursor, StockCursor::AfterHeading(_)) {
+            assert!(
+                self.output.text.borrow().is_empty(),
+                "question inserted twice"
+            );
+            assert_eq!(edit.before, "ReMarkableBuddies\n\n");
+            assert!(edit.after.starts_with("Q: Earlier question\n"));
+            assert_eq!(edit.text, format!("About: 24 / 6\nQ: {QUESTION}\n"));
+            self.check_question(QUESTION)?;
+            self.render(&edit.text, lease)?;
+            assert_eq!(format!("{}{}", edit.before, edit.after), saved);
+            if let Some(scene) = &self.question_scene {
+                // A setup failure can precede the first model callback.
+                scene
+                    .borrow_mut()
+                    .push(format!("{}{}{}", edit.before, edit.text, edit.after));
+            }
+            return Ok(());
+        }
         assert!(edit.before.ends_with(&format!("Q: {QUESTION}\n")));
         assert!(edit.text.starts_with("\nA: "));
-        drop(scene);
+        assert_eq!(format!("{}{}", edit.before, edit.after), saved);
         self.render(&edit.text, lease)?;
         ensure!(
             !self.fail_after_answer_input,
@@ -3311,6 +3357,10 @@ impl ResidentRenderer for SavedSceneOutput {
                 && matches!(text, ResidentOutputText::ReaderQuestion { .. })
             {
                 assert!(
+                    self.editor_scene.is_none(),
+                    "reused question fell back to typing"
+                );
+                assert!(
                     matches!(lease.cursor, StockCursor::AfterHeading(steps)
                         if steps == "ReMarkableBuddies\n\n".chars().count()),
                     "a reused question must start between the input line and older exchanges"
@@ -3318,24 +3368,7 @@ impl ResidentRenderer for SavedSceneOutput {
             }
         }
         if let ResidentOutputText::ReaderQuestion { question, .. } = text {
-            let records = self.ledger.inspect(self.conversation, false)?;
-            let request = records
-                .iter()
-                .filter_map(|record| match record {
-                    Record::Turn(turn) if turn.role == Role::User && turn.mode == Mode::Reader => {
-                        Some(turn)
-                    }
-                    _ => None,
-                })
-                .max_by_key(|turn| turn.sequence)
-                .context("verified Reader question missing")?;
-            assert_eq!(request.outcome, Outcome::Interpreted);
-            assert_eq!(request.text.as_deref(), Some(question));
-            assert_ne!(
-                crate::conversation::evidence::LAST_CONTEXT_REQUEST.get(),
-                Some(request.id),
-                "show the saved question before preparing the answer context"
-            );
+            self.check_question(question)?;
         }
         let typed = crate::workflow::resident_output::development::test_keyboard_text(
             text,
@@ -4929,7 +4962,7 @@ fn check_ordinary_submissions(
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
             editor_answer: title_save == Some(TitleSave::BeforeAnswer)
-                || (reuse && saved_readback == Some(SavedReadback::Exact))
+                || (reuse && (saved_readback == Some(SavedReadback::Exact) || missing_key))
                 || uncertain_answer,
             reader_switch: (leave_after_title
                 || notice_readback
