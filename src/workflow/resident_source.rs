@@ -4607,6 +4607,20 @@ impl ResidentSourceOwner {
                     .context("Reader question prefix absent")?
                     .answer_edit(page.placement.target.page(), tail)?
             }
+            (Some(page), ResidentOutputText::Reader { .. }) if editor_available && append => {
+                // The title saved while the model was answering. Insert the
+                // whole exchange below it without requiring keyboard mappings.
+                use super::resident_output::development::{
+                    unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
+                };
+                let combined = unified_stock_reader_text(false, output, |s| {
+                    s.chars().count() <= KEYBOARD_MAX_CHARACTERS
+                });
+                page.prefix
+                    .as_ref()
+                    .context("Reader title prefix absent")?
+                    .answer_edit(page.placement.target.page(), &combined)?
+            }
             _ => None,
         };
         #[cfg(feature = "installed-resident-output")]
@@ -4618,6 +4632,8 @@ impl ResidentSourceOwner {
         );
         #[cfg(not(feature = "installed-resident-output"))]
         let using_editor = false;
+        #[cfg(feature = "installed-resident-output")]
+        let mut question_needs_editor = false;
         let PlacedOutput {
             target,
             runtime,
@@ -4661,7 +4677,16 @@ impl ResidentSourceOwner {
                     return Err(super::resident_output::ReaderTextUnavailable.into());
                 }
             } else if !backend.supports_page_text(output, new_page)? {
+                #[cfg(not(feature = "installed-resident-output"))]
                 return Ok(Outcome::Unavailable);
+                #[cfg(feature = "installed-resident-output")]
+                {
+                    if !showing_question || !editor_available || append || new_page {
+                        return Ok(Outcome::Unavailable);
+                    }
+                    // The reused scene below decides whether direct input fits.
+                    question_needs_editor = true;
+                }
             }
             placement
         } else {
@@ -4902,6 +4927,10 @@ impl ResidentSourceOwner {
             StockCursor::Body
         };
         #[cfg(feature = "installed-resident-output")]
+        if question_needs_editor && edit.is_none() {
+            return Ok(Outcome::Unavailable);
+        }
+        #[cfg(feature = "installed-resident-output")]
         let verify_scene = (reopened && !append && !initial_display)
             || matches!(cursor, StockCursor::AfterHeading(_));
         #[cfg(feature = "installed-resident-output")]
@@ -5081,10 +5110,9 @@ pub struct DevelopmentTargetLease<'a> {
 }
 impl DevelopmentTargetLease<'_> {
     #[cfg(feature = "installed-resident-output")]
-    pub(in crate::workflow) fn insert_local_text(
-        &mut self,
-        conversation: crate::storage::Uuid,
-        insertion: remarkable_open_sdk::native_adapter::TextInsertion,
+    fn check_local_insertion(
+        &self,
+        insertion: &remarkable_open_sdk::native_adapter::TextInsertion,
     ) -> Result<()> {
         let question = matches!(self.reply_save, ReplySavePhase::Inactive)
             && matches!(self.cursor, StockCursor::AfterHeading(_))
@@ -5094,11 +5122,30 @@ impl DevelopmentTargetLease<'_> {
                 .as_ref()
                 .is_some_and(|page| !page.initial_display && page.prefix.is_none());
         let reply = matches!(self.reply_save, ReplySavePhase::Typing)
-            && self.owner.displayed_reader_question().is_some();
+            && matches!(self.cursor, StockCursor::AfterOwnedPrefix)
+            && self
+                .owner
+                .opened_output
+                .as_ref()
+                .and_then(|page| page.prefix.as_ref())
+                .is_some_and(|shown| {
+                    shown.question.is_some()
+                        || (insertion.before == shown.typed && insertion.after.is_empty())
+                });
         ensure!(
             !self.selected_target && (question || reply),
             "Local Reader insertion needs a bound question or reply"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn insert_local_text(
+        &mut self,
+        conversation: crate::storage::Uuid,
+        insertion: remarkable_open_sdk::native_adapter::TextInsertion,
+    ) -> Result<()> {
+        self.check_local_insertion(&insertion)?;
         self.observe_render_target()?;
         self.insert_editor_text(conversation, insertion)
     }
@@ -8534,7 +8581,7 @@ pub(crate) mod tests {
             }
             #[cfg(feature = "installed-resident-output")]
             if self.early_source.is_some() {
-                return Ok(true);
+                return Ok(!self.refuse_new_reader_text);
             }
             assert!(
                 new_page
