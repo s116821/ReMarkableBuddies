@@ -1204,6 +1204,10 @@ impl Workflow {
             return Ok(());
         };
         let (policy, _) = selected.first_output_admission()?;
+        if active.answer.is_some() && owner.editor.subscription.is_none() {
+            // Generation may consume an existing Return, never start a new wait.
+            return Ok(());
+        }
         if owner.editor.subscription.is_none() && owner.editor.baseline.is_none() {
             let Some(baseline) = save.baseline.take() else {
                 return Ok(());
