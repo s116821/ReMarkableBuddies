@@ -20,7 +20,16 @@ const TRANSCRIBED: &str = "Divide 24 by 6.";
 const OCR: &str = r#"{"pages":[{"page":1,"status":"transcribed","text":"Divide 24 by 6."}]}"#;
 const REVISE: &str = "Shorten that note";
 const ASK: &str = "What operation did you use?";
-const DRAFT: &str = "# Division\n\nTwenty-four divided by six is four.";
+const DRAFT: &str = concat!(
+    "# Division\n\n",
+    "Twenty-four divided by six is four. Split 24 counters into six equal groups. Give each ",
+    "group one counter per round. After the first round there are 18 left. After the second ",
+    "there are 12 left. After the third there are six left. In the fourth round each group ",
+    "gets one more and there are none left. Each group now has four counters. To check, ",
+    "count the six groups of four. Their total is 24. In symbols, 24 ÷ 6 = 4 and 6 × 4 = ",
+    "24. If one counter were left over, it would mean the groups did not account for every ",
+    "counter. Here the remainder is zero.",
+);
 const SHORT: &str = "# Division\n\n24 / 6 = 4";
 
 #[derive(Default)]
@@ -258,6 +267,7 @@ pub(super) fn exercise(
     let mut revision = None;
     let mut marked_source = None;
     let first = if marked { MARKED } else { GENERATE };
+    let mut history = String::from("About: arithmetic\nQ: 24 / 6\n\nA: 4\n");
     for (index, (text, markdown)) in [(first, DRAFT), (REVISE, SHORT)].into_iter().enumerate() {
         let (policy, token) = open()?;
         let binding = bound(&token)?;
@@ -288,12 +298,12 @@ pub(super) fn exercise(
                 .context("cleared revision missing")?,
             &observed,
         )?;
-        let draft = SharedStockReader::check_typed_note(
+        let (draft, saved_revision) = SharedStockReader::check_typed_note(
             reader,
             policy,
             binding,
             submitted,
-            &proof,
+            (&proof, &opened, &mut history),
             &mut model,
             revision.is_some(),
         )?;
@@ -305,7 +315,7 @@ pub(super) fn exercise(
         assert_eq!(draft.written.text.as_deref(), Some(expected.as_str()));
         assert_eq!(draft.written.sequence, sequence + 1);
         revision = Some(draft.turn.revision_id);
-        observed.content_revision = Some(digest(expected.as_bytes()));
+        observed.content_revision = Some(saved_revision);
         let current = reader
             .writer_store()
             .selected_snapshot(reader.scope(), MAX_ITEMS)?
