@@ -2500,21 +2500,25 @@ fn read_search(stream: &mut TcpStream) -> Value {
 }
 
 type ActiveSocket = Arc<Mutex<Option<TcpStream>>>;
-struct HeldSearchObservation {
-    request: Value,
+pub(super) struct HeldSearchObservation {
+    pub(super) request: Value,
     request_at: Instant,
     partial_body_at: Option<Instant>,
-    closed_at: Instant,
+    pub(super) closed_at: Instant,
 }
-struct HeldSearchPeer {
-    endpoint: String,
+pub(super) struct HeldSearchPeer {
+    pub(super) endpoint: String,
     stop: Arc<AtomicBool>,
     active: ActiveSocket,
     done: mpsc::Receiver<Result<HeldSearchObservation>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl HeldSearchPeer {
-    fn new(events: Events, partial_body: bool, change: Option<Box<dyn FnOnce() + Send>>) -> Self {
+    pub(super) fn new(
+        events: Events,
+        partial_body: bool,
+        change: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
@@ -2553,7 +2557,7 @@ impl HeldSearchPeer {
         }
         Ok(())
     }
-    fn finish(&mut self) -> Result<HeldSearchObservation> {
+    pub(super) fn finish(&mut self) -> Result<HeldSearchObservation> {
         // Success must arrive before forced cleanup. A socket closed by Drop
         // must never count as evidence that the owned client canceled itself.
         let observation = self
