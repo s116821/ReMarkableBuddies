@@ -462,7 +462,7 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn supports_local_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
+    fn supports_reader_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
         false
     }
 
@@ -663,6 +663,13 @@ pub trait ResidentRenderer {
         _lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
         anyhow::bail!("first heading continuation unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    /// None keeps keyboard preflight. An editor insertion has no known caret
+    /// for a second output method, even when its remaining space is too small.
+    fn editor_tail_fits(&self, _text: &str) -> Option<bool> {
+        None
     }
 
     #[cfg(feature = "installed-resident-output")]

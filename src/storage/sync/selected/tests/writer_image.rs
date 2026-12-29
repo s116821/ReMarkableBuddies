@@ -2695,7 +2695,7 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
     assert_eq!(*question, editor.user());
     assert_eq!(answer.exchange, question.exchange);
     assert_eq!(answer.outcome, crate::conversation::Outcome::Completed);
-    assert_eq!(answer.text.as_deref(), Some("4"));
+    assert_eq!(answer.text.as_deref(), Some("2 × 2 = 4"));
     let shown = &answer
         .completion
         .as_ref()
