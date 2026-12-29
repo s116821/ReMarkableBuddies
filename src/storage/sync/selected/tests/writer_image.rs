@@ -4913,6 +4913,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         Oversized,
         UnclearReading,
         Superseded,
+        SupersededAfterGeneration,
         SupersededDuringLookup,
     }
 
@@ -4970,7 +4971,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                     )
                     .expect("Submit during the shared handwritten answer");
                     progress()?;
-                    return Ok("4".into());
+                    return Ok("late answer".into());
                 }
                 match self.failure {
                     Failure::NoSelection => {
@@ -5021,6 +5022,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (2, false, false, Failure::Provider, false),
         (2, true, false, Failure::Provider, false),
         (2, false, false, Failure::Superseded, false),
+        (2, false, false, Failure::SupersededAfterGeneration, false),
         (2, false, false, Failure::SupersededDuringLookup, false),
         (2, false, true, Failure::Provider, false),
         (1, false, false, Failure::Local, false),
@@ -5054,7 +5056,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
     ] {
         let missed_selection = failure == Failure::NoSelection;
         let during_lookup = failure == Failure::SupersededDuringLookup;
-        let superseded = during_lookup || failure == Failure::Superseded;
+        let after_generation = failure == Failure::SupersededAfterGeneration;
+        let superseded = during_lookup || after_generation || failure == Failure::Superseded;
         let expect_notice = !edit_prefix && !depart_during_question && !superseded;
         let SharedReaderFixture {
             store,
@@ -5126,7 +5129,15 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             Box::new(move |target: Uuid, saved: &str| {
                 let (policy, token) =
                     reopen(&reader).context("reopen shared Reader preferences")?;
-                submit_during_handwritten_answer(&reader, &policy, &token, document, target, saved)
+                submit_during_handwritten_answer(
+                    &reader,
+                    &policy,
+                    &token,
+                    document,
+                    target,
+                    saved,
+                    after_generation,
+                )
             }) as SubmitFollowup
         });
         let lookup = during_lookup.then(|| {
@@ -5204,7 +5215,6 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         });
         assert_eq!(marks.count(), usize::from(fail_at > 1));
         if superseded {
-            let expected = ["24 / 6", EARLY_CLARIFICATION];
             let turns: Vec<_> = records
                 .iter()
                 .filter_map(|record| match record {
@@ -5212,8 +5222,23 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                     _ => None,
                 })
                 .collect();
-            assert_eq!(turns.len(), expected.len(), "{result:?}");
-            for (turn, text) in turns.iter().zip(expected) {
+            let (question, followup, expected) = if after_generation {
+                let [question, answer, followup] = turns.as_slice() else {
+                    panic!("expected only the original exchange and queued Submit: {result:?}");
+                };
+                assert_eq!(answer.exchange, question.exchange);
+                assert_eq!(answer.role, Role::Assistant);
+                assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+                assert_eq!(answer.outcome, Outcome::Generated);
+                assert!(answer.completion.is_none());
+                (question, followup, "double that")
+            } else {
+                let [question, followup] = turns.as_slice() else {
+                    panic!("expected only the original question and clarification: {result:?}");
+                };
+                (question, followup, EARLY_CLARIFICATION)
+            };
+            for (turn, text) in [(question, "24 / 6"), (followup, expected)] {
                 assert_eq!(turn.role, Role::User, "{result:?}");
                 assert_eq!(turn.outcome, Outcome::Interpreted, "{result:?}");
                 assert_eq!(turn.text.as_deref(), Some(text), "{result:?}");
@@ -5316,7 +5341,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 AttemptReason::NoSelection,
                 "No usable source selection was found.",
             ),
-            Failure::Superseded | Failure::SupersededDuringLookup => {
+            Failure::Superseded
+            | Failure::SupersededAfterGeneration
+            | Failure::SupersededDuringLookup => {
                 unreachable!("superseded answer was checked above")
             }
             Failure::Local
@@ -5414,6 +5441,7 @@ fn submit_during_handwritten_answer(
     document: Uuid,
     page: Uuid,
     text: &str,
+    after_generation: bool,
 ) -> Result<()> {
     use crate::conversation::{
         selected_reader_output::first_reader_scene_operation,
@@ -5421,7 +5449,8 @@ fn submit_during_handwritten_answer(
             submit_handwritten_successor, LiveHandwrittenQuestion, INSTALLED_SAVED_DRAFT,
         },
         Ledger, Mode, Outcome, Record, Role, SelectedBindingInspection, SelectedDomainProjection,
-        SourceObservation, Turn,
+        SelectedReaderPublication, SelectedReaderText, SelectedReaderWrite, SourceObservation,
+        Turn,
     };
 
     let store = reader.writer_store();
@@ -5474,14 +5503,65 @@ fn submit_during_handwritten_answer(
         evidence_procedure: INSTALLED_SAVED_DRAFT.into(),
         ..saved.clone()
     };
-    let submit = |text: &str,
-                  observation: &SourceObservation,
-                  interpreted: &crate::storage::selection::SelectionToken| {
-        let exchange = Uuid::new_v4();
+    // Publish through the Reader store while the editor still shows only the
+    // saved question. The listener's opening, claim and root stay unchanged.
+    let (current, generated);
+    let (binding, answer, followup) = if after_generation {
+        let mut reads = policy.reads(ReaderPhase::Result)?;
+        let SelectedReaderPublication::Published {
+            publication,
+            acknowledgment,
+        } = reader.publish_resident_reader_text_joined(
+            claim,
+            SelectedReaderWrite {
+                operation: Uuid::new_v4(),
+                root: root.clone(),
+                user: user.clone(),
+                updated_ms: question.updated_ms,
+                text: "About: arithmetic\n4".into(),
+                kind: SelectedReaderText::Generate {
+                    assistant: Uuid::new_v4(),
+                },
+            },
+            &policy.gates(),
+            &mut reads,
+            |store, reads| policy.verify_locked(store, reader, claim, reads),
+        )?
+        else {
+            anyhow::bail!("expected a newly generated handwritten answer");
+        };
+        let SelectedBindingInspection::HistoricalCandidate(candidate) =
+            reader.inspect_buddy_binding(&publication.token, conversation, document, page)?
+        else {
+            anyhow::bail!("missing handwritten binding at generation");
+        };
+        current = candidate;
+        generated = acknowledgment;
+        (
+            &current,
+            Some((current.selection(), generated.as_ref())),
+            "double that",
+        )
+    } else {
+        (&opening, None, EARLY_CLARIFICATION)
+    };
+    let active = LiveHandwrittenQuestion {
+        deadline: policy.deadline(),
+        root: &root,
+        user: &user,
+        interpreted: &interpreted,
+        claim,
+        answer,
+        opening: &opening,
+        reused: false,
+        saved: &saved,
+    };
+    let exchange = Uuid::new_v4();
+    let submit = |text: &str, observation: &SourceObservation, active| {
         submit_handwritten_successor(
             reader,
             policy,
-            &opening,
+            binding,
             observation,
             Turn {
                 id: writer::stage(exchange, "composer-user"),
@@ -5499,31 +5579,40 @@ fn submit_during_handwritten_answer(
                 completion: None,
             },
             text,
-            LiveHandwrittenQuestion {
-                deadline: policy.deadline(),
-                root: &root,
-                user: &user,
-                interpreted,
-                claim,
-                opening: &opening,
-                reused: false,
-                saved: &saved,
-            },
+            active,
         )
     };
-    assert!(submit("save that note", &observed, &interpreted).is_err());
+    assert!(submit("save that note", &observed, active).is_err());
     observed.visit = "stale-fixture-visit".into();
-    assert!(submit(EARLY_CLARIFICATION, &observed, &interpreted).is_err());
+    assert!(submit(followup, &observed, active).is_err());
     observed.visit.clone_from(&saved.visit);
     // The display claim cannot stand in for its predecessor.
-    assert!(submit(EARLY_CLARIFICATION, &observed, claim).is_err());
-    let submitted =
-        submit(EARLY_CLARIFICATION, &observed, &interpreted).context("retain the clarification")?;
-    assert_eq!(submitted.user().text.as_deref(), Some(EARLY_CLARIFICATION));
+    let wrong_predecessor = LiveHandwrittenQuestion {
+        interpreted: claim,
+        ..active
+    };
+    assert!(submit(followup, &observed, wrong_predecessor).is_err());
+    if after_generation {
+        let stale = LiveHandwrittenQuestion {
+            claim: &interpreted,
+            ..active
+        };
+        assert!(submit(followup, &observed, stale).is_err());
+    }
+    let submitted = submit(followup, &observed, active).context("retain the follow-up")?;
+    assert_eq!(submitted.user().text.as_deref(), Some(followup));
     assert!(submitted.user().sources.is_empty());
-    assert!(submit(EARLY_CLARIFICATION, &observed, &interpreted).is_err());
-    let request = submitted.context(reader, policy, &opening)?;
-    assert!(request.context.history().contains(question));
+    assert!(submit(followup, &observed, active).is_err());
+    let request = submitted.context(reader, policy, binding)?;
+    assert!(request.context.handwritten.contains(&question.id));
+    if let Some((_, answer)) = answer {
+        assert_eq!(
+            request.context.history(),
+            [question.clone(), answer.written.clone()]
+        );
+    } else {
+        assert!(request.context.history().contains(question));
+    }
     assert_eq!(request.context.request(), submitted.user());
     assert_eq!(
         request

@@ -266,6 +266,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                 })()
             }
         };
+        // Errors before answer publication must also retire the question peer.
+        if result.is_err() && self.selected_first_answer.is_some() {
+            self.workflow.end_next_message_wait();
+        }
         self.selected_first_answer = None;
         result
     }
@@ -1387,6 +1391,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                     }
                     if let Err(error) = enriched {
                         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                        if shared_interpretation {
+                            self.workflow.end_next_message_wait();
+                        }
+                        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                         if let Some(failure) =
                             error.downcast_ref::<super::selected_resident_reader::feedback::RequestFailure>()
                         {
@@ -1583,6 +1591,17 @@ impl<M: LLMEngine> Orchestrator<M> {
             Self::compose_result(result)
         };
         attempt.generated_with_memory(&self.ledger, stored_answer, memory)?;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if let Some(page) = self.selected_first_answer.as_mut() {
+            // Return can arrive during the commit. Check the original peer
+            // before claiming output, while the generated answer is current.
+            let queued = self.workflow.check_shared_handwritten_submit(attempt, page);
+            self.workflow.end_next_message_wait();
+            if self.workflow.has_editor_successor() {
+                return Ok(());
+            }
+            queued?;
+        }
         self.place_answer(attempt, result, standalone_page, allow_native, &mut |_| {
             Ok(())
         })
@@ -2479,9 +2498,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                 if let Some(owner) = workflow.resident_source.as_mut() {
                     owner.clear_reader_progress();
                 }
-                if answering.replace(false) {
-                    workflow.end_next_message_wait();
-                }
+                // Keep the saved question's listener through publication.
+                answering.set(false);
             }
             result.answer = answer?;
             attempt.check_selected()?;

@@ -1,7 +1,7 @@
 //! Commit typed Reader exchanges and reviewed Writer commands to the selected document.
 use super::*;
 use crate::storage::{
-    selection::{SelectedReadBudget, SelectedSnapshot, SelectionToken},
+    selection::{SelectedReadBudget, SelectedSnapshot, SelectionToken, SelectionTransaction},
     sync::selected::{NotebookPhase, ReaderPhase, ReaderPreferences},
 };
 
@@ -459,7 +459,7 @@ impl SelectedSubmission<false> {
         );
         require_current_scene_claim(
             store,
-            snapshot,
+            &snapshot.transaction,
             projection,
             (operation, None),
             &self.token,
@@ -838,21 +838,115 @@ pub(crate) struct LiveHandwrittenQuestion<'a> {
     pub user: &'a IntentRecordRef,
     pub interpreted: &'a SelectionToken,
     pub claim: &'a SelectionToken,
+    pub answer: Option<(&'a SelectionToken, &'a SelectedReaderAcknowledgment)>,
     pub opening: &'a SelectedBindingCandidate,
     pub reused: bool,
     pub saved: &'a SourceObservation,
 }
 
+impl LiveHandwrittenQuestion<'_> {
+    fn require_current(
+        self,
+        store: &Store,
+        current: &SelectedSnapshot,
+        projection: &SelectedDomainProjection,
+        prior_root: &IntentRecordRef,
+        root: &Root,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<()> {
+        let Some((head, Some(Record::Turn(question)))) =
+            projection.head(Namespace::Conversation, self.user.record_id)
+        else {
+            bail!("Selected handwritten Reader question absent")
+        };
+        ensure!(
+            head.actor_id == store.actor_id
+                && projection.current_reference(Namespace::Conversation, question.id)?
+                    == *self.user
+                && question.conversation == root.id
+                && question.role == Role::User
+                && question.mode == Mode::Reader
+                && question.outcome == Outcome::Interpreted
+                && question.id != crate::writer::stage(question.exchange, "composer-user"),
+            "Selected handwritten Reader question changed"
+        );
+        // A queued Return can cross exactly the generation commit. The editor
+        // still shows the question and the original claim must still precede it.
+        let predecessor;
+        let tx = &current.transaction;
+        let scene = if let Some((_, answer)) = self.answer {
+            let written = &answer.written;
+            ensure!(
+                tx.mutation == crate::storage::selection::SelectionMutation::Commit
+                    && tx.previous_sha256.as_deref() == Some(self.claim.selection_sha256())
+                    && tx.operation == answer.receipt.acknowledgment.operation
+                    && *prior_root == answer.root
+                    && question == &answer.user
+                    && written.sequence.checked_add(1) == Some(root.next_sequence)
+                    && matches!(
+                        saved_answer_source(
+                            projection,
+                            self.opening.receipt(),
+                            store.actor_id,
+                            written,
+                            Some(question)
+                        ),
+                        Some(FollowupSource::Question(_))
+                    )
+                    && projection.current_reference(Namespace::Conversation, written.id)?
+                        == answer.turn
+                    && matches!(projection.head(Namespace::Conversation, written.id),
+                        Some((head, Some(Record::Turn(turn)))) if head.actor_id == store.actor_id
+                            && turn == written)
+                    && matches!(projection.head(Namespace::Conversation, root.id),
+                        Some((head, _)) if head.actor_id == store.actor_id
+                            && head.parents.len() == 1 && head.parents.contains(&self.root.revision_id))
+                    && matches!(projection.head(Namespace::Conversation, Ledger::receipt_id(tx.operation)),
+                        Some((head, Some(Record::Receipt(receipt)))) if head.actor_id == store.actor_id
+                            && receipt == &answer.receipt),
+                "Shared Reader answer no longer follows the handwritten question"
+            );
+            predecessor = store
+                .selected_predecessor_with_budget(self.claim.scope(), tx.operation, reads)?
+                .context("Selected handwritten Reader scene claim absent")?;
+            &predecessor
+        } else {
+            ensure!(
+                *prior_root == *self.root
+                    && question.sequence.checked_add(1) == Some(root.next_sequence),
+                "Selected handwritten Reader question changed"
+            );
+            tx
+        };
+        let operation = if self.reused {
+            crate::writer::stage(self.user.record_id, "installed-reused-reader-scene")
+        } else {
+            selected_reader_output::first_reader_scene_operation(self.opening)
+        };
+        let fingerprint = (!self.reused)
+            .then(|| Ledger::fingerprint(&("selected-first-reader-scene-v1", self.root, self.user)))
+            .transpose()?;
+        require_current_scene_claim(
+            store,
+            scene,
+            projection,
+            (operation, fingerprint.as_deref()),
+            self.interpreted,
+            self.root,
+            root,
+        )
+    }
+}
+
 fn require_current_scene_claim(
     store: &Store,
-    snapshot: &SelectedSnapshot,
+    transaction: &SelectionTransaction,
     projection: &SelectedDomainProjection,
     (operation, fingerprint): (Uuid, Option<&str>),
     predecessor: &SelectionToken,
     reference: &IntentRecordRef,
     root: &Root,
 ) -> Result<()> {
-    let transaction = &snapshot.transaction;
     ensure!(
         transaction.mutation == crate::storage::selection::SelectionMutation::Commit
             && transaction.operation == operation
@@ -938,7 +1032,8 @@ pub(crate) fn submit_handwritten_successor(
             )
             // Each publication gets a new aggregate generation. The scene claim
             // must name the interpretation as its exact predecessor in commit().
-            && active.claim == binding.selection()
+            && active.answer.map_or(active.claim, |(token, _)| token) == binding.selection()
+            && active.claim.scope() == binding.selection().scope()
             && active.interpreted.scope() == active.claim.scope()
             && active.interpreted.store_generation() == active.claim.store_generation()
             && active.opening.selection().scope() == active.claim.scope()
@@ -1103,46 +1198,7 @@ fn commit<const SAVE: bool>(
                     active.require_scene_claim(store, &current, &p, root)?;
                 }
             } else if let Submission::HandwrittenSuccessor(active) = submission {
-                ensure!(
-                    prior_root == *active.root
-                        && p.current_reference(Namespace::Conversation, active.user.record_id)?
-                            == *active.user
-                        && matches!(
-                            p.head(Namespace::Conversation, active.user.record_id),
-                            Some((head, Some(Record::Turn(turn))))
-                                if head.actor_id == store.actor_id
-                                    && turn.conversation == conversation
-                                    && turn.role == Role::User
-                                    && turn.mode == Mode::Reader
-                                    && turn.outcome == Outcome::Interpreted
-                                    && turn.id != crate::writer::stage(turn.exchange, "composer-user")
-                                    && turn.sequence.checked_add(1) == Some(root.next_sequence)
-                        ),
-                    "Selected handwritten Reader question changed"
-                );
-                let operation = if active.reused {
-                    crate::writer::stage(active.user.record_id, "installed-reused-reader-scene")
-                } else {
-                    selected_reader_output::first_reader_scene_operation(active.opening)
-                };
-                let fingerprint = (!active.reused)
-                    .then(|| {
-                        Ledger::fingerprint(&(
-                            "selected-first-reader-scene-v1",
-                            active.root,
-                            active.user,
-                        ))
-                    })
-                    .transpose()?;
-                require_current_scene_claim(
-                    store,
-                    &current,
-                    &p,
-                    (operation, fingerprint.as_deref()),
-                    active.interpreted,
-                    active.root,
-                    root,
-                )?;
+                active.require_current(store, &current, &p, &prior_root, root, reads)?;
             } else if matches!(submission, Submission::Native) {
                 ensure!(
                     matches_latest_native_answer(&p, root, observation, store.actor_id)?,

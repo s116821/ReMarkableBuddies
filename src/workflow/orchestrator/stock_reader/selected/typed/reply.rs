@@ -39,6 +39,21 @@ enum ActiveQuestion<'a> {
     Handwritten(LiveHandwrittenQuestion<'a>),
 }
 
+fn advance_queued_submit(
+    offer: &mut Offer,
+    question: Uuid,
+    generated: &SelectedReaderAcknowledgment,
+) -> Result<()> {
+    ensure!(
+        offer.armed.root_revision == Some(question),
+        "Queued Submit belongs to a different question"
+    );
+    // Only the store advanced. checked_edit still verifies the saved
+    // question, page and visit on the original listener.
+    offer.armed.root_revision = Some(generated.root.revision_id);
+    Ok(())
+}
+
 impl Workflow {
     pub(in crate::workflow) fn retain_shared_handwritten_submit(
         &self,
@@ -58,6 +73,9 @@ impl Workflow {
             notebook: &notebook,
             identity,
         };
+        if let Some((_, generated)) = active.answer {
+            advance_queued_submit(offer, active.root.revision_id, generated)?;
+        }
         let (scope, _, _) = editor.retain(
             self,
             &mut offer.input,
@@ -356,13 +374,7 @@ impl SharedEditor<'_> {
             .take_editor_offer()
             .context("Missing shared edit")?;
         if let Some((_, generated)) = answer {
-            ensure!(
-                next.armed.root_revision == Some(scope.submitted.root().revision_id),
-                "Queued Submit belongs to a different question"
-            );
-            // Only the store advanced. The saved question, page and visit
-            // must still match the original listener in checked_edit.
-            next.armed.root_revision = Some(generated.root.revision_id);
+            advance_queued_submit(&mut next, scope.submitted.root().revision_id, generated)?;
         }
         match self.retain(
             workflow,
@@ -423,8 +435,7 @@ impl SharedEditor<'_> {
             }
             (Some(ActiveQuestion::Handwritten(prior)), _) => {
                 ensure!(
-                    &token == prior.claim
-                        && expected.evidence_procedure == INSTALLED_SAVED_DRAFT
+                    expected.evidence_procedure == INSTALLED_SAVED_DRAFT
                         && prior.saved.content_revision.is_some()
                         && expected.content_revision == prior.saved.content_revision,
                     "Shared handwritten Submit selection or saved question changed"

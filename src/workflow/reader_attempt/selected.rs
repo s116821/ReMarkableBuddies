@@ -557,13 +557,24 @@ impl Selected {
         reused: bool,
         saved: &'a crate::conversation::SourceObservation,
     ) -> Option<crate::conversation::selected_reviewed_save::LiveHandwrittenQuestion<'a>> {
+        // Keep the exact root and scene claim that armed the editor, even
+        // after generation has advanced the selected document.
+        let (root, claim, answer) = match &self.generation {
+            Some(generated) => (
+                &generated.request.root,
+                &generated.accepted,
+                Some((&self.token, generated.acknowledged.as_ref()?)),
+            ),
+            None => (&self.root, &self.token, None),
+        };
         Some(
             crate::conversation::selected_reviewed_save::LiveHandwrittenQuestion {
-                root: &self.root,
+                root,
                 user: &self.user,
                 deadline: self.resident.as_ref()?.deadline(),
                 interpreted: self.bound_question.as_ref()?.interpreted.as_ref()?,
-                claim: &self.token,
+                claim,
+                answer,
                 opening,
                 reused,
                 saved,
