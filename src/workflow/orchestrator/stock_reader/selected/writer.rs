@@ -3,40 +3,12 @@ use super::*;
 use crate::{
     conversation::{
         selected_stock_page_number, target::Candidate, Mode, SelectedDomainProjection,
-        SelectedReaderText, SelectedReaderWrite, SelectedWriterImage, SelectedWriterPublication,
+        SelectedWriterPublication,
     },
     storage::sync::selected::NotebookPhase,
-    writer::selected::{
-        run_fresh_capture, run_fresh_stock_target, Selection as WriterSelection,
-        WriterImageRequest, WriterTargetRequest,
-    },
+    workflow::selected_resident_reader::writer::{with_ink_context, CapturedNote},
 };
 use std::cell::{Cell, RefCell};
-
-fn with_ink_context<T>(
-    reader: &SelectedAdmission,
-    policy: &ReaderPreferences,
-    token: &SelectionToken,
-    handwriting: Option<&ConfirmedContext>,
-    reads: &mut crate::storage::selection::SelectedReadBudget,
-    run: impl FnOnce(&Store, &mut crate::storage::selection::SelectedReadBudget) -> Result<T>,
-) -> Result<T> {
-    let owner = handwriting
-        .map(ConfirmedContext::selected_owner)
-        .transpose()?;
-    let [catalog, preferences] = policy.gates();
-    let mut gates = vec![reader, catalog, preferences];
-    if let Some(owner) = owner {
-        owner.join_gates(&mut gates);
-    }
-    SelectedAdmission::with_gates(&gates, |store| {
-        let _checkpoint = owner
-            .map(|owner| owner.verify_locked(store, reads))
-            .transpose()?;
-        policy.verify_locked(store, reader, token, reads)?;
-        run(store, reads)
-    })
-}
 
 pub(super) fn recognize(
     workflow: &mut Workflow,
@@ -172,91 +144,25 @@ pub(super) fn draft(
         runtime.borrow_mut().check_request_progress()?;
         notebook.check_session(&opened.selection.session)
     };
-    let report = if let Some(outline) = outline {
-        (|| {
-            let interpreted = SelectedReaderWrite {
-                operation: crate::writer::stage(operation, "target-interpretation"),
-                root: prepared.root.clone(),
-                user: prepared.user.clone(),
-                updated_ms: clock_ms()?,
-                text: request.clone(),
-                kind: SelectedReaderText::InterpretTarget { candidate: outline },
-            };
-            let (accepted, prepared, target) = {
-                let mut reads = policy.reads(ReaderPhase::Result)?;
-                with_ink_context(
-                    reader,
-                    policy,
-                    &accepted,
-                    handwriting,
-                    &mut reads,
-                    |store, reads| {
-                        reader.interpret_fresh_writer_locked(
-                            store,
-                            &accepted,
-                            &prepared,
-                            &interpreted,
-                            reads,
-                            &mut || {
-                                policy.require_result_time()?;
-                                progress()
-                            },
-                        )
-                    },
-                )?
-            };
-            run_fresh_stock_target(
-                reader,
-                &WriterSelection {
-                    accepted,
-                    root: prepared.root,
-                    refine: None,
-                },
-                (
-                    &WriterTargetRequest {
-                        operation,
-                        request: request.clone(),
-                        target,
-                        guidance,
-                        model_profile: model.to_owned(),
-                    },
-                    &prepared.user,
-                    save.is_some(),
-                ),
-                engine,
-                preferences,
-                memory.as_deref(),
-                &mut || false,
-                &progress,
-            )
-        })()
-    } else {
-        run_fresh_capture(
-            reader,
-            &WriterSelection {
-                accepted,
-                root: prepared.root,
-                refine: None,
-            },
-            &WriterImageRequest {
-                operation,
-                request: request.clone(),
-                guidance,
-                model_profile: model.to_owned(),
-                image: SelectedWriterImage {
-                    source: prepared.capture,
-                    turn: prepared.user,
-                    ordinal: 0,
-                    page,
-                },
-            },
-            engine,
-            preferences,
-            memory.as_deref(),
-            &mut || false,
-            &progress,
-        )
-    };
+    let report = CapturedNote {
+        operation,
+        request: &request,
+        guidance,
+        model,
+        page,
+        outline,
+        for_export: save.is_some(),
+    }
+    .generate(
+        reader,
+        policy,
+        (accepted, prepared),
+        handwriting,
+        engine,
+        memory.as_deref(),
+        &mut || false,
+        &progress,
+    );
     let workflow = runtime.into_inner();
     let Display {
         target,

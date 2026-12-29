@@ -422,7 +422,7 @@ fn finish_prepared<E: LLMEngine>(
                 .0
                 .add_text_content(super::HANDWRITTEN_HISTORY_INSTRUCTION);
         }
-        if typed.is_some() && input.regional.is_some() {
+        if input.regional.is_some() {
             content.0.add_text_content("Use only the supplied regional transcription as the source. When revising, keep that same selection. Leave the About label to Buddy.");
         } else if let Some(typed) = &typed {
             content

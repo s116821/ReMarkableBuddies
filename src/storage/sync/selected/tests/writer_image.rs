@@ -1221,13 +1221,21 @@ fn shared_reader_fixture_with_handwriting(
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
-    check_installed_selected_writer_first_draft(&[false, true], false)
+    check_installed_selected_writer_first_draft(&[FirstDraft::Stock, FirstDraft::Oversized])
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_native_writer_draft_can_be_saved_and_followed_up() -> Result<()> {
-    check_installed_selected_writer_first_draft(&[false], true)
+    check_installed_selected_writer_first_draft(&[FirstDraft::NativeSave, FirstDraft::Circled])
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+enum FirstDraft {
+    Stock,
+    Oversized,
+    NativeSave,
+    Circled,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1237,17 +1245,23 @@ const FIRST_PAGE_HEADING: &str = "ReMarkableBuddies\n\n";
 const UNSENT_WRITER_REVISION: &str = "Make the note shorter.";
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn check_installed_selected_writer_first_draft(
-    oversized_cases: &[bool],
-    native_save: bool,
-) -> Result<()> {
-    use crate::conversation::{Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection};
+fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<()> {
+    use crate::conversation::{
+        target::geometry::Geometry, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    };
+    use crate::workflow::resident_source::tests::{
+        bound_writer_fixture_in_session, BoundFixtureSession,
+    };
     use std::{
         cell::{Cell, RefCell},
         rc::Rc,
     };
 
     const REQUEST: &str = "make a note from this page";
+    const CIRCLED: [&str; 2] = [
+        "Make a note from the circle",
+        "Draft another note from the circle",
+    ];
 
     struct WriterModel<'a> {
         observed: PathBuf,
@@ -1255,15 +1269,29 @@ fn check_installed_selected_writer_first_draft(
         calls: &'a Cell<usize>,
         markdown: &'a str,
         writes: &'a RefCell<Vec<String>>,
+        prior_writes: usize,
+        circled: Option<&'a str>,
+        regional_instruction: bool,
+        images: Vec<String>,
+        source: Vec<u8>,
+        masks: &'a RefCell<Vec<(String, String)>>,
     }
 
     impl LLMEngine for WriterModel<'_> {
         fn guarded_timeout(&self) -> Option<Duration> {
             Some(Duration::from_secs(1))
         }
-        fn add_text_content(&mut self, _: &str) {}
-        fn add_image_content(&mut self, _: &str) {}
-        fn clear_content(&mut self) {}
+        fn add_text_content(&mut self, text: &str) {
+            self.regional_instruction |=
+                text.contains("Use only the supplied regional transcription");
+        }
+        fn add_image_content(&mut self, image: &str) {
+            self.images.push(image.to_owned());
+        }
+        fn clear_content(&mut self) {
+            self.regional_instruction = false;
+            self.images.clear();
+        }
         fn execute(&mut self) -> Result<String> {
             panic!("unguarded selected Writer request")
         }
@@ -1279,21 +1307,61 @@ fn check_installed_selected_writer_first_draft(
                 if let Some(expected) = self.target.replace(Some(opened)) {
                     assert_eq!(opened, expected);
                 }
-                assert_eq!(self.writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
+                let writes = self.writes.borrow();
+                assert_eq!(writes[0], FIRST_PAGE_HEADING);
+                assert_eq!(writes.len(), self.prior_writes);
                 self.calls.set(call + 1);
                 Ok(())
             })?;
-            assert_eq!(self.writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
-            Ok(match call {
-                0 => json!({"intent": "writer-current-page", "request": REQUEST}).to_string(),
-                1 => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#.into(),
-                2 => self.markdown.into(),
+            assert_eq!(self.writes.borrow().len(), self.prior_writes);
+            Ok(match (call, self.circled) {
+                (0, Some(request)) => {
+                    self.source = STANDARD.decode(self.images.last().context("missing source")?)?;
+                    json!({
+                        "intent": "writer-circled", "request": request,
+                        "target": reader_metadata_fixture(request, true)["target"]
+                    })
+                    .to_string()
+                }
+                (0, None) => {
+                    json!({"intent": "writer-current-page", "request": REQUEST}).to_string()
+                }
+                (1, circled) => {
+                    if circled.is_some() {
+                        let [example, image] = self.images.as_slice() else {
+                            anyhow::bail!(
+                                "expected only confirmed handwriting and the selected region"
+                            )
+                        };
+                        assert_eq!(example, &STANDARD.encode(png()));
+                        let masked = STANDARD.decode(image)?;
+                        let original = image::load_from_memory(&self.source)?.to_rgb8();
+                        let pixels = image::load_from_memory(&masked)?.to_rgb8();
+                        assert_eq!(pixels.dimensions(), original.dimensions());
+                        assert!(pixels.pixels().any(|pixel| pixel.0 != [255; 3]));
+                        assert_eq!(pixels.get_pixel(32, 24), original.get_pixel(32, 24));
+                        assert_eq!(pixels.get_pixel(150, 24).0, [255; 3]);
+                        assert!(pixels != original);
+                        self.masks
+                            .borrow_mut()
+                            .push((digest(&self.source), digest(&masked)));
+                    }
+                    r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#.into()
+                }
+                (2, circled) => {
+                    assert!(self.images.is_empty());
+                    assert_eq!(self.regional_instruction, circled.is_some());
+                    self.markdown.into()
+                }
                 _ => panic!("unexpected Writer provider request"),
             })
         }
     }
 
-    for &oversized in oversized_cases {
+    for case in cases {
+        let oversized = matches!(case, FirstDraft::Oversized);
+        let native_save = matches!(case, FirstDraft::NativeSave);
+        let circled = matches!(case, FirstDraft::Circled);
         let markdown = if oversized {
             format!("# Draft\n\n**{}**", "x ".repeat(800).trim_end())
         } else {
@@ -1307,88 +1375,113 @@ fn check_installed_selected_writer_first_draft(
             scope,
             path,
             ..
-        } = shared_reader_fixture_with_handwriting(true, native_save)?;
-        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
-        let (policy, token) = ReaderPreferences::from_binding(
-            store.clone(),
-            path.clone(),
-            &reader,
-            Instant::now(),
-            group_binding.clone(),
-            |_| panic!("unexpected transport"),
-        )?;
+        } = shared_reader_fixture_with_handwriting(true, native_save || circled)?;
         let source = Uuid::new_v4();
-        let stock_target = (!native_save).then(Uuid::new_v4);
+        let stock_target = (!native_save && !circled).then(Uuid::new_v4);
         let target = Cell::new(stock_target);
         let calls = Cell::new(0);
         let writes = Rc::new(RefCell::new(Vec::new()));
         let saved = Rc::new(RefCell::new(Vec::new()));
-        let first_answer = Some(crate::workflow::FirstAnswerFixture {
-            writes: writes.clone(),
-            saved: Some(saved.clone()),
-            notice: None,
-            early_draft: native_save.then_some(UNSENT_WRITER_REVISION),
-            depart_during_question: false,
-            progress_events: None,
-        });
-        let model = |observed| WriterModel {
-            observed,
-            target: &target,
-            calls: &calls,
-            markdown: &markdown,
-            writes: &writes,
-        };
-        if let Some(stock_target) = stock_target {
-            crate::workflow::stock_first_fixture(
-                reader,
-                policy,
-                token,
-                document,
-                &[source],
-                crate::workflow::StockFirstFixture::Append {
-                    target: stock_target,
-                    confirms_append: true,
-                    deleted_page: None,
-                },
-                first_answer,
-                model,
+        let masks = RefCell::new(Vec::new());
+        let mut session = BoundFixtureSession::default();
+        let mut pages = vec![source];
+        let requests: &[&str] = if circled { &CIRCLED } else { &[REQUEST] };
+        let about = if circled { "About: arithmetic\n\n" } else { "" };
+        // A reused page accepts Unicode through a guarded editor edit.
+        let second = "# Draft\n\n**14 ÷ 2 = 7**";
+        let mut expected = FIRST_PAGE_HEADING.to_owned();
+        for (i, &request) in requests.iter().enumerate() {
+            let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+            let (policy, token) = ReaderPreferences::from_binding(
+                store.clone(),
+                path.clone(),
+                &reader,
+                Instant::now(),
+                group_binding.clone(),
+                |_| panic!("unexpected transport"),
             )?;
-        } else {
-            crate::workflow::bound_writer_fixture_using(
-                reader,
-                policy,
-                token,
-                document,
-                &[source],
-                (true, None),
-                first_answer,
-                model,
-            )?;
+            let first_answer = crate::workflow::FirstAnswerFixture {
+                writes: writes.clone(),
+                saved: Some(saved.clone()),
+                notice: None,
+                early_draft: native_save.then_some(UNSENT_WRITER_REVISION),
+                depart_during_question: false,
+                progress_events: None,
+            };
+            calls.set(0);
+            let model = |observed| WriterModel {
+                observed,
+                target: &target,
+                calls: &calls,
+                markdown: if i == 0 { &markdown } else { second },
+                writes: &writes,
+                prior_writes: i + 1,
+                circled: circled.then_some(request),
+                regional_instruction: false,
+                images: Vec::new(),
+                source: Vec::new(),
+                masks: &masks,
+            };
+            if circled {
+                let before = Geometry::mask_derivations_for_test();
+                bound_writer_fixture_in_session(
+                    reader,
+                    policy,
+                    token,
+                    document,
+                    &pages,
+                    first_answer,
+                    &mut session,
+                    model,
+                )?;
+                assert_eq!(Geometry::mask_derivations_for_test() - before, 1);
+                if i == 0 {
+                    pages.push(target.get().context("missing circled draft page")?);
+                }
+            } else if let Some(stock_target) = stock_target {
+                crate::workflow::stock_first_fixture(
+                    reader,
+                    policy,
+                    token,
+                    document,
+                    &pages,
+                    crate::workflow::StockFirstFixture::Append {
+                        target: stock_target,
+                        confirms_append: true,
+                        deleted_page: None,
+                    },
+                    Some(first_answer),
+                    model,
+                )?;
+            } else {
+                crate::workflow::bound_writer_fixture_using(
+                    reader,
+                    policy,
+                    token,
+                    document,
+                    &pages,
+                    (true, None),
+                    Some(first_answer),
+                    model,
+                )?;
+            }
+            assert_eq!(calls.get(), 3);
+            let body = if oversized {
+                "Full draft saved in Buddy history.\n".to_owned()
+            } else if i > 0 {
+                format!("Q: {request}\n\nA: Draft\n\n{about}14 ÷ 2 = 7\n")
+            } else {
+                format!("Q: {request}\n\nA: Draft\n\n{about}x = 7\n")
+            };
+            assert_eq!(writes.borrow().len(), i + 2);
+            assert_eq!(writes.borrow()[i + 1], body);
+            expected.insert_str(FIRST_PAGE_HEADING.len(), &body);
+            if !native_save {
+                assert_eq!(saved.borrow().concat(), expected);
+            }
         }
+        drop(session);
         let target = target.get().context("Writer never opened its bound page")?;
-        assert_eq!(calls.get(), 3);
-        let expected = if oversized {
-            "ReMarkableBuddies\n\nFull draft saved in Buddy history.\n"
-        } else {
-            "ReMarkableBuddies\n\nQ: make a note from this page\n\nA: Draft\n\nx = 7\n"
-        };
-        assert_eq!(
-            writes.borrow().as_slice(),
-            [
-                FIRST_PAGE_HEADING,
-                expected.strip_prefix(FIRST_PAGE_HEADING).unwrap()
-            ]
-        );
-        let first_save = saved.borrow().concat();
-        if native_save {
-            assert_eq!(
-                first_save,
-                expected.replacen("\n\n", &format!("\n{UNSENT_WRITER_REVISION}\n"), 1)
-            );
-        } else {
-            assert_eq!(first_save, expected);
-        }
-
         let paths = store.paths.clone();
         drop(store);
         let reopened = Store::open(paths)?;
@@ -1403,6 +1496,7 @@ fn check_installed_selected_writer_first_draft(
         assert_eq!(binding.receipt.source.page, source);
         assert_eq!(binding.receipt.observed_order, [source, target]);
         let records = projection.inspect(binding.conversation)?;
+        assert!(!records.iter().any(|r| matches!(r, Record::Export(_))));
         let mut turns: Vec<_> = records
             .iter()
             .filter_map(|record| match record {
@@ -1411,47 +1505,85 @@ fn check_installed_selected_writer_first_draft(
             })
             .collect();
         turns.sort_by_key(|turn| turn.sequence);
-        let [user, normalization, draft] = turns.as_slice() else {
-            panic!("expected an authored request, normalization admission, and draft: {turns:?}");
-        };
-        assert_eq!(user.role, Role::User);
-        assert_eq!(user.mode, Mode::Writer);
-        assert_eq!(user.outcome, Outcome::Interpreted);
-        assert_eq!(user.text.as_deref(), Some(REQUEST));
-        assert_eq!(user.id, writer::stage(user.exchange, "user"));
-        assert!(records
-            .iter()
-            .any(|record| matches!(record, Record::ResidentCapture(capture)
-            if capture.turn == user.id && capture.before.page == source
-                && user.sources.contains(&capture.id))));
+        assert_eq!(turns.len(), 3 * requests.len());
+        for (i, exchange) in turns.chunks_exact(3).enumerate() {
+            let note = if i == 0 { markdown.as_str() } else { second };
+            let stored = note.replacen("\n\n", &format!("\n\n{about}"), 1);
+            let [user, normalization, draft] = exchange else {
+                unreachable!()
+            };
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.mode, Mode::Writer);
+            assert_eq!(user.outcome, Outcome::Interpreted);
+            assert_eq!(user.text.as_deref(), Some(requests[i]));
+            assert_eq!(user.id, writer::stage(user.exchange, "user"));
+            let capture = records
+                .iter()
+                .find_map(|r| match r {
+                    Record::ResidentCapture(c) if c.turn == user.id => Some(c),
+                    _ => None,
+                })
+                .context("missing original native capture")?;
+            assert_eq!(capture.before.page, source);
+            assert!(user.sources.contains(&capture.id));
+            if circled {
+                let region = records
+                    .iter()
+                    .find_map(|r| match r {
+                        Record::RegionSource(r) if r.turn == user.id => Some(r),
+                        _ => None,
+                    })
+                    .context("missing circled source")?;
+                let masks = masks.borrow();
+                let (original, masked) = &masks[i];
+                assert_ne!(original, masked);
+                assert_eq!(&capture.original_png.sha256, original);
+                assert_eq!(region.original, capture.original_png);
+                assert_eq!(&region.derived.sha256, masked);
+                assert_eq!(region.about, "About: arithmetic");
+                let Some((_, Some(Record::SourceTarget(t)))) =
+                    projection.head(Namespace::Source, region.target.record)
+                else {
+                    anyhow::bail!("missing selected target")
+                };
+                assert_eq!(t.introduced_by, user.id);
+                assert_eq!(t.source.record.record, capture.id);
+            }
 
-        // Normalization owns its own textless admission, outside the authored exchange.
-        let [preparation, _] = writer::selected::normalization_preparations(user.exchange);
-        assert_eq!(normalization.exchange, preparation);
-        assert_eq!(
-            normalization.id,
-            writer::stage(preparation, "source-normalization")
-        );
-        assert_eq!(normalization.role, Role::User);
-        assert_eq!(normalization.mode, Mode::Writer);
-        assert_eq!(normalization.outcome, Outcome::Prepared);
-        assert!(normalization.text.is_none() && normalization.sources.is_empty());
+            // Normalization owns its own textless admission, outside the authored exchange.
+            let preparation =
+                writer::selected::normalization_preparations(user.exchange)[usize::from(circled)];
+            assert_eq!(normalization.exchange, preparation);
+            assert_eq!(
+                normalization.id,
+                writer::stage(preparation, "source-normalization")
+            );
+            assert_eq!(normalization.role, Role::User);
+            assert_eq!(normalization.mode, Mode::Writer);
+            assert_eq!(normalization.outcome, Outcome::Prepared);
+            assert!(normalization.text.is_none() && normalization.sources.is_empty());
 
-        assert_eq!(draft.role, Role::Assistant);
-        assert_eq!(draft.mode, Mode::Writer);
-        assert_eq!(draft.exchange, user.exchange);
-        assert_eq!(draft.id, writer::stage(user.exchange, "draft"));
-        assert_eq!(draft.outcome, Outcome::Generated);
-        assert_eq!(draft.text.as_deref(), Some(markdown.as_str()));
+            assert_eq!(draft.role, Role::Assistant);
+            assert_eq!(draft.mode, Mode::Writer);
+            assert_eq!(draft.exchange, user.exchange);
+            assert_eq!(draft.id, writer::stage(user.exchange, "draft"));
+            assert_eq!(draft.outcome, Outcome::Generated);
+            assert_eq!(draft.text.as_deref(), Some(stored.as_str()));
+        }
         if native_save {
+            let first_save = saved.borrow().concat();
+            assert_eq!(
+                first_save,
+                expected.replacen("\n\n", &format!("\n{UNSENT_WRITER_REVISION}\n"), 1)
+            );
             let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
             check_installed_selected_native_writer_save(
                 &reader,
                 path,
                 group_binding,
                 &binding.receipt,
-                draft,
-                expected,
+                turns[2],
+                &expected,
                 &first_save,
             )?;
             assert_eq!(calls.get(), 3);

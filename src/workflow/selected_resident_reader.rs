@@ -29,6 +29,8 @@ pub(super) mod feedback;
 #[cfg(feature = "installed-resident-output")]
 pub(super) mod first;
 #[cfg(feature = "installed-resident-output")]
+pub(super) mod writer;
+#[cfg(feature = "installed-resident-output")]
 use bound::BoundReading;
 #[cfg(not(feature = "installed-resident-output"))]
 type BoundReading = ();

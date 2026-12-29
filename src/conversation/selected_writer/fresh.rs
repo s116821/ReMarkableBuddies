@@ -119,10 +119,13 @@ impl SelectedAdmission {
         let source = current(&p, &prepared.capture)?;
         validate_fresh_region_capture(&p, user, source)?;
         let original = match source {
-            Record::ResidentCapture(_) => user.outcome == Outcome::Prepared && user.text.is_none(),
+            Record::ResidentCapture(_) if user.outcome == Outcome::Prepared => {
+                user.sequence == 0 && user.text.is_none()
+            }
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            Record::Source(_) => {
-                user.outcome == Outcome::Interpreted
+            Record::ResidentCapture(_) | Record::Source(_) => {
+                root.binding.is_some()
+                    && user.outcome == Outcome::Interpreted
                     && user.text.as_deref() == Some(request.text.as_str())
                     && matches!(candidate.understanding, target::Understanding::Interpreted)
             }
