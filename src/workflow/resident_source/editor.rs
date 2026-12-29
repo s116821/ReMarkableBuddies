@@ -21,7 +21,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use remarkable_open_sdk::{
-    native_adapter::{DraftBinding, Reply, RuntimeIdentity},
+    native_adapter::{DraftBinding, Reply, RuntimeIdentity, TextInsertion},
     OperationId, PageKey, Uuid as NativeId,
 };
 
@@ -467,6 +467,29 @@ impl ResidentSourceOwner {
             .context("Editor session absent")
     }
 
+    fn insert_on_visit(
+        &mut self,
+        health: &mut ServiceHealth,
+        conversation: Uuid,
+        insertion: TextInsertion,
+        start: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Reply> {
+        self.reconnect = true;
+        let session = self.editor_session()?;
+        let result = session.with_editor(health, true, |client, deadline, progress| {
+            client.insert_text_with_progress(
+                conversation,
+                operation(),
+                insertion,
+                deadline,
+                start,
+                progress,
+            )
+        });
+        session.finish_source_request();
+        result
+    }
+
     fn retire_subscription(&mut self) {
         if self.editor.subscription.take().is_some() {
             if let Ok(session) = self.editor_session() {
@@ -594,20 +617,7 @@ impl ResidentSourceOwner {
         let mut notices = std::mem::take(&mut self.editor.notices);
         let insert = |conversation: Uuid, insertion, start: &mut dyn FnMut() -> Result<()>| {
             attempted = true;
-            self.reconnect = true;
-            let session = self.editor_session()?;
-            let result = session.with_editor(health, true, |client, deadline, progress| {
-                client.insert_text_with_progress(
-                    conversation,
-                    operation(),
-                    insertion,
-                    deadline,
-                    start,
-                    progress,
-                )
-            });
-            session.finish_source_request();
-            result
+            self.insert_on_visit(health, conversation, insertion, start)
         };
         let visit = match shared {
             Some(admission) => revisit::shared(admission, &identity, &mut deferred, insert),
@@ -1053,7 +1063,35 @@ impl ResidentSourceOwner {
 }
 
 impl Workflow {
-    /// The keys are released. Queue Return on this connection until the
+    pub(in crate::workflow) fn insert_typed_answer(
+        &mut self,
+        session: &str,
+        conversation: Uuid,
+        insertion: TextInsertion,
+        start: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Reply> {
+        let owner = self
+            .resident_source
+            .as_mut()
+            .context("Missing editor owner")?;
+        let health = self
+            .service_health
+            .as_mut()
+            .context("Missing editor health")?;
+        let identity = owner
+            .native_reply_identity()
+            .context("Typed editor ended")?;
+        ensure!(
+            matches_preview(&identity)
+                && super::runtime_session(&identity) == session
+                && owner.editor.subscription.is_none()
+                && owner.editor.offer.is_none(),
+            "Typed editor changed or has another Submit"
+        );
+        owner.insert_on_visit(health, conversation, insertion, start)
+    }
+
+    /// The edit has finished. Queue Return on this connection until the
     /// saved reply provides the matching page, transcript and revision.
     pub(in crate::workflow) fn listen_for_typed_save(
         &mut self,

@@ -388,7 +388,7 @@ impl Dispatch<'_> {
         };
         let answer_text = draft.text.as_deref().context("generated answer missing")?;
         let (destination, current) = match destination {
-            Some(destination) if page.supports_typed_answer(answer_text) => destination,
+            Some(destination) if page.prepare_reader_answer(answer_text) => destination,
             unwritten => {
                 ledger.store().with_current_heads(
                     generation,
@@ -867,7 +867,11 @@ fn begin_edit<const N: usize>(
             .with_current_heads(generation, Namespace::Conversation, heads, || {
                 page.begin_typed_edit(edit)
             })?;
-    Ok(accepted.finish())
+    Ok(accepted.finish(|| {
+        ledger
+            .store()
+            .with_current_heads(generation, Namespace::Conversation, heads, || ())
+    }))
 }
 
 fn checked_edit(

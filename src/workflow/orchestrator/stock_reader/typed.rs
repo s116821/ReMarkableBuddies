@@ -1,5 +1,9 @@
 //! Submit and present a typed turn on its existing stock conversation page.
 use super::*;
+use remarkable_open_sdk::{
+    native_adapter::{Reply, TextInsertion},
+    PageKey,
+};
 mod boundary;
 #[cfg(test)]
 mod return_tests;
@@ -585,6 +589,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                     (&scene, previous),
                     operation,
                     TypedVisit::Native {
+                        answer_target: crate::workflow::resident_source::editor::matches_preview(
+                            identity,
+                        )
+                        .then_some((conversation, selected.facts.page())),
                         config: dispatch.config,
                         editor,
                         keyboard,
@@ -842,6 +850,7 @@ struct StockTypedPage<'a> {
     state: PageState,
     exchange: Uuid,
     output: Option<StockWrite>,
+    native_answer: Option<(Uuid, TextInsertion)>,
     prefix: String,
     readback: TypedReadback,
     question: Option<native_text::NativeText>,
@@ -951,6 +960,7 @@ pub(super) fn stock_observation(selected: &Selection, seal: String) -> Result<So
 enum TypedVisit<'a> {
     Stock,
     Native {
+        answer_target: Option<(Uuid, PageKey)>,
         config: &'a crate::config::Config,
         editor: String,
         keyboard: ReplyKeyboard,
@@ -1043,6 +1053,7 @@ impl<'a> StockTypedPage<'a> {
             state,
             exchange,
             output: None,
+            native_answer: None,
             prefix: String::new(),
             readback: TypedReadback::None,
             question: None,
@@ -1185,12 +1196,7 @@ impl<'a> StockTypedPage<'a> {
         }
     }
 
-    fn start(
-        &mut self,
-        edit: &Edit,
-        started: &mut bool,
-    ) -> Result<(Selection, StockWrite, String)> {
-        let delta = Self::delta(&self.state, self.exchange, edit)?;
+    fn selected_page(&self) -> Result<Selection> {
         let selected = self
             .notebook
             .select_in(self.visit.editor(&self.state.owner))?;
@@ -1200,6 +1206,63 @@ impl<'a> StockTypedPage<'a> {
                 && selected.visit == self.state.owner.visit,
             "Typed stock destination changed"
         );
+        Ok(selected)
+    }
+
+    fn send_reader_answer(
+        &mut self,
+        edit: &Edit,
+        conversation: Uuid,
+        insertion: TextInsertion,
+        current: &mut dyn FnMut() -> Result<()>,
+        started: &mut bool,
+    ) -> Result<Effect> {
+        let selected = self.selected_page()?;
+        ensure!(
+            edit.action == EditAction::PresentAnswer
+                && selected.facts.page() == insertion.page
+                && Self::delta(&self.state, self.exchange, edit)? == insertion.text,
+            "Prepared Reader answer changed"
+        );
+        let mut output = self.output.take().context("Saved typed question absent")?;
+        let expected = format!("{}{}", self.prefix, insertion.text);
+        let target = StockOutputTarget {
+            notebook: &self.notebook,
+            opened: &selected,
+            baseline: Some(self.baseline),
+            inserted: false,
+        };
+        let reply = self.workflow.insert_typed_answer(
+            &self.state.owner.session,
+            conversation,
+            insertion,
+            &mut || {
+                self.input.require_quiet()?;
+                selected.require_same_visit(&self.notebook.select_in(&selected.session)?)?;
+                output
+                    .scene
+                    .require_revision(&target, Some(&self.state.seal))?;
+                self.input.require_quiet()?;
+                current()?;
+                *started = true;
+                Ok(())
+            },
+        )?;
+        match reply {
+            Reply::TextInserted => {}
+            Reply::Rejected(_) => return Ok(Effect::RejectedByEditor),
+            _ => anyhow::bail!("Typed Reader insertion unconfirmed"),
+        }
+        self.confirm(edit, selected, output, expected)
+    }
+
+    fn start(
+        &mut self,
+        edit: &Edit,
+        started: &mut bool,
+    ) -> Result<(Selection, StockWrite, String)> {
+        let delta = Self::delta(&self.state, self.exchange, edit)?;
+        let selected = self.selected_page()?;
         let target = StockOutputTarget {
             notebook: &self.notebook,
             opened: &selected,
@@ -1257,12 +1320,6 @@ impl<'a> StockTypedPage<'a> {
         mut output: StockWrite,
         delta: String,
     ) -> Result<Effect> {
-        let target = StockOutputTarget {
-            notebook: &self.notebook,
-            opened: &selected,
-            baseline: Some(self.baseline),
-            inserted: false,
-        };
         let expected = format!("{}{delta}", self.prefix);
         // A normal save may already include the first character. Validate any
         // observed update against just the character this keyboard emitted.
@@ -1301,6 +1358,22 @@ impl<'a> StockTypedPage<'a> {
             let released = keyboard.release_all();
             rest.and(released)?;
         }
+        self.confirm(edit, selected, output, expected)
+    }
+
+    fn confirm(
+        &mut self,
+        edit: &Edit,
+        selected: Selection,
+        mut output: StockWrite,
+        expected: String,
+    ) -> Result<Effect> {
+        let target = StockOutputTarget {
+            notebook: &self.notebook,
+            opened: &selected,
+            baseline: Some(self.baseline),
+            inserted: false,
+        };
         let end = Instant::now() + SAVE_BUDGET;
         let (seal, saved_page) = if matches!(
             edit.action,
@@ -1364,6 +1437,29 @@ impl<'a> StockTypedPage<'a> {
             })
         }
     }
+}
+
+fn typed_answer_edit(
+    page: PageKey,
+    header: &str,
+    history: &str,
+    prefix: &str,
+    answer: &str,
+) -> Option<TextInsertion> {
+    let text = format_answer_after_question(answer);
+    let before = format!("{header}\n\n{prefix}");
+    if text.contains('\0')
+        || text.chars().count() > KEYBOARD_MAX_CHARACTERS
+        || before.len() + text.len() + history.len() > crate::workflow::resident_source::EDIT_BYTES
+    {
+        return None;
+    }
+    Some(TextInsertion {
+        page,
+        before,
+        after: history.to_owned(),
+        text,
+    })
 }
 
 fn confirm_started_prefix(
@@ -1543,6 +1639,25 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
         })
     }
 
+    fn prepare_reader_answer(&mut self, answer: &str) -> bool {
+        if let TypedVisit::Native {
+            answer_target: Some((conversation, page)),
+            ..
+        } = self.visit
+        {
+            let content = &self.state.content;
+            self.native_answer = typed_answer_edit(
+                page,
+                &content.header,
+                &content.unrelated,
+                &self.prefix,
+                answer,
+            )
+            .map(|edit| (conversation, edit));
+        }
+        self.native_answer.is_some() || self.supports_typed_answer(answer)
+    }
+
     fn observe_source(&mut self) -> Result<SourceObservation> {
         self.observe_source_scene()
             .map(|(observation, _)| observation)
@@ -1550,6 +1665,19 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
 
     fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
         let mut started = false;
+        if let Some((conversation, insertion)) = self.native_answer.take() {
+            return TypedPageEdit::Journaled(Box::new(move |current| {
+                self.send_reader_answer(edit, conversation, insertion, current, &mut started)
+                    .unwrap_or_else(|error| {
+                        log::debug!("Typed Reader answer not confirmed: {error:#}");
+                        if started {
+                            Effect::Unknown
+                        } else {
+                            Effect::Refused
+                        }
+                    })
+            }));
+        }
         match self.start(edit, &mut started) {
             Ok((selected, output, delta)) => TypedPageEdit::Pending(Box::new(move || {
                 self.finish(edit, selected, output, delta)

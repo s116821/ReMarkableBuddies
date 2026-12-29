@@ -3430,10 +3430,14 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         UnknownWrite,
         SamePageSubmit,
         SubmitDuringCommit,
+        SubmitBeforeSend,
+        RejectedByEditor,
         ProviderFailedAway,
     }
 
-    struct SwitchedNotebook {
+    struct SwitchedNotebook<'s> {
+        ledger: &'s Ledger,
+        conversation: Uuid,
         original: ModeledPage,
         foreground: PageState,
         original_save: Option<CompletionEvidence>,
@@ -3445,7 +3449,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         missed: Option<(Uuid, Uuid, Uuid)>,
     }
 
-    impl PageBackend for SwitchedNotebook {
+    impl PageBackend for SwitchedNotebook<'_> {
         fn take_presentation(&mut self) -> Option<PresentationReceipt> {
             None
         }
@@ -3491,7 +3495,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         }
     }
 
-    impl SubmittedReaderPage for SwitchedNotebook {
+    impl SubmittedReaderPage for SwitchedNotebook<'_> {
         fn observe_source(&mut self) -> Result<SourceObservation> {
             if self.departed {
                 if self.departure == Departure::ProviderFailedAway {
@@ -3599,8 +3603,26 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                     Effect::Unknown
                 });
             }
-            let mut effect = self.apply(edit);
-            TypedPageEdit::Pending(Box::new(move || {
+            if edit.action != EditAction::PresentAnswer {
+                return TypedPageEdit::Immediate(self.apply(edit));
+            }
+            TypedPageEdit::Journaled(Box::new(move |current| {
+                // The journal and a competing Submit both need the unlocked
+                // store. A newer turn here must prevent the old page write.
+                current().expect("original answer is current");
+                if self.departure == Departure::RejectedByEditor {
+                    self.departed = true;
+                    return Effect::RejectedByEditor;
+                }
+                if self.departure == Departure::SubmitBeforeSend && self.progress_finished == 1 {
+                    let source = self.observe_source().unwrap();
+                    let request = scope(self.ledger, self.conversation, &source).unwrap();
+                    self.next =
+                        Some(submit_typed_question(self.ledger, &request, "double that").unwrap());
+                    assert!(current().is_err());
+                    return Effect::Refused;
+                }
+                let mut effect = self.apply(edit);
                 if let Effect::VerifiedPair { evidence, .. } = &mut effect {
                     assert_eq!(edit.action, EditAction::PresentAnswer);
                     evidence.observation.evidence_procedure =
@@ -3608,7 +3630,9 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                     self.original_save = Some((**evidence).clone());
                     self.departed = !matches!(
                         self.departure,
-                        Departure::SamePageSubmit | Departure::SubmitDuringCommit
+                        Departure::SamePageSubmit
+                            | Departure::SubmitDuringCommit
+                            | Departure::SubmitBeforeSend
                     );
                 }
                 effect
@@ -3623,11 +3647,16 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         Departure::UnknownWrite,
         Departure::SamePageSubmit,
         Departure::SubmitDuringCommit,
+        Departure::SubmitBeforeSend,
+        Departure::RejectedByEditor,
         Departure::ProviderFailedAway,
     ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
-        let queued = departure == Departure::SubmitDuringCommit;
+        let queued = matches!(
+            departure,
+            Departure::SubmitDuringCommit | Departure::SubmitBeforeSend
+        );
         let same_page_submit = departure == Departure::SamePageSubmit || queued;
         let (conversation, owner, ..) = seed(&ledger, usize::from(!same_page_submit))?;
         let history = project(&ledger, conversation, &owner, "draft still open")?.exchanges;
@@ -3647,6 +3676,8 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         foreground.owner.visit = "notebook B".into();
         foreground.content.unrelated = "notebook B ink".into();
         let mut page = SwitchedNotebook {
+            ledger: &ledger,
+            conversation,
             original: ModeledPage {
                 state: original,
                 order_revision: None,
@@ -3824,6 +3855,10 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             assert_eq!(proof.question, question.id);
             assert_eq!(proof.question_revision, question.revision);
             assert_eq!(proof.scene_sha256, shown.seal);
+        } else if departure == Departure::RejectedByEditor {
+            assert!(result.is_err());
+            assert_eq!(saved.outcome, Outcome::Failed);
+            assert!(saved.completion.is_none());
         } else if matches!(
             departure,
             Departure::WrongNotebookSave | Departure::UnknownWrite

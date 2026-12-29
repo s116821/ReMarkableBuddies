@@ -108,6 +108,9 @@ pub enum Effect {
         evidence: Box<CompletionEvidence>,
     },
     Refused,
+    /// The editor received the operation and confirmed it made no change.
+    /// Unlike a pre-dispatch departure, this cannot be sent again on return.
+    RejectedByEditor,
     Unknown,
 }
 
@@ -223,6 +226,12 @@ pub trait SubmittedReaderPage: PageBackend {
         true
     }
 
+    /// Select the Reader answer renderer before claiming output. Writer and
+    /// notices retain the ordinary display check.
+    fn prepare_reader_answer(&mut self, answer: &str) -> bool {
+        self.supports_typed_answer(answer)
+    }
+
     /// Accept the edit against its current owner and revision. The conversation
     /// store is locked here. A tablet backend can start the edit now and return
     /// a one-shot readback to finish after the store lock is released.
@@ -231,16 +240,22 @@ pub trait SubmittedReaderPage: PageBackend {
     }
 }
 
+type JournaledEdit<'a> = Box<dyn FnOnce(&mut dyn FnMut() -> Result<()>) -> Effect + 'a>;
+
 pub enum TypedPageEdit<'a> {
     Immediate(Effect),
     Pending(Box<dyn FnOnce() -> Effect + 'a>),
+    /// The native journal uses the same Store. Reserve after unlocking, then
+    /// check the original heads again at the SDK dispatch boundary.
+    Journaled(JournaledEdit<'a>),
 }
 
 impl TypedPageEdit<'_> {
-    pub(super) fn finish(self) -> Effect {
+    pub(super) fn finish(self, mut current: impl FnMut() -> Result<()>) -> Effect {
         match self {
             Self::Immediate(effect) => effect,
             Self::Pending(read_saved_page) => read_saved_page(),
+            Self::Journaled(send) => send(&mut current),
         }
     }
 }
@@ -454,6 +469,7 @@ pub(super) fn verify_edit_result(
     effect: Effect,
 ) -> Result<Option<VerifiedEdit>, OutcomeStatus> {
     let verified = match effect {
+        Effect::RejectedByEditor => return Ok(None),
         Effect::Refused
             if backend
                 .observe()

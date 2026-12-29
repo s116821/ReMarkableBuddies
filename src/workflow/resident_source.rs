@@ -497,9 +497,10 @@ struct DisplayedReaderPrefix {
 }
 
 #[cfg(feature = "installed-resident-output")]
-impl DisplayedReaderPrefix {
-    const EDIT_BYTES: usize = 60_000;
+pub(in crate::workflow) const EDIT_BYTES: usize = 60_000;
 
+#[cfg(feature = "installed-resident-output")]
+impl DisplayedReaderPrefix {
     fn question_edit(
         page: remarkable_open_sdk::PageKey,
         heading: &str,
@@ -513,8 +514,7 @@ impl DisplayedReaderPrefix {
             s.chars().count() <= KEYBOARD_MAX_CHARACTERS
         });
         // Choose typing before any edit if the next bounded reply might not fit.
-        if heading.len() + history.len() + text.len() + 4 * KEYBOARD_MAX_CHARACTERS
-            > Self::EDIT_BYTES
+        if heading.len() + history.len() + text.len() + 4 * KEYBOARD_MAX_CHARACTERS > EDIT_BYTES
             || text.chars().count() > KEYBOARD_MAX_CHARACTERS
             || text.contains('\0')
         {
@@ -543,9 +543,7 @@ impl DisplayedReaderPrefix {
         let previous = self.watch.prior_transcript();
         // Above the SDK's full-span byte limit, retain the ordinary typing
         // path. This choice is final before any input is claimed.
-        if previous.as_ref().map_or(0, String::len) + self.typed.len() + text.len()
-            > Self::EDIT_BYTES
-        {
+        if previous.as_ref().map_or(0, String::len) + self.typed.len() + text.len() > EDIT_BYTES {
             return Ok(None);
         }
         let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
