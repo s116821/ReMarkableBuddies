@@ -206,25 +206,44 @@ fn declines_web(request: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
+    // A conservative veto for common explicit instructions. A permitted
+    // request still leaves the decision to the model, including free-form
+    // directions in the current message.
     words.iter().enumerate().any(|(i, word)| match *word {
         "offline" => true,
-        "web" | "internet" => words.get(i + 1) == Some(&"off"),
-        "no" | "not" | "dont" | "without" | "never" | "avoid" | "skip" | "disable" | "off"
-        | "refrain" => words[i + 1..].iter().take(9).any(|w| {
+        "only" => words[i.saturating_sub(4)..].iter().take(10).any(|w| {
             matches!(
                 *w,
-                "web"
-                    | "internet"
-                    | "net"
-                    | "online"
-                    | "search"
-                    | "searching"
-                    | "browse"
-                    | "browsing"
-                    | "lookup"
-                    | "google"
+                "page" | "document" | "material" | "notebook" | "notes" | "supplied" | "provided"
             )
         }),
+        "web" | "internet" => words.get(i + 1) == Some(&"off"),
+        "no" | "not" | "dont" | "without" | "never" | "avoid" | "skip" | "disable" | "off"
+        | "refrain" => {
+            let subject = &words[i + 1..words.len().min(i + 10)];
+            subject
+                .windows(2)
+                .any(|pair| matches!(pair, ["external" | "outside", "sources" | "research"]))
+                || subject
+                    .iter()
+                    .position(|w| matches!(*w, "look" | "looking"))
+                    .is_some_and(|j| subject[j + 1..].contains(&"up"))
+                || subject.iter().any(|w| {
+                    matches!(
+                        *w,
+                        "web"
+                            | "internet"
+                            | "net"
+                            | "online"
+                            | "search"
+                            | "searching"
+                            | "browse"
+                            | "browsing"
+                            | "lookup"
+                            | "google"
+                    )
+                })
+        }
         _ => false,
     })
 }
@@ -1207,6 +1226,9 @@ mod guarded_tests {
         }
         for request in [
             "Turn off web search",
+            "Do not look this up",
+            "Use only the supplied material",
+            "Do not use external sources",
             "Don't use the internet",
             "No web",
             "Refrain from looking this up on the web",

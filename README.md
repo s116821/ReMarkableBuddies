@@ -629,7 +629,8 @@ Web research uses the standard OpenAI endpoint. To skip web searches, choose
 Buddy or checking authentication. Make sure Buddy has loaded the saved
 configuration before retrying.
 
-For a single question, you can ask Buddy to skip web research. The model
+For one question, include “No web” or “Don't use the internet” in your
+message. To keep search off for every request, use **Disabled**. The model
 still needs a working connection and key. See [research settings](docs/saved-research-policy.md).
 
 ### "No outlined regions found"
