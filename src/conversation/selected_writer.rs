@@ -1558,12 +1558,40 @@ fn validate_fresh_region_capture(
     source: &Record,
 ) -> Result<()> {
     match source {
-        Record::ResidentCapture(capture) => ensure!(
-            user.sequence == 0
-                && capture.turn == user.id
-                && capture.conversation == user.conversation,
-            "fresh capture owner differs"
-        ),
+        Record::ResidentCapture(capture) => {
+            ensure!(
+                capture.turn == user.id && capture.conversation == user.conversation,
+                "fresh capture owner differs"
+            );
+            // Queued regional requests start an unbound conversation at zero.
+            // A later capture must belong to the original source immediately
+            // before this bound conversation, even if other pages have moved.
+            if user.sequence != 0 {
+                let Some((_, Some(Record::Root(root)))) =
+                    projection.head(Namespace::Conversation, user.conversation)
+                else {
+                    bail!("regional conversation absent")
+                };
+                let id = root.binding.context("regional conversation is unbound")?;
+                let Some((_, Some(Record::Binding(binding)))) =
+                    projection.head(Namespace::Conversation, id)
+                else {
+                    bail!("regional conversation binding absent")
+                };
+                let receipt = &binding.receipt;
+                let source = &capture.before;
+                ensure!(
+                    binding.conversation == user.conversation
+                        && receipt.source.document == source.document
+                        && receipt.source.page == source.page
+                        && source
+                            .order
+                            .windows(2)
+                            .any(|pair| pair == [source.page, receipt.observed_page]),
+                    "regional capture is not the bound source"
+                );
+            }
+        }
         // Stock provenance is stored, so validate it on every host that reads
         // shared conversations, including hosts that cannot drive the tablet.
         Record::Source(capture) => {

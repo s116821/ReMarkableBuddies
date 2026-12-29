@@ -2427,8 +2427,12 @@ impl ResidentRenderer for SharedInsertion {
         lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
         ensure!(
-            matches!(text, ResidentOutputText::ReaderQuestion { .. }),
-            "Expected a Reader question"
+            matches!(
+                text,
+                ResidentOutputText::ReaderQuestion { .. }
+                    | ResidentOutputText::WriterSourceDraft(_)
+            ),
+            "Expected a Reader question or Writer draft"
         );
         let prefix = unified_stock_reader_text(false, text, |_| true);
         self.render(&prefix, lease)?;

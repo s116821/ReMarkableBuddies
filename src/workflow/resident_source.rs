@@ -4306,9 +4306,10 @@ impl ResidentSourceOwner {
             (output, Some(staged.typed), Some(tail))
         } else if let Some(prepared) = reused.take() {
             let insertion = match text {
-                ResidentOutputText::ReaderQuestion { .. } => None,
+                ResidentOutputText::ReaderQuestion { .. }
+                | ResidentOutputText::WriterSourceDraft(_) => None,
                 ResidentOutputText::Plain(notice) if !notice.is_empty() => Some(notice),
-                _ => anyhow::bail!("Expected a handwritten question or clarification"),
+                _ => anyhow::bail!("Expected a handwritten question, draft or clarification"),
             };
             reuse_claim = Some(prepared.admission);
             (prepared.output, None, insertion)
@@ -7936,8 +7937,24 @@ pub(crate) mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     impl ReaderSaveObservation for ReusedQuestionSave {
+        fn prior_transcript(&self) -> Option<String> {
+            self.0.prior_transcript()
+        }
+
         fn verify_prewrite(&mut self) -> Result<()> {
             self.0.verify_prewrite()
+        }
+
+        fn confirm_writer_draft(
+            &mut self,
+            expected: &str,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+            self.0
+                .confirm_writer_draft(expected, deadline, progress)?
+                .map(|reply| reply.on_reused_page(&self.1))
+                .transpose()
         }
 
         fn confirm_question(
@@ -8027,6 +8044,8 @@ pub(crate) mod tests {
                 if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
                     let saved = if after_heading {
                         self.scene.borrow().concat() + &typed
+                    } else if let Some(previous) = &self.previous {
+                        shared_source_submission::scene_with_exchange(previous, &typed)
                     } else {
                         typed.clone()
                     };
@@ -8034,7 +8053,7 @@ pub(crate) mod tests {
                         Some(edit) => saved.replacen("\n\n", &format!("\n{edit}\n"), 1),
                         None => saved,
                     };
-                    if after_heading {
+                    if after_heading || self.previous.is_some() {
                         self.scene.replace(vec![saved]);
                     } else {
                         self.scene.borrow_mut().push(saved);

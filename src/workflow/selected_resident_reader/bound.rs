@@ -10,12 +10,12 @@ use super::super::{
 use super::*;
 use crate::{
     conversation::{
-        selected_reader_prepare::ResidentPreparedAcknowledgment, AttemptReason,
-        ResidentSourceCapture, SelectedBindingCandidate, SelectedWriterImage,
+        selected_reader_prepare::ResidentPreparedAcknowledgment, target::Candidate, AttemptReason,
+        ResidentSourceCapture, SelectedBindingCandidate,
     },
+    handwriting::ConfirmedContext,
     llm::LLMEngine,
     storage::sync::selected::NotebookPhase,
-    writer::selected::{Selection, WriterImageRequest},
 };
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
 use std::{cell::RefCell, time::Instant};
@@ -138,10 +138,14 @@ pub(in crate::workflow) type ReaderInput = (
 
 enum Intent {
     Reader(Box<BoundReading>),
-    Writer {
-        request: String,
-        guidance: Option<String>,
-    },
+    Writer(Box<WriterIntent>),
+}
+
+struct WriterIntent {
+    request: String,
+    guidance: Option<String>,
+    outline: Option<Candidate>,
+    handwriting: Option<ConfirmedContext>,
 }
 
 pub(in crate::workflow) struct Opened {
@@ -309,7 +313,7 @@ impl Opened {
             Ok(intent) => intent,
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<super::feedback::RequestFailure>() {
-                    let page = self.take_reader_page(workflow, reader, first)?;
+                    let page = self.take_output_page(workflow, reader, first)?;
                     if self.first || page.is_some() {
                         let failed = self.retain_recognition_failure(
                             &policy,
@@ -331,25 +335,20 @@ impl Opened {
                 return Err(error);
             }
         };
-        let (writer_request, page) = match &intent {
-            Intent::Writer { request, .. } => (Some(request.clone()), first),
-            Intent::Reader(_) => (None, self.take_reader_page(workflow, reader, first)?),
+        let writer = match &intent {
+            Intent::Writer(note) => Some(note.as_ref()),
+            Intent::Reader(_) => None,
         };
+        let page = self.take_output_page(workflow, reader, first)?;
         let (token, acknowledgment) = self.publish(
-            workflow,
-            &policy,
-            reader,
-            capture,
-            operation,
-            timestamp,
-            writer_request,
+            workflow, &policy, reader, capture, operation, timestamp, writer,
         )?;
         match intent {
             Intent::Reader(mut reading) => {
                 reading.first_answer = page;
                 Ok(Some((policy, token, acknowledgment, Some(*reading))))
             }
-            Intent::Writer { request, guidance } => {
+            Intent::Writer(note) => {
                 Self::draft(
                     page,
                     workflow,
@@ -358,8 +357,7 @@ impl Opened {
                     capture,
                     (token, acknowledgment),
                     operation,
-                    request,
-                    guidance,
+                    *note,
                     model_profile,
                     engine,
                 )?;
@@ -475,7 +473,7 @@ impl Opened {
 
     // A new exchange and a recognition notice both need the previous saved
     // input boundary before publishing the next conversation revision.
-    fn take_reader_page(
+    fn take_output_page(
         &mut self,
         workflow: &Workflow,
         reader: &SelectedAdmission,
@@ -702,31 +700,19 @@ impl Opened {
                 "selected source intent exceeds bound"
             )));
         }
-        match parse_source_submission(&reply, true).map_err(unreadable)? {
-            (SourceIntent::WriterCurrentPage { request }, guidance) => {
-                ensure!(
-                    !self.context_only,
-                    "earlier active pending intent unresolved"
-                );
-                ensure!(
-                    policy.config().admits_writer(false),
-                    "selected Writer disabled"
-                );
-                crate::writer::validate_request(&request)?;
-                Ok(Intent::Writer { request, guidance })
-            }
-            (
-                SourceIntent::Reader {
-                    reading: Some(text),
-                },
-                _,
-            ) => {
+        let (intent, guidance) = parse_source_submission(&reply, true).map_err(unreadable)?;
+        let (request, outline) = match intent {
+            SourceIntent::WriterCurrentPage { request } => (request, None),
+            SourceIntent::WriterCircled { request, target } if targets => (request, Some(target)),
+            SourceIntent::Reader {
+                reading: Some(text),
+            } => {
                 if report_reading && text.trim().eq_ignore_ascii_case("NONE") {
                     return Err(super::feedback::RequestFailure(AttemptReason::NoSelection).into());
                 }
                 let (analysis, intent) =
                     Orchestrator::<M>::validate_bound_reading(&text).map_err(unreadable)?;
-                Ok(Intent::Reader(Box::new(BoundReading {
+                return Ok(Intent::Reader(Box::new(BoundReading {
                     analysis,
                     source: BoundContext {
                         binding: self.binding.clone(),
@@ -735,17 +721,35 @@ impl Opened {
                     },
                     handwriting,
                     first_answer: None,
-                })))
+                })));
             }
-            (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => Err(
-                unreadable(anyhow::anyhow!("selected Reader interpretation absent")),
-            ),
-            // The common parser also accepts routes this page cannot handle,
-            // including a circled note without a usable target.
-            _ => Err(unreadable(anyhow::anyhow!(
-                "selected handwritten intent is unavailable"
-            ))),
-        }
+            SourceIntent::Reader { reading: None } | SourceIntent::Unresolved => {
+                return Err(unreadable(anyhow::anyhow!(
+                    "selected Reader interpretation absent"
+                )))
+            }
+            // Never widen a missing outline to a whole page or turn Save into a draft.
+            _ => {
+                return Err(unreadable(anyhow::anyhow!(
+                    "selected handwritten intent is unavailable"
+                )))
+            }
+        };
+        ensure!(
+            !self.context_only,
+            "earlier active pending intent unresolved"
+        );
+        ensure!(
+            policy.config().admits_writer(false),
+            "selected Writer disabled"
+        );
+        crate::writer::validate_request(&request)?;
+        Ok(Intent::Writer(Box::new(WriterIntent {
+            request,
+            guidance,
+            outline,
+            handwriting,
+        })))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -757,10 +761,9 @@ impl Opened {
         capture: &ResidentSourceCapture,
         operation: Uuid,
         timestamp: u64,
-        request: Option<String>,
+        writer: Option<&WriterIntent>,
     ) -> Result<(SelectionToken, ResidentPreparedAcknowledgment)> {
         let token = self.binding.selection();
-        let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Result)?;
         let owner = workflow
             .resident_source
@@ -771,26 +774,36 @@ impl Opened {
             .as_mut()
             .context("selected service health absent")?;
         owner.resume_after_recognition(health, policy.deadline())?;
-        SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
-            policy.verify_locked(store, reader, token, &mut reads)?;
-            if request.is_some() {
-                owner.confirm_selected_neighbor(health, &self.target, policy.deadline())?;
-            } else {
-                owner.continue_selected_reader_capture(health, &self.target, policy.deadline())?;
-            }
-            policy.require_result_time()?;
-            ResidentPrepared::new_bound(
-                store,
-                token,
-                capture,
-                &self.binding,
-                operation,
-                timestamp,
-                request,
-                &mut reads,
-            )?
-            .publish_locked(store, token, &mut reads)
-        })
+        super::writer::with_ink_context(
+            reader,
+            policy,
+            token,
+            writer.and_then(|note| note.handwriting.as_ref()),
+            &mut reads,
+            |store, reads| {
+                if writer.is_some() {
+                    owner.confirm_selected_neighbor(health, &self.target, policy.deadline())?;
+                } else {
+                    owner.continue_selected_reader_capture(
+                        health,
+                        &self.target,
+                        policy.deadline(),
+                    )?;
+                }
+                policy.require_result_time()?;
+                ResidentPrepared::new_bound(
+                    store,
+                    token,
+                    capture,
+                    &self.binding,
+                    operation,
+                    timestamp,
+                    writer.map(|note| note.request.clone()),
+                    reads,
+                )?
+                .publish_locked(store, token, reads)
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -802,11 +815,17 @@ impl Opened {
         capture: &ResidentSourceCapture,
         (accepted, prepared): (SelectionToken, ResidentPreparedAcknowledgment),
         operation: Uuid,
-        request: String,
-        guidance: Option<String>,
+        note: WriterIntent,
         model_profile: String,
         engine: &mut impl LLMEngine,
     ) -> Result<()> {
+        let WriterIntent {
+            request,
+            guidance,
+            outline,
+            handwriting,
+        } = note;
+        let about = outline.as_ref().map(Candidate::about).transpose()?;
         let (_, page) = capture.writer_page_input()?;
         let preferences = policy.writer_preferences();
         let config = preferences.config();
@@ -824,27 +843,21 @@ impl Opened {
                 .is_none_or(|owner| owner.canceled())
         };
         let progress = || runtime.borrow_mut().check_request_progress();
-        let report = crate::writer::selected::run_fresh_capture(
+        let report = super::writer::CapturedNote {
+            operation,
+            request: &request,
+            guidance,
+            model: &model_profile,
+            page,
+            outline,
+            for_export: false,
+        }
+        .generate(
             reader,
-            &Selection {
-                accepted,
-                root: prepared.root,
-                refine: None,
-            },
-            &WriterImageRequest {
-                operation,
-                request: request.clone(),
-                guidance,
-                model_profile,
-                image: SelectedWriterImage {
-                    source: prepared.capture,
-                    turn: prepared.user,
-                    ordinal: 0,
-                    page,
-                },
-            },
+            policy,
+            (accepted, prepared),
+            handwriting.as_ref(),
             engine,
-            preferences,
             memory.as_deref(),
             &mut canceled,
             &progress,
@@ -874,25 +887,25 @@ impl Opened {
                 && draft.outcome == crate::conversation::Outcome::Generated,
             "published Writer draft differs from the opened conversation"
         );
-        present_first_writer(
+        present_writer(
             runtime.into_inner(),
             policy,
             reader,
             page,
             publication.token,
-            &request,
+            (&request, about.as_deref()),
             &acknowledgment,
         )
     }
 }
 
-fn present_first_writer(
+fn present_writer(
     workflow: &mut Workflow,
     policy: &ReaderPreferences,
     reader: &SelectedAdmission,
     page: FirstAnswerPage,
     token: SelectionToken,
-    request: &str,
+    (request, about): (&str, Option<&str>),
     acknowledgment: &crate::conversation::SelectedWriterAcknowledgment,
 ) -> Result<()> {
     use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
@@ -914,13 +927,41 @@ fn present_first_writer(
         .text
         .as_deref()
         .context("published Writer draft has no text")?;
-    let draft = crate::conversation_layout::writer_draft_text(markdown, None)?;
+    let draft = crate::conversation_layout::writer_draft_text(markdown, about)?;
     let full = format_exchange(request, draft);
-    let (text, draft) = if page.backend.supports_bound_reader_text(
-        &receipt,
-        ResidentOutputText::WriterSourceDraft(&full),
-        true,
-    )? {
+    let (source, operation) = if let Some(previous) = &page.reused {
+        (
+            previous.admission.source().clone(),
+            crate::writer::stage(
+                acknowledgment.written.exchange,
+                "shared-reused-writer-output",
+            ),
+        )
+    } else {
+        (
+            receipt.source.clone(),
+            crate::writer::stage(receipt.operation, "shared-first-writer-output"),
+        )
+    };
+    let fits = if let Some(previous) = &page.reused {
+        // Reopened pages use one guarded editor insertion. Keyboard mappings
+        // do not constrain the draft, but the SDK validates the entire span.
+        let history = previous
+            .output
+            .watch
+            .prior_transcript()
+            .context("missing Writer transcript on the reopened page")?;
+        !full.contains('\0')
+            && full.len() <= 16_384
+            && history.len() + full.len() <= crate::workflow::resident_source::EDIT_BYTES
+    } else {
+        page.backend.supports_bound_reader_text(
+            &receipt,
+            ResidentOutputText::WriterSourceDraft(&full),
+            page.prefix.is_none(),
+        )?
+    };
+    let (text, draft) = if fits {
         (full.as_str(), Some((reader, acknowledgment)))
     } else {
         ("Full draft saved in Buddy history.\n", None)
@@ -928,7 +969,6 @@ fn present_first_writer(
 
     let [catalog, preference] = policy.gates();
     let store_owner = reader.writer_store();
-    let operation = crate::writer::stage(receipt.operation, "shared-first-writer-output");
     let mut pin = None;
     let result = owner.render_selected_first_writer(
         health,
@@ -938,7 +978,7 @@ fn present_first_writer(
         policy.deadline(),
         &mut |target| {
             ensure!(
-                receipt.conversation == target.conversation() && &receipt.source == target.source(),
+                receipt.conversation == target.conversation() && target.source() == &source,
                 "selected Writer target differs from the opened request"
             );
             pin = Some(policy.writer_preferences().with_document_phase(
