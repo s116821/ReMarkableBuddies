@@ -204,7 +204,7 @@ impl Workflow {
                         workflow,
                         &target,
                         input,
-                        Some((&cleared, keyboard)),
+                        Some((&cleared, identity, keyboard)),
                     )?;
                     if crate::writer::is_reviewed_save_command(&text) {
                         workflow.end_next_message_wait();
@@ -805,7 +805,16 @@ impl SharedStockReader {
         // page for both the live insertion boundary and the saved readback.
         self.previous = native_text::read(&staged_question_scene(&heading))?;
         history_heading_steps(&self.previous)?;
-        let revision = digest(&staged_question_scene(&format!("{heading}{prefix}")));
+        let (asked, _) = page::editor_question(&self.previous, opened, &prefix)?
+            .context("Missing Shared first question insertion")?;
+        assert_eq!(asked.page, opened.facts.page());
+        assert_eq!(asked.before, heading);
+        assert_eq!(asked.text, prefix);
+        assert!(asked.after.is_empty());
+        let revision = digest(&staged_question_scene(&format!(
+            "{}{}{}",
+            asked.before, asked.text, asked.after
+        )));
         let mut shown = live.clone();
         shown.content_revision = Some(revision.clone());
         let proof =
@@ -868,8 +877,33 @@ impl SharedStockReader {
             &format!("{prefix}{tail}"),
             &next,
         )?;
-        let (_, draft) = next.saved_draft(&saved)?.context("Missing next draft")?;
+        let (_, draft) = next
+            .clone()
+            .saved_draft(&saved)?
+            .context("Missing next draft")?;
         assert_eq!(draft, "double that");
+        // The next edit must keep the first exchange intact even if a
+        // keyboard notice follows and the editor left the caret elsewhere.
+        let followup = crate::workflow::resident_output::format_question(&draft);
+        let (edit, cursor) = page::editor_question(&next.page, opened, &followup)?
+            .context("Missing Shared follow-up insertion")?;
+        assert_eq!(edit.after, format!("{prefix}{tail}"));
+        let StockCursor::AfterHeading(steps) = cursor else {
+            anyhow::bail!("Keyboard feedback would assume the editor caret");
+        };
+        let mut transcript = format!("{}{}{}", edit.before, edit.text, edit.after);
+        let offset = transcript
+            .char_indices()
+            .nth(steps)
+            .context("Missing history")?
+            .0;
+        let notice =
+            format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE);
+        transcript.insert_str(offset, &notice);
+        assert_eq!(
+            transcript,
+            format!("{heading}{followup}{notice}{prefix}{tail}")
+        );
         let mut returned = live.clone();
         returned.visit = "return-after-answer-save".into();
         returned.content_revision = Some(revision);
