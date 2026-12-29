@@ -2662,9 +2662,10 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
         &reader, &policy, &binding, &live, &heading,
     )?;
     let (proof, opened) = reused_editor(&binding, &live)?;
-    let (editor, request, claimed) = crate::workflow::SharedStockReader::claimed_editor_question(
-        &reader, policy, *binding, submitted, &proof,
-    )?;
+    let (mut editor, request, claimed) =
+        crate::workflow::SharedStockReader::claimed_editor_question(
+            &reader, policy, *binding, submitted, &proof,
+        )?;
     assert_eq!(request.context.request(), editor.user());
     assert!(request.context.history().is_empty());
     assert!(request.context.handwritten.is_empty());
