@@ -8005,11 +8005,17 @@ pub(crate) mod tests {
             lease: &mut DevelopmentTargetLease<'_>,
             after_heading: bool,
         ) -> Result<Option<String>> {
-            let typed = super::super::resident_output::development::test_keyboard_text(
-                text,
-                !after_heading && self.previous.is_none(),
-            )
-            .context("selected fixture text does not fit")?;
+            use super::super::resident_output::development::{
+                test_keyboard_text, unified_stock_reader_text,
+            };
+            let typed = if self.previous.is_some()
+                && matches!(text, ResidentOutputText::WriterSourceDraft(_))
+            {
+                unified_stock_reader_text(false, text, |_| true)
+            } else {
+                test_keyboard_text(text, !after_heading && self.previous.is_none())
+                    .context("selected fixture text does not fit")?
+            };
             if matches!(text, ResidentOutputText::Plain(""))
                 && matches!(lease.reply_save, ReplySavePhase::Inactive)
             {
