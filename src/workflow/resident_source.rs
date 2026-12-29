@@ -3486,14 +3486,13 @@ impl ResidentSourceOwner {
             .prefix
             .take()
             .context("Reader prefix was not submitted")?;
-        // A failure notice may outlive the request. Only wait for a save
-        // within the original budget, then require an already saved prefix.
-        let wait_end = end.min(opened.request_deadline);
-        let confirmed = if wait && Instant::now() < wait_end {
+        // render_answer already caps normal writes at the request deadline.
+        // A final notice can confirm a pending save within its own write window.
+        let confirmed = if wait {
             shown
                 .watch
-                .confirm_question(&shown.typed, wait_end, &mut || {
-                    admitted_progress(wait_end, || self.progress(health))
+                .confirm_question(&shown.typed, end, &mut || {
+                    admitted_progress(end, || self.progress(health))
                 })
                 .map(|()| true)
         } else {
@@ -8047,6 +8046,7 @@ pub(crate) mod tests {
                     }),
                     watch: Box::new(shared_source_submission::SavedScene {
                         switch: None,
+                        question_save_pending: false,
                         scene,
                         native_scene: fixture.notice.is_some(),
                         immediate_writes: true,
@@ -8133,6 +8133,7 @@ pub(crate) mod tests {
                     watch: Box::new(ReusedQuestionSave(
                         shared_source_submission::SavedScene {
                             switch: None,
+                            question_save_pending: false,
                             scene,
                             native_scene: false,
                             immediate_writes: false,
@@ -8299,6 +8300,7 @@ pub(crate) mod tests {
             };
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 switch: self.reader_switch.clone(),
+                question_save_pending: self.expire_after_question,
                 native_scene: self.native_question_scene,
                 scene: scene.clone(),
                 immediate_writes: self

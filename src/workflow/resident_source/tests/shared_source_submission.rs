@@ -3055,6 +3055,7 @@ enum NotebookHeading {
 
 pub(super) struct SavedScene {
     pub(super) switch: Option<PathBuf>,
+    pub(super) question_save_pending: bool,
     pub(super) native_scene: bool,
     pub(super) scene: Rc<RefCell<Vec<String>>>,
     pub(super) immediate_writes: bool,
@@ -3101,6 +3102,12 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         progress()?;
+        if self.question_save_pending {
+            // The editor finishes replacing the question scene only after
+            // the refusal. A one-shot check still sees the previous scene.
+            assert!(self.observe(expected)?.is_none());
+            self.question_save_pending = false;
+        }
         ensure!(
             Instant::now() < deadline && self.observe(expected)?.is_some(),
             "fixture question save is not exact"
@@ -3124,6 +3131,9 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             !self.switch.as_ref().is_some_and(|switch| switch.is_file()),
             "fixture Reader save visit changed"
         );
+        if self.question_save_pending {
+            return Ok(None);
+        }
         Ok(self
             .observe_original_prefix(expected)?
             .map(|save| save.observation))
