@@ -2,9 +2,9 @@
 
 The dedicated producer deliberately edits only `research_policy` in one existing
 saved configuration. Its two supported values are `required` and `disabled`.
-Omission and explicit null resolve to Required, while retaining their different
-declaration origins. Setting accepts only the two strings; clearing removes the
-key. A no-op preserves the original file bytes. Other declarations stay intact.
+Omission and explicit null resolve to Automatic and retain their different
+declaration origins. Clear the setting to restore Automatic. A no-op preserves
+the original file bytes. Other declarations stay intact.
 
 The pure `Config::research_policy_snapshot()` captures a validated immutable saved
 policy/default. It performs no file, environment, credential, Store or provider
@@ -27,11 +27,12 @@ let complete = frozen.with_research(
 ```
 
 The caller supplies the authoritative request directive. Explicit `NoInternet`
-dominates either saved policy. Disabled and request-no-internet remain distinct
-zero-call outcomes; Required still needs an admitted provider or refuses honestly.
-No request/history rewrite, configuration auto-reload, live research or model
-dispatch follows from the snapshot. Automatic Reader/runtime consumption remains
-unfinished, as does Manager policy editing.
+takes precedence. Disabled and request-no-internet keep the web tool off.
+Automatic lets the default model on the standard OpenAI endpoint choose whether
+to search when answering. Other endpoints and unsupported models answer directly.
+Required keeps the separate research stage and needs an admitted provider.
+Reading or editing a setting in Manager does not make a provider request or
+reload the running service.
 
 ## Deliberate saved-file workflow
 

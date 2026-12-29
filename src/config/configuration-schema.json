@@ -232,7 +232,7 @@
         "disabled",
         null
       ],
-      "description": "Absent/null means effective required. Absent versus explicitly null declarations are preserved by typed edits; no default is inserted."
+      "description": "Absent/null means effective automatic. Absent versus explicitly null declarations are preserved by typed edits; no default is inserted."
     },
     "reader": {
       "type": "object",

@@ -19,6 +19,7 @@ const GLOBAL: &str = "Check the compass before departure.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
+    Automatic,
     Required,
     NoInternet,
     Disabled,
@@ -85,8 +86,33 @@ impl crate::LLMEngine for ReaderModel {
         result.context("Notebook Reader did not dispatch")?
     }
 
+    fn supports_optional_web(&self) -> bool {
+        self.case == Case::Automatic
+    }
+
+    fn execute_with_optional_web(
+        &mut self,
+        progress: &mut dyn FnMut() -> Result<()>,
+        handoff: &mut crate::llm::ModelHandoff<'_>,
+        _deadline: Instant,
+    ) -> Result<String> {
+        assert_eq!(self.case, Case::Automatic);
+        progress()?;
+        handoff(&mut || {
+            let mut calls = self.calls.borrow_mut();
+            assert_eq!(calls.len(), 2, "offer the tool only for the final answer");
+            calls.push((self.parts.clone(), self.images.clone()));
+            Ok(())
+        })?;
+        Ok(NOTEBOOK.to_owned())
+    }
+
     fn execute(&mut self) -> Result<String> {
         let mut calls = self.calls.borrow_mut();
+        assert!(
+            self.case != Case::Automatic || calls.len() < 2,
+            "Automatic bypassed the tool for the final answer"
+        );
         calls.push((self.parts.clone(), self.images.clone()));
         if self
             .parts
@@ -240,6 +266,7 @@ fn research_peer() -> Result<(String, std::thread::JoinHandle<Result<Value>>)> {
 #[test]
 fn installed_reader_uses_only_its_notebook_and_global_memory_after_transcription() -> Result<()> {
     for case in [
+        Case::Automatic,
         Case::Required,
         Case::NoInternet,
         Case::Disabled,
@@ -1072,9 +1099,11 @@ fn check_captured_page(case: Case) -> Result<()> {
     };
     config.memory.enabled = true;
     config.memory.profile = Some(profile);
-    if case == Case::Disabled {
-        config.research_policy = Some(Some(ResearchPolicy::Disabled));
-    }
+    config.research_policy = match case {
+        Case::Automatic => None,
+        Case::Disabled => Some(Some(ResearchPolicy::Disabled)),
+        _ => Some(Some(ResearchPolicy::Required)),
+    };
     let peer = if case == Case::Required {
         let name = "fixture_model_key";
         crate::storage::files::atomic(
@@ -1171,6 +1200,11 @@ fn check_captured_page(case: Case) -> Result<()> {
                 assert_eq!(answer["research"]["disabled_reason"], "configured-disabled")
             }
             Case::Required => assert_eq!(answer["research"]["status"], "complete"),
+            Case::Automatic => {
+                assert_eq!(answer["research"]["status"], "offered");
+                assert_eq!(answer["research"]["queries"], json!([]));
+                assert_eq!(answer["research"]["sources"], json!([]));
+            }
             _ => unreachable!(),
         }
         assert_eq!(

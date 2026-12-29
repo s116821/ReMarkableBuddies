@@ -8,9 +8,11 @@ configuration lookup, durable evidence write or native/effect admission. Its cen
 capability is `declared-research-context` in ReMarkableBuddiesDocs.
 
 Supply `ResearchInput` with `ResearchPolicy`, `ResearchDirective`, optional borrowed
-`Provider` and `ResearchOptions`. Policy defaults to Required; absence or failure
-of a required provider refuses. It does not imply offline mode or empty success.
-Directive defaults to UsePolicy. Explicit NoInternet dominates either policy and
+`Provider` and `ResearchOptions`. Automatic is the default. It records Offered
+without a separate provider call, queries, or sources. This permits the installed
+answer adapter to offer a web tool if supported. It does not report a search.
+Required needs a working provider. Its failure stops the request.
+Directive defaults to UsePolicy. Explicit NoInternet takes precedence and
 produces Disabled/RequestNoInternet with zero provider calls. Otherwise policy
 Disabled produces Disabled/ConfiguredDisabled, also zero calls. Skipped paths have
 no dispatch identity, query, citation or basis. Their research options are unused;

@@ -435,6 +435,7 @@ mod tests {
         let mut config = Config {
             paths: ledger.store().paths.clone(),
             model_credential: Some("fixture_key".into()),
+            research_policy: Some(Some(ResearchPolicy::Required)),
             ..Config::default()
         };
         let profile = Uuid::new_v4();

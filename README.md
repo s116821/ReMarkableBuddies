@@ -29,9 +29,8 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 - **Answer Page Detection**: Reopens a conversation by its notebook and page IDs. Standalone Reader uses a prepared blank page.
 
 **Before your first question in the combined preview**, check the
-[API key on the tablet](#reader-shows-my-question-but-no-answer). Reader
-requires web research by default. With only an environment key, it can
-read your handwriting and still fail to answer.
+[API key on the tablet](#reader-shows-my-question-but-no-answer). By default,
+Buddy can answer directly or search the web when the question needs it.
 
 ### Handwritten question marks
 
@@ -114,7 +113,7 @@ Answers can use surrounding page content and general knowledge. Values attribute
 to the page should match what is written there. The default model is
 `gpt-5.6-terra`. Use `--model` to override it.
 
-With web research off, the combined preview can answer this example in two model
+With automatic search, the combined preview can answer this example in two model
 calls. The first reads the request and identifies the circled subject. The
 second answers. Earlier Reader builds used a separate handwriting verification
 call. [Combined preview results](https://github.com/s116821/ReMarkableBuddies/pull/330#issuecomment-7448196171) · [Earlier verification and cost](https://github.com/s116821/ReMarkableBuddies/pull/10#issuecomment-5687876514)
@@ -610,8 +609,10 @@ Make sure your reMarkable is not in sleep mode and has a document open.
 
 ### Reader shows my question but no answer
 
-In the combined preview, handwriting recognition and web research can use
-different credentials. If research is required, a failed lookup stops the
+With **Automatic**, the default OpenAI model can use web search in the answer
+request itself. Handwriting recognition has no search tool. Other endpoints
+and unsupported models answer directly. If you explicitly selected **Required**,
+the separate lookup needs a protected key file and a failed lookup stops the
 answer. Connect the tablet to Manager and open **Settings → Model connection → API key**.
 
 1. Under **Credential file reference setup**, choose **Edit file reference**.
@@ -628,7 +629,8 @@ Web research uses the standard OpenAI endpoint. To skip web searches, choose
 Buddy or checking authentication. Make sure Buddy has loaded the saved
 configuration before retrying.
 
-For a single question, you can ask Buddy to skip web research. The model
+For one question, include “No web” or “Don't use the internet” in your
+message. To keep search off for every request, use **Disabled**. The model
 still needs a working connection and key. See [research settings](docs/saved-research-policy.md).
 
 ### "No outlined regions found"

@@ -62,4 +62,18 @@ pub trait LLMEngine {
         );
         self.execute_with_handoff(progress, handoff)
     }
+
+    /// Whether this configured adapter can offer hosted web search in the answer request.
+    fn supports_optional_web(&self) -> bool {
+        false
+    }
+
+    fn execute_with_optional_web(
+        &mut self,
+        _progress: &mut dyn FnMut() -> Result<()>,
+        _handoff: &mut ModelHandoff<'_>,
+        _deadline: std::time::Instant,
+    ) -> Result<String> {
+        anyhow::bail!("model adapter does not support optional web search")
+    }
 }

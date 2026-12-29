@@ -581,7 +581,12 @@ impl<'a> Dispatch<'a> {
                 request,
                 bound_page.as_ref(),
                 &preference,
-                (route_composer, reader_enabled),
+                crate::conversation::receiving::answer::FollowupPolicy::for_request(
+                    route_composer,
+                    reader_enabled,
+                    self.config.research_policy_snapshot()?.policy(),
+                    request,
+                ),
                 self.memory
                     .as_deref()
                     .map(|provider| (provider, memory_document, persisted_user.created_ms)),

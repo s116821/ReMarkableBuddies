@@ -6,6 +6,8 @@ use serde::Serialize;
 use serde_json::json;
 use serde_json::Value as JsonValue;
 
+mod responses;
+
 pub const DEFAULT_MODEL: &str = "gpt-5.6-terra";
 pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 const PNG_DATA_PREFIX: &str = "data:image/png;base64,";
@@ -30,6 +32,8 @@ pub struct OpenAI {
     api_key: String,
     content: Vec<JsonValue>,
     single_request: bool,
+    #[cfg(test)]
+    optional_web_loopback: bool,
 }
 
 impl OpenAI {
@@ -43,6 +47,8 @@ impl OpenAI {
             api_key,
             content: Vec::new(),
             single_request: false,
+            #[cfg(test)]
+            optional_web_loopback: false,
         }
     }
 
@@ -70,6 +76,37 @@ impl OpenAI {
 
     pub fn add_content(&mut self, content: JsonValue) {
         self.content.push(content);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_optional_web_loopback(mut self) -> Self {
+        self.optional_web_loopback = true;
+        self
+    }
+
+    fn responses_endpoint(&self) -> Option<String> {
+        if self.model != DEFAULT_MODEL {
+            return None;
+        }
+        let origin = self.base_url.trim_end_matches('/');
+        if origin == "https://api.openai.com" {
+            return Some(format!("{origin}/v1/responses"));
+        }
+        #[cfg(test)]
+        if self.optional_web_loopback {
+            let url = reqwest::Url::parse(origin).ok()?;
+            if url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path() == "/"
+                && url.query().is_none()
+                && url.fragment().is_none()
+            {
+                return Some(format!("{origin}/v1/responses"));
+            }
+        }
+        None
     }
 }
 
@@ -125,6 +162,30 @@ impl LLMEngine for OpenAI {
     ) -> Result<String> {
         self.execute_guarded(progress, handoff, Some(deadline))
     }
+
+    fn supports_optional_web(&self) -> bool {
+        self.responses_endpoint().is_some()
+    }
+
+    fn execute_with_optional_web(
+        &mut self,
+        progress: &mut dyn FnMut() -> Result<()>,
+        handoff: &mut super::ModelHandoff<'_>,
+        deadline: std::time::Instant,
+    ) -> Result<String> {
+        let endpoint = self
+            .responses_endpoint()
+            .context("model adapter does not support optional web search")?;
+        let body = responses::Request::new(&self.model, &self.content)?;
+        self.execute_request(
+            &body,
+            endpoint,
+            responses::parse,
+            progress,
+            handoff,
+            Some(deadline),
+        )
+    }
 }
 
 pub(crate) fn image_part(base64_image: &str) -> JsonValue {
@@ -148,12 +209,6 @@ impl OpenAI {
         handoff: &mut super::ModelHandoff<'_>,
         deadline: Option<std::time::Instant>,
     ) -> Result<String> {
-        // Refuse before dispatch if the caller has already canceled/lost admission.
-        let preflight = std::time::Instant::now();
-        progress()?;
-        let run = crate::measurement::context();
-        let _timing = crate::measurement::Span::new("provider.wait_with_progress");
-        // The request worker borrows the page images until it is joined.
         let body = ChatRequest {
             max_completion_tokens: 4000,
             messages: [UserMessage {
@@ -162,12 +217,36 @@ impl OpenAI {
             }],
             model: &self.model,
         };
+        self.execute_request(
+            &body,
+            format!("{}/v1/chat/completions", self.base_url),
+            parse_response,
+            progress,
+            handoff,
+            deadline,
+        )
+    }
+
+    fn execute_request(
+        &self,
+        body: &(impl Serialize + Sync),
+        endpoint: String,
+        parse: fn(&str) -> Result<String>,
+        progress: &mut dyn FnMut() -> Result<()>,
+        handoff: &mut super::ModelHandoff<'_>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<String> {
+        // Refuse before dispatch if the caller has already canceled/lost admission.
+        let preflight = std::time::Instant::now();
+        progress()?;
+        let run = crate::measurement::context();
+        let _timing = crate::measurement::Span::new("provider.wait_with_progress");
+        // The request worker borrows the page images until it is joined.
         debug!(
             "Request: model={} content_parts={}",
             self.model,
             self.content.len()
         );
-        let endpoint = format!("{}/v1/chat/completions", self.base_url);
         let api_key = &self.api_key;
         let timeout = self.timeout;
         // An admitted deadline owns one submission. Transport redirects or
@@ -216,7 +295,7 @@ impl OpenAI {
                         let mut response = client
                             .post(endpoint)
                             .bearer_auth(api_key)
-                            .json(&body)
+                            .json(body)
                             .send()
                             .await
                             .map_err(provider_error)?
@@ -240,7 +319,7 @@ impl OpenAI {
                         }
                         let text =
                             String::from_utf8(bytes).context("Decode model response text")?;
-                        parse_response(&text)
+                        parse(&text)
                     };
                     tokio::pin!(request);
                     tokio::select! {

@@ -224,7 +224,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             max_evidence_bytes: 16 * 1024,
         };
         let context =
-            if directive == ResearchDirective::NoInternet || policy == ResearchPolicy::Disabled {
+            if directive == ResearchDirective::NoInternet || policy != ResearchPolicy::Required {
                 context.with_research(
                     ResearchInput {
                         policy,
@@ -279,6 +279,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             matches!(
                 context.research().status(),
                 research::Status::Disabled
+                    | research::Status::Offered
                     | research::Status::Complete
                     | research::Status::CompleteEmpty
                     | research::Status::Partial

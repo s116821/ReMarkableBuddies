@@ -730,7 +730,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             staged_question = staged.transpose();
             if let Some((answer, evidence)) =
-                research::if_required(local, research_policy, intent, |dispatch| {
+                research::with_web_policy(local, research_policy, intent, |dispatch| {
                     dispatch.require_ledger(&self.ledger)?;
                     let evidence = research::prepare(
                         &self.ledger,

@@ -38,7 +38,7 @@ fn options() -> rr::ResearchOptions {
 }
 fn input(provider: Option<&dyn rr::Provider>) -> rr::ResearchInput<'_> {
     rr::ResearchInput {
-        policy: rr::ResearchPolicy::default(),
+        policy: rr::ResearchPolicy::Required,
         directive: rr::ResearchDirective::default(),
         provider,
         options: options(),
@@ -93,7 +93,7 @@ fn refusal(value: Result<rr::FrozenResearchContext>) -> rr::ResearchRefusal {
 }
 
 #[test]
-fn default_requires_one_provider_attempt_and_retains_exact_prior_bytes() {
+fn required_makes_one_provider_attempt_and_retains_exact_prior_bytes() {
     let fixture = Fixture::new();
     let ledger = fixture.ledger();
     let prior = context(&ledger, "  café acceleration?\n");

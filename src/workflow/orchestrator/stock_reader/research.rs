@@ -8,7 +8,7 @@ use crate::{
         receiving::{
             answer::{self, AnswerRefusal, FollowupAttachments},
             memory::research::{
-                ResearchDirective, ResearchOptions, ResearchPolicy, ResearchRefusal,
+                ResearchDirective, ResearchInput, ResearchOptions, ResearchPolicy, ResearchRefusal,
             },
             FollowupMedia, FrozenRequestContext, ReceivingBudget, RequestSource,
         },
@@ -24,7 +24,7 @@ use std::cell::{Cell, RefCell};
 #[cfg(test)]
 pub(crate) use crate::workflow::reader_intent::Intent as FixtureIntent;
 
-pub(crate) fn if_required<T>(
+pub(crate) fn with_web_policy<T>(
     local: Option<&Dispatch<'_>>,
     policy: ResearchPolicy,
     intent: Option<Intent>,
@@ -33,14 +33,14 @@ pub(crate) fn if_required<T>(
     let Some(dispatch) = local else {
         return Ok(None);
     };
-    if requires_lookup(policy, intent)? {
+    if uses_web_policy(policy, intent)? {
         run(dispatch).map(Some)
     } else {
         Ok(None)
     }
 }
 
-pub(in crate::workflow::orchestrator) fn requires_lookup(
+pub(in crate::workflow::orchestrator) fn uses_web_policy(
     policy: ResearchPolicy,
     intent: Option<Intent>,
 ) -> Result<bool> {
@@ -116,38 +116,55 @@ pub(in crate::workflow::orchestrator) fn answer_selected(
         max_evidence_bytes: 16 * 1024,
     };
     check()?;
-    let context = selected
-        .run_model_with_guard(
-            &mut check,
-            joined,
-            confirm,
-            |progress, handoff, deadline| {
-                followup_research::lookup_required(
-                    context,
-                    policy.config(),
-                    &OrdinarySearch::for_installed_page(),
-                    options,
-                    deadline,
-                    progress,
-                    &mut |submit| {
-                        handoff(submit)?;
-                        started(deadline);
-                        Ok(())
-                    },
-                )
+    let automatic =
+        policy.config().research_policy_snapshot()?.policy() == ResearchPolicy::Automatic;
+    let context = if automatic {
+        // The caller already checked the current question's web intent. Under
+        // Automatic, the answer itself owns the only model handoff.
+        context.with_research(
+            ResearchInput {
+                policy: ResearchPolicy::Automatic,
+                directive: ResearchDirective::UsePolicy,
+                provider: None,
+                options,
             },
-        )
-        .map_err(|error| {
-            if matches!(
-                error.downcast_ref::<ResearchRefusal>(),
-                Some(ResearchRefusal::Unavailable)
-            ) {
-                RequestFailure(AttemptReason::RequestFailed).into()
-            } else {
-                error
-            }
-        })
-        .context("send selected notebook web lookup")?;
+            followup_research::budget(),
+            count,
+        )?
+    } else {
+        selected
+            .run_model_with_guard(
+                &mut check,
+                joined,
+                confirm,
+                |progress, handoff, deadline| {
+                    followup_research::lookup_required(
+                        context,
+                        policy.config(),
+                        &OrdinarySearch::for_installed_page(),
+                        options,
+                        deadline,
+                        progress,
+                        &mut |submit| {
+                            handoff(submit)?;
+                            started(deadline);
+                            Ok(())
+                        },
+                    )
+                },
+            )
+            .map_err(|error| {
+                if matches!(
+                    error.downcast_ref::<ResearchRefusal>(),
+                    Some(ResearchRefusal::Unavailable)
+                ) {
+                    RequestFailure(AttemptReason::RequestFailed).into()
+                } else {
+                    error
+                }
+            })
+            .context("send selected notebook web lookup")?
+    };
     check()?;
     let draft = selected
         .run_model_with_guard(
@@ -162,7 +179,15 @@ pub(in crate::workflow::orchestrator) fn answer_selected(
                     preference,
                     count,
                     &mut |_| progress(),
-                    handoff,
+                    &mut |submit| {
+                        handoff(submit)?;
+                        // Progress and newer-Submit polling start at the first
+                        // accepted handoff. Required already started at lookup.
+                        if automatic {
+                            started(deadline);
+                        }
+                        Ok(())
+                    },
                     deadline,
                 )
             },
@@ -292,7 +317,7 @@ pub(crate) fn answer(
             Err(RequestFailure(AttemptReason::ProviderFailure).into())
         }
         Err(error)
-            if handoffs.get() == 2
+            if handoffs.get() == 1 + usize::from(policy == ResearchPolicy::Required)
                 && matches!(
                     error.downcast_ref::<AnswerRefusal>(),
                     Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)

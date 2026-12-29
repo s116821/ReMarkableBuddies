@@ -2315,7 +2315,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let lookup = if let Some(source) = source {
             let (policy, _) = attempt.selected_first_answer()?.first_output_admission()?;
             let saved = policy.config().research_policy_snapshot()?.policy();
-            stock_reader::research::requires_lookup(saved, source.intent)?
+            stock_reader::research::uses_web_policy(saved, source.intent)?
                 .then_some(&source.binding)
         } else {
             None

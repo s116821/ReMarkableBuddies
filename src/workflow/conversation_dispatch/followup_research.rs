@@ -215,7 +215,7 @@ pub(in crate::workflow) fn answer(
     let directive = research.directive;
     let deadline = research.deadline;
     let context =
-        if directive == ResearchDirective::NoInternet || policy == ResearchPolicy::Disabled {
+        if directive == ResearchDirective::NoInternet || policy != ResearchPolicy::Required {
             context.with_research(
                 ResearchInput {
                     policy,

@@ -2070,8 +2070,8 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn require_fixture_research(store: &Store, path: &Path, opt_out: bool) -> Result<()> {
     let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    // Exercise the installed default. An explicit opt-out needs no credentials.
-    config.as_object_mut().unwrap().remove("research_policy");
+    // These cases exercise the explicit Required path. An opt-out needs no credentials.
+    config["research_policy"] = json!("required");
     if !opt_out {
         files::atomic(
             &store.paths.credentials.join("fixture_model_key"),
@@ -2124,6 +2124,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
     struct ResearchModel<'a> {
         reading: String,
         researches: bool,
+        automatic: bool,
         question: &'a str,
         saved: Rc<RefCell<Vec<String>>>,
         peer: &'a SearchPeer,
@@ -2150,6 +2151,31 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
             panic!("unguarded Shared Reader request")
         }
 
+        fn supports_optional_web(&self) -> bool {
+            self.automatic
+        }
+
+        fn execute_with_optional_web(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+            _deadline: Instant,
+        ) -> Result<String> {
+            assert!(self.automatic);
+            progress()?;
+            handoff(&mut || {
+                assert_eq!(self.calls.get(), 1);
+                assert!(self
+                    .saved
+                    .borrow()
+                    .concat()
+                    .contains(&format!("Q: {}\n", self.question)));
+                self.calls.set(2);
+                Ok(())
+            })?;
+            Ok(ANSWER.to_owned())
+        }
+
         fn execute_with_handoff(
             &mut self,
             progress: &mut dyn FnMut() -> Result<()>,
@@ -2166,6 +2192,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                     Ok(self.reading.clone())
                 }
                 2 => {
+                    assert!(!self.automatic, "Automatic bypassed the optional tool");
                     let saved = self.saved.borrow().concat();
                     assert!(saved.contains(&format!("Q: {}\n", self.question)));
                     assert!(!saved.contains("\nA: "));
@@ -2191,13 +2218,14 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
         }
     }
 
-    for (disabled, opt_out, refused) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (automatic, disabled, opt_out, refused) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
     ] {
-        let researches = !disabled && !opt_out;
+        let researches = !automatic && !disabled && !opt_out;
         let SharedReaderFixture {
             store,
             document,
@@ -2207,7 +2235,11 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
             path,
             ..
         } = shared_reader_fixture()?;
-        if !disabled {
+        if automatic {
+            let mut config: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            config.as_object_mut().unwrap().remove("research_policy");
+            files::atomic_json(&path, &config)?;
+        } else if !disabled {
             require_fixture_research(&store, &path, opt_out)?;
         }
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
@@ -2254,6 +2286,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
             |_| ResearchModel {
                 reading: json!({"intent":"reader","reading":reading}).to_string(),
                 researches,
+                automatic,
                 question,
                 saved: saved.clone(),
                 peer: &peer,

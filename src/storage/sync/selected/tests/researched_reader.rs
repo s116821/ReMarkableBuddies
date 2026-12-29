@@ -1113,7 +1113,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         (None, ResearchPolicy::Required, Intent::NoRestriction),
     ] {
         let required =
-            stock_research_fixture::if_required::<String>(route, policy, Some(intent), |_| {
+            stock_research_fixture::with_web_policy::<String>(route, policy, Some(intent), |_| {
                 panic!("excluded route entered required lookup")
             })?;
         let mut model = FinalAnswer {
@@ -1164,7 +1164,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
     assert!(peer.requests.lock().unwrap().is_empty());
 
     let mut model = FinalAnswer::default();
-    let (answer, mut evidence) = stock_research_fixture::if_required(
+    let (answer, mut evidence) = stock_research_fixture::with_web_policy(
         Some(&dispatch),
         policy,
         Some(Intent::NoRestriction),

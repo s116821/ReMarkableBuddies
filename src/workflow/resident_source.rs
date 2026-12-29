@@ -7632,7 +7632,12 @@ pub(crate) mod tests {
             &crate::config::Personalization::default()
                 .snapshot()
                 .unwrap(),
-            (false, true),
+            crate::conversation::receiving::answer::FollowupPolicy::for_request(
+                false,
+                true,
+                Default::default(),
+                "Why again?",
+            ),
             None,
             &mut || Ok(()),
         )
