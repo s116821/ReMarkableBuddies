@@ -943,6 +943,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
     files::atomic_json(
         &path,
         &json!({"paths": f.a.paths,
+        "research_policy":"disabled",
         "reader":{"selection":scope},
         "product_settings":{"reader_enabled":true,"writer_enabled":true}}),
     )?;
@@ -2218,7 +2219,9 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
             Some(crate::workflow::FirstAnswerFixture {
                 writes: Default::default(),
                 saved: Some(saved.clone()),
-                notice: None,
+                // The fixture completes pending editor saves on failed turns
+                // only when the notice observer is active.
+                notice: refused.then(Default::default),
                 early_draft: None,
                 depart_during_question: false,
                 progress_events: None,
@@ -2286,6 +2289,14 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                 && turn.exchange == answer.exchange && turn.outcome == Outcome::Failed)));
             assert_eq!(answer.outcome, Outcome::Failed);
             let message = answer.text.as_deref().context("missing failure message")?;
+            assert_eq!(
+                message,
+                crate::conversation_feedback::describe_reason(
+                    &crate::conversation::AttemptReason::RequestFailed,
+                    false
+                )
+                .2
+            );
             assert!(saved
                 .borrow()
                 .concat()
