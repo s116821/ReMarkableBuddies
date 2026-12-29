@@ -3533,10 +3533,28 @@ impl ResidentSourceOwner {
             admitted_progress(end, || self.progress(health))
                 .and_then(|()| shown.watch.check_prefix(&shown.typed))
         };
-        self.opened_output.as_mut().unwrap().prefix = Some(shown);
-        if confirmed.is_err() {
+        if let Err(error) = &confirmed {
+            use super::resident_output::development::saved_reader::InexactSave;
+            // The write guard also closes on readback failures. Do not infer
+            // a page turn from it or include document text in the journal.
+            let reason = if error.is::<InexactSave>() {
+                "saved content differs"
+            } else if error.is::<super::resident_request::DeadlineExpired>() {
+                "deadline expired"
+            } else if error.is::<ForegroundInterrupted>() {
+                "foreground interrupted"
+            } else {
+                "readback or progress check failed"
+            };
+            let stage = if shown.question.is_some() {
+                "question"
+            } else {
+                "heading"
+            };
+            log::warn!("Reader {stage} save unconfirmed: {reason}");
             self.foreground_interrupted = true;
         }
+        self.opened_output.as_mut().unwrap().prefix = Some(shown);
         confirmed.context("Buddy could not confirm the submitted text on the open page")
     }
 
