@@ -1506,12 +1506,9 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
             .collect();
         turns.sort_by_key(|turn| turn.sequence);
         assert_eq!(turns.len(), 3 * requests.len());
-        for (i, exchange) in turns.chunks_exact(3).enumerate() {
+        for (i, [user, normalization, draft]) in turns.as_chunks::<3>().0.iter().enumerate() {
             let note = if i == 0 { markdown.as_str() } else { second };
             let stored = note.replacen("\n\n", &format!("\n\n{about}"), 1);
-            let [user, normalization, draft] = exchange else {
-                unreachable!()
-            };
             assert_eq!(user.role, Role::User);
             assert_eq!(user.mode, Mode::Writer);
             assert_eq!(user.outcome, Outcome::Interpreted);
