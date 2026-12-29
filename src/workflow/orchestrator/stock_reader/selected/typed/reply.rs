@@ -742,7 +742,7 @@ impl SharedStockReader {
 
     #[cfg(test)]
     pub(crate) fn check_blank_answer(
-        &self,
+        &mut self,
         token: &SelectionToken,
         request: &SelectedReaderRequest,
         opened: &Selection,
@@ -801,6 +801,10 @@ impl SharedStockReader {
             .context("Missing typed question")?;
         let heading = format!("{title}\n\n");
         let prefix = crate::workflow::resident_output::format_question(question);
+        // The claim fixture has no editor scene. Use the cleared Blank Start
+        // page for both the live insertion boundary and the saved readback.
+        self.previous = native_text::read(&staged_question_scene(&heading))?;
+        history_heading_steps(&self.previous)?;
         let revision = digest(&staged_question_scene(&format!("{heading}{prefix}")));
         let mut shown = live.clone();
         shown.content_revision = Some(revision.clone());
@@ -842,7 +846,7 @@ impl SharedStockReader {
             &path,
             (meta.uid(), meta.gid()),
             Some(&revision),
-            Some(&native_text::read(&staged_question_scene(&heading))?),
+            Some(&self.previous),
             SavedText::SubmittedReply(&format!("{prefix}{tail}")),
             false,
             2,
