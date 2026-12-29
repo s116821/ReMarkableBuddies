@@ -3,7 +3,7 @@ use super::super::{
     conversation_dispatch::followup_research,
     orchestrator::{
         source_recognition::{parse_source_submission, routing_with_reader_prompt, SourceIntent},
-        AnalysisResult, Orchestrator,
+        AnalysisResult, BoundContext, Orchestrator,
     },
     resident_output::development::NativeOutputBackend,
 };
@@ -22,7 +22,7 @@ use std::{cell::RefCell, time::Instant};
 
 pub(in crate::workflow) struct BoundReading {
     analysis: BoundAnalysis,
-    history: Option<String>,
+    source: BoundContext,
     handwriting: Option<crate::handwriting::ConfirmedContext>,
     first_answer: Option<FirstAnswerPage>,
 }
@@ -116,13 +116,13 @@ impl BoundReading {
         self,
     ) -> (
         BoundAnalysis,
-        Option<String>,
+        BoundContext,
         Option<crate::handwriting::ConfirmedContext>,
         Option<FirstAnswerPage>,
     ) {
         (
             self.analysis,
-            self.history,
+            self.source,
             self.handwriting,
             self.first_answer,
         )
@@ -724,10 +724,15 @@ impl Opened {
                 if report_reading && text.trim().eq_ignore_ascii_case("NONE") {
                     return Err(super::feedback::RequestFailure(AttemptReason::NoSelection).into());
                 }
+                let (analysis, intent) =
+                    Orchestrator::<M>::validate_bound_reading(&text).map_err(unreadable)?;
                 Ok(Intent::Reader(Box::new(BoundReading {
-                    analysis: Orchestrator::<M>::validate_bound_reading(&text)
-                        .map_err(unreadable)?,
-                    history: self.history.clone(),
+                    analysis,
+                    source: BoundContext {
+                        binding: self.binding.clone(),
+                        history: self.history.clone(),
+                        intent,
+                    },
                     handwriting,
                     first_answer: None,
                 })))

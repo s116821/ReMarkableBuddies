@@ -197,6 +197,14 @@ fn validate_result_data(
     Ok(())
 }
 
+fn captured_document(record: &crate::conversation::Record) -> Result<Uuid> {
+    match record {
+        crate::conversation::Record::ResidentCapture(capture) => Ok(capture.before.document),
+        crate::conversation::Record::Source(image) => Ok(image.observation.document),
+        _ => Err(CompositionRefusal::IncompatibleRequest.into()),
+    }
+}
+
 impl FrozenRequestContext {
     /// One previously queried selected memory view, retained by its Attempt
     /// through actual dispatch and publication. This function never queries.
@@ -225,7 +233,7 @@ impl FrozenRequestContext {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn with_selected_stock_memory(
+    pub(crate) fn with_selected_notebook_memory(
         self,
         input: Option<(Uuid, &memory::Query, &memory::QueryResult)>,
         budget: CombinedBudget,
@@ -234,14 +242,11 @@ impl FrozenRequestContext {
         let SourceAssociation::CapturedPage { source_record, .. } = &self.frame.source else {
             return Err(CompositionRefusal::IncompatibleRequest.into());
         };
-        let crate::conversation::Record::Source(image) = source_record.as_ref() else {
-            return Err(CompositionRefusal::IncompatibleRequest.into());
-        };
         ensure!(
             self.frame.scope == "selected-historical",
             CompositionRefusal::IncompatibleRequest
         );
-        let document = image.observation.document;
+        let document = captured_document(source_record)?;
         self.with_selected_memory_for_document(document, input, budget, token_count)
     }
 
@@ -385,15 +390,7 @@ impl FrozenRequestContext {
                     document: match self.source() {
                         SourceAssociation::NoDocument => None,
                         SourceAssociation::CapturedPage { source_record, .. } => {
-                            Some(match source_record.as_ref() {
-                                crate::conversation::Record::ResidentCapture(capture) => {
-                                    capture.before.document
-                                }
-                                crate::conversation::Record::Source(image) => {
-                                    image.observation.document
-                                }
-                                _ => return Err(CompositionRefusal::IncompatibleRequest.into()),
-                            })
+                            Some(captured_document(source_record)?)
                         }
                         SourceAssociation::Original { expected, .. } => Some(expected.document),
                     },

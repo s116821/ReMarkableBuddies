@@ -1228,15 +1228,22 @@ fn compose_answer<M: LLMEngine>(
         .filter(|view| !view.context.facts.is_empty());
     let mut request_failure = None;
     let answer = match research {
-        Ok(true) => research::answer_selected(
-            ledger,
-            engine,
-            attempt,
-            binding,
-            (&reading.question, preference),
-            memory,
-            progress,
-        ),
+        Ok(true) => {
+            let owner = std::cell::RefCell::new(&mut *progress);
+            research::answer_selected(
+                ledger,
+                engine,
+                attempt,
+                binding,
+                (&reading.question, preference),
+                memory,
+                research::SelectedProgress {
+                    poll: &mut || (owner.borrow_mut())(),
+                    confirm: &mut || (owner.borrow_mut())(),
+                    started: &|_| {},
+                },
+            )
+        }
         Ok(false) => crate::memory::context::answer_with_resident_handoff(
             engine,
             &reading.question,

@@ -2399,14 +2399,22 @@ fn assert_success(
     context
 }
 
-struct SearchPeer {
-    endpoint: String,
+pub(super) struct SearchPeer {
+    pub(super) endpoint: String,
     stop: Arc<AtomicBool>,
-    requests: Arc<Mutex<Vec<Value>>>,
+    pub(super) requests: Arc<Mutex<Vec<Value>>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 impl SearchPeer {
-    fn new(events: Events, mut change: Option<Box<dyn FnMut() + Send>>) -> Self {
+    fn new(events: Events, change: Option<Box<dyn FnMut() + Send>>) -> Self {
+        Self::with_status(events, change, 200)
+    }
+
+    pub(super) fn with_status(
+        events: Events,
+        mut change: Option<Box<dyn FnMut() + Send>>,
+        status: u16,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
@@ -2434,7 +2442,7 @@ impl SearchPeer {
                         {"type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":json!({"sources":[{"url":"https://example.invalid/alpha","title":"Fixture research","excerpt":"Provider fixture summary, unverified"}]}).to_string()}]}]})).unwrap();
                         write!(
                             stream,
-                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         )
                         .unwrap();
