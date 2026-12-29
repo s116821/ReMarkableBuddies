@@ -1889,28 +1889,13 @@ impl StockWrite {
             check()
         };
         guard()?;
-        let mut require_revision = || -> Result<()> {
-            self.scene.watch.strict_prewrite()?;
-            ensure!(
-                !self.scene.watch.ready()?
-                    && target
-                        .notebook
-                        .scene(target.opened)?
-                        .as_deref()
-                        .map(digest)
-                        .as_deref()
-                        == before,
-                "Stock Reader target changed before typing"
-            );
-            Ok(())
-        };
-        require_revision()?;
+        self.scene.require_revision(target, before)?;
         if let StockCursor::AfterHeading(steps) = self.cursor {
             self.keyboard
                 .try_borrow_mut()?
                 .move_after_stock_heading(steps, &mut guard)?;
             guard()?;
-            require_revision()?;
+            self.scene.require_revision(target, before)?;
         }
         let mut keyboard = self.keyboard.try_borrow_mut()?;
         write_stock(
@@ -1921,7 +1906,7 @@ impl StockWrite {
             |guard| {
                 starting(&mut || {
                     guard()?;
-                    require_revision()
+                    self.scene.require_revision(target, before)
                 })
             },
         )?;
@@ -2062,6 +2047,26 @@ impl StockWrite {
 }
 
 impl StockScene {
+    fn require_revision(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        before: Option<&str>,
+    ) -> Result<()> {
+        self.watch.strict_prewrite()?;
+        ensure!(
+            !self.watch.ready()?
+                && target
+                    .notebook
+                    .scene(target.opened)?
+                    .as_deref()
+                    .map(digest)
+                    .as_deref()
+                    == before,
+            "Stock Reader target changed before input"
+        );
+        Ok(())
+    }
+
     fn saved_target(&mut self, notebook: &Notebook, opened: &Selection) -> Result<bool> {
         ensure!(
             self.path == notebook.scene_path(opened)?,

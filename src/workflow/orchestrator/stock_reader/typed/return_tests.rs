@@ -200,6 +200,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             ..writer.observation.clone()
         };
         let visit = super::TypedVisit::Native {
+            answer_target: None,
             config: &crate::config::Config::default(),
             editor: target.opened.session.clone(),
             keyboard: super::ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
@@ -354,9 +355,11 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
 fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -> Result<()> {
     let title = crate::conversation_layout::CONVERSATION_TITLE;
     let question = "Double that.";
-    let prefix = format!("{title}\n\n{}", format_question(question));
+    let staged = format_question(question);
+    let prefix = format!("{title}\n\n{staged}");
     let history = "Q: What is 24 / 6?\n\nA: 4\n";
-    let tail = format_answer_after_question("8");
+    let answer = "2 × 4 = 8";
+    let tail = format_answer_after_question(answer);
 
     // Keep one real pen stroke among the non-text scene records while using
     // the standard staged-question fixture for the managed text.
@@ -385,19 +388,34 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         document: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
         page: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
     };
+    assert!(!Keyboard::rm2_maps_text(answer));
+    let insert =
+        |prior: &str, reply: &str| super::typed_answer_edit(target, title, prior, &staged, reply);
+    let native = insert(history, answer).expect("native math answer");
+    assert_eq!(native.page, target);
+    assert_eq!(native.before, prefix);
+    assert_eq!(native.text, tail);
+    assert_eq!(native.after, history);
+
+    let mut longest = "×".repeat(512 - format_answer_after_question("").len());
+    assert!(insert(history, &longest).is_some());
+    longest.push('×');
+    assert!(insert(history, &longest).is_none());
+    let mut full = "a".repeat(60_000 - prefix.len() - tail.len());
+    assert!(insert(&full, answer).is_some());
+    full.push('a');
+    assert!(insert(&full, answer).is_none());
+
     let heading = format!("{title}\n\n");
     let first = native_text::read(&scene(&heading))?;
-    let (edit, paragraphs) = return_edit(target, &first, question, "8", true, Some("About: 4"))?;
+    let (edit, paragraphs) = return_edit(target, &first, question, answer, true, Some("About: 4"))?;
     assert_eq!(edit.before, heading);
     assert_eq!(paragraphs, 2);
     assert!(edit.after.is_empty());
-    assert_eq!(
-        edit.text,
-        format!("About: 4\n{}{tail}", format_question(question))
-    );
-    assert!(return_edit(target, &first, question, "8", false, None).is_err());
+    assert_eq!(edit.text, format!("About: 4\n{staged}{tail}"));
+    assert!(return_edit(target, &first, question, answer, false, None).is_err());
     let changed = native_text::read(&scene(&format!("{heading}my draft")))?;
-    assert!(return_edit(target, &changed, question, "8", true, None).is_err());
+    assert!(return_edit(target, &changed, question, answer, true, None).is_err());
     assert_eq!(
         question_boundary(&previous, question, false)?,
         (prefix.clone(), history.into(), 3)
@@ -420,7 +438,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let path = directory.join("answer.rm");
     let result = (|| -> Result<()> {
-        let saved = scene(&format!("{prefix}{tail}{history}"));
+        let saved = scene(&format!("{}{}{}", native.before, native.text, native.after));
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -533,7 +551,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         // An uninterrupted turn verifies the whole exchange against the older
         // history, rather than just the answer against the staged question.
         let older = scene(&format!("{title}\n\n{history}"));
-        let exchange = super::format_exchange(question, "8");
+        let exchange = super::format_exchange(question, answer);
         let verify = |expected| {
             read_revision_at(
                 &path,
