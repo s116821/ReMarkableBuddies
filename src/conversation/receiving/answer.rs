@@ -200,6 +200,24 @@ impl FollowupPolicy {
     }
 }
 
+// Bind "only" to the source it limits. "Use only this page" opts out,
+// but "cite only the official release page" still permits a search.
+fn local_source_only(words: &[&str], only: usize) -> bool {
+    // Keep the existing conservative default for ambiguous material.
+    // Respect an explicit reference to local material ("my release notes").
+    let local_source = |i: usize| match words[i] {
+        "supplied" | "provided" | "notebook" => true,
+        "page" | "document" | "material" | "notes" => match &words[..i] {
+            [.., "this" | "that" | "these" | "those" | "my" | "our" | "attached" | "provided"
+            | "supplied", _] => true,
+            [.., "official" | "release" | "web" | "online" | "download" | "product"] => false,
+            _ => true,
+        },
+        _ => false,
+    };
+    (only.saturating_sub(4)..words.len().min(only + 7)).any(local_source)
+}
+
 fn declines_web(request: &str) -> bool {
     let normalized = request.to_ascii_lowercase().replace(['’', '\''], "");
     let words: Vec<_> = normalized
@@ -211,12 +229,7 @@ fn declines_web(request: &str) -> bool {
     // directions in the current message.
     words.iter().enumerate().any(|(i, word)| match *word {
         "offline" => true,
-        "only" => words[i.saturating_sub(4)..].iter().take(10).any(|w| {
-            matches!(
-                *w,
-                "page" | "document" | "material" | "notebook" | "notes" | "supplied" | "provided"
-            )
-        }),
+        "only" => local_source_only(&words, i),
         "web" | "internet" => words.get(i + 1) == Some(&"off"),
         "no" | "not" | "dont" | "without" | "never" | "avoid" | "skip" | "disable" | "off"
         | "refrain" => {
@@ -1203,6 +1216,16 @@ mod guarded_tests {
                 r#"{"kind":"reader-web"}"#,
                 &[false, true],
             ),
+            (
+                "Search the web for the latest Rust version and cite only the official release page.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            (
+                "Check online and cite the release notes only.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
         ] {
             let mut calls = Vec::new();
             let result = send_followup(
@@ -1228,6 +1251,15 @@ mod guarded_tests {
             "Turn off web search",
             "Do not look this up",
             "Use only the supplied material",
+            "Answer using this page only",
+            "Use page 2 only",
+            "Use the page on the left only",
+            "Use only local notes",
+            "Use only my release notes",
+            "Use only the uploaded document",
+            "Only use what's in my notebook",
+            "Use my notes only, even for the latest release",
+            "Don't search the web. Cite only the official release page.",
             "Do not use external sources",
             "Don't use the internet",
             "No web",
