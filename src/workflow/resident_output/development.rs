@@ -1780,7 +1780,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn supports_local_insertion(&self, runtime: &RuntimeIdentity) -> bool {
+    fn supports_reader_insertion(&self, runtime: &RuntimeIdentity) -> bool {
         matches!(self.pin.as_ref(), OutputPin::Installed(pin) if pin.admits(runtime))
             && crate::workflow::resident_source::editor::matches_preview(runtime)
     }
@@ -2406,7 +2406,38 @@ struct SharedInsertion {
 }
 
 #[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) fn first_question_editor(
+    binding: &BindingReceipt,
+    page: remarkable_open_sdk::PageKey,
+    prefix: &str,
+) -> Option<Box<dyn ResidentRenderer>> {
+    if DisplayFormat::Unified.for_receipt(binding) != DisplayFormat::Unified
+        || !prefix.starts_with(&format!(
+            "{}\n\n",
+            crate::conversation_layout::CONVERSATION_TITLE
+        ))
+    {
+        return None;
+    }
+    Some(Box::new(SharedInsertion {
+        conversation: binding.conversation,
+        page,
+        before: prefix.to_owned(),
+        after: String::new(),
+    }))
+}
+
+#[cfg(feature = "installed-resident-output")]
 impl ResidentRenderer for SharedInsertion {
+    fn editor_tail_fits(&self, text: &str) -> Option<bool> {
+        Some(
+            !text.contains('\0')
+                && text.chars().count() <= KEYBOARD_MAX_CHARACTERS
+                && self.before.len() + text.len() + self.after.len()
+                    <= crate::workflow::resident_source::EDIT_BYTES,
+        )
+    }
+
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
         lease.insert_shared(
             self.conversation,
@@ -4103,6 +4134,33 @@ mod tests {
     fn page_text_checks_the_exact_destination_and_preserves_a_fitting_answer() {
         let display = DisplayFormat::Unified;
         let draft = "x".repeat(512);
+        #[cfg(feature = "installed-resident-output")]
+        {
+            let mut editor = SharedInsertion {
+                conversation: Uuid::new_v4(),
+                page: remarkable_open_sdk::PageKey {
+                    document: remarkable_open_sdk::Uuid::parse(
+                        "00000000-0000-0000-0000-000000000001",
+                    )
+                    .unwrap(),
+                    page: remarkable_open_sdk::Uuid::parse("00000000-0000-0000-0000-000000000002")
+                        .unwrap(),
+                },
+                before: "ReMarkableBuddies\n\nQ: double that\n".into(),
+                after: String::new(),
+            };
+            let tail = format_answer_after_question("4 × 2 = 8");
+            assert_eq!(editor.editor_tail_fits(&tail), Some(true));
+            assert_eq!(editor.editor_tail_fits(&draft), Some(true));
+            assert_eq!(editor.editor_tail_fits(&format!("{draft}!")), Some(false));
+            assert_eq!(editor.editor_tail_fits("x\0"), Some(false));
+            editor.after = "x".repeat(
+                crate::workflow::resident_source::EDIT_BYTES - editor.before.len() - tail.len(),
+            );
+            assert_eq!(editor.editor_tail_fits(&tail), Some(true));
+            editor.after.push('x');
+            assert_eq!(editor.editor_tail_fits(&tail), Some(false));
+        }
         let plain = ResidentOutputText::Plain(&draft);
         assert_eq!(
             display

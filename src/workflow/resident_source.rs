@@ -581,6 +581,7 @@ impl DisplayedReaderPrefix {
 #[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) struct SelectedReaderPrefix {
     reused: Option<SelectedFirstOutputTarget>,
+    first_answer_editor: Option<Box<dyn super::resident_output::ResidentRenderer>>,
     // A heading is not a question or a baseline for an early typed Submit.
     pub(in crate::workflow) question: Option<String>,
     typed: String,
@@ -590,6 +591,19 @@ pub(in crate::workflow) struct SelectedReaderPrefix {
 
 #[cfg(feature = "installed-resident-output")]
 impl SelectedReaderPrefix {
+    pub(in crate::workflow) fn editor_tail_fits(&self, tail: &str, answer: bool) -> Option<bool> {
+        if answer && self.use_first_editor(tail) {
+            return Some(true);
+        }
+        self.output.renderer.editor_tail_fits(tail)
+    }
+
+    fn use_first_editor(&self, tail: &str) -> bool {
+        self.first_answer_editor
+            .as_ref()
+            .is_some_and(|e| e.editor_tail_fits(tail) == Some(true))
+    }
+
     pub(in crate::workflow) fn saved_question(
         &self,
     ) -> Option<&crate::conversation::SourceObservation> {
@@ -4281,7 +4295,13 @@ impl ResidentSourceOwner {
                 ResidentOutputText::Plain(tail) => tail,
                 _ => anyhow::bail!("selected Reader tail changed"),
             };
+            // Only switch a fresh page to editor output for a fitting reply.
+            // A provider failure or saved-answer notice keeps its original writer.
+            let use_editor = first_answer && staged.use_first_editor(tail);
             let mut output = staged.output;
+            if use_editor {
+                output.renderer = staged.first_answer_editor.context("Reader editor absent")?;
+            }
             let mut progress = || admitted_progress(end, || self.progress(health));
             if let Some(claim) = staged.reused {
                 let saved =
@@ -4381,18 +4401,32 @@ impl ResidentSourceOwner {
         } else {
             output.renderer.render_output(text, &mut lease)?
         }
-        .context("selected Reader output had no exact keyboard text")?;
+        .context("selected Reader output had no exact text")?;
         let released = matches!(lease.reply_save, ReplySavePhase::Released);
         if !released {
             lease.current()?;
         }
         let render_session = runtime_session(&lease.runtime);
         let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
+        let new_question = staged_question.is_some()
+            && reuse_claim.is_none()
+            && backend.supports_reader_insertion(&lease.runtime);
         drop(lease);
         let pending = pending.context("selected Reader output lacked admission")?;
         let expected = match previous {
             Some(prefix) => prefix + &expected,
             None => expected,
+        };
+        // A reused page already has its two-sided editor boundary. For a
+        // first question, keep the same save watch and require an empty suffix.
+        let first_answer_editor = if new_question {
+            super::resident_output::development::first_question_editor(
+                receipt,
+                target.page(),
+                &expected,
+            )
+        } else {
+            None
         };
         if opening_heading || staged_question.is_some() {
             ensure!(
@@ -4401,6 +4435,7 @@ impl ResidentSourceOwner {
             );
             *prefix = Some(SelectedReaderPrefix {
                 reused: reuse_claim,
+                first_answer_editor,
                 question: staged_question.map(str::to_owned),
                 typed: expected,
                 output,
@@ -4589,7 +4624,7 @@ impl ResidentSourceOwner {
             self.installed_output_selected()
                 && page.association.receipt().source.evidence_procedure
                     == super::resident_output::development::UNIFIED_BINDING_PROCEDURE
-                && backend.supports_local_insertion(&page.placement.runtime)
+                && backend.supports_reader_insertion(&page.placement.runtime)
         });
         #[cfg(feature = "installed-resident-output")]
         let editor_question = self
@@ -8619,7 +8654,7 @@ pub(crate) mod tests {
             Ok(!self.refuse_new_reader_text)
         }
         #[cfg(feature = "installed-resident-output")]
-        fn supports_local_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
+        fn supports_reader_insertion(&self, _runtime: &RuntimeIdentity) -> bool {
             self.editor_answer
         }
         #[cfg(feature = "installed-resident-output")]

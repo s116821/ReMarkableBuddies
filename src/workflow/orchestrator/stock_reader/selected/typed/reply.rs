@@ -790,7 +790,7 @@ impl SharedStockReader {
                     self.submitted = true;
                     Ok(())
                 })?;
-                Ok("4".into())
+                Ok("2 × 2 = 4".into())
             }
         }
         let title = crate::conversation_layout::CONVERSATION_TITLE;
@@ -820,8 +820,14 @@ impl SharedStockReader {
         };
         assert!(model.submitted && model.saw_global);
         let (accepted, generated) = *reply;
-        let (pin, pending, tail) =
-            page::claim_answer(self, &proof, &accepted, &generated, |_| true)?;
+        let edit = page::editor_answer(self, opened, &prefix, &generated)?
+            .context("Missing exact Shared answer insertion")?;
+        assert_eq!(edit.page, opened.facts.page());
+        assert_eq!(edit.before, format!("{heading}{prefix}"));
+        assert!(edit.after.is_empty());
+        let tail = edit.text;
+        assert_eq!(tail, "\nA: 2 × 2 = 4\n");
+        let (pin, pending) = page::claim_generation(self, &proof, &accepted, &generated)?;
         fs::DirBuilder::new().mode(0o700).create(directory)?;
         let path = directory.join("answer.rm");
         let saved = staged_question_scene(&format!("{title}\ndouble that\n{prefix}{tail}"));
@@ -845,14 +851,9 @@ impl SharedStockReader {
         drop(pin);
         assert_eq!(
             page.text(),
-            format!("{heading}Q: What is two plus two?\n\nA: 4\n")
+            format!("{heading}Q: What is two plus two?\n\nA: 2 × 2 = 4\n")
         );
-        let baseline = page::saved_native_answer(
-            &proof,
-            &pending.context("First answer not claimed")?,
-            revision.clone(),
-            page,
-        )?;
+        let baseline = page::saved_native_answer(&proof, &pending, revision.clone(), page)?;
         let away = displayed_answer(Ok(Some(baseline.clone())), |_| false);
         assert_eq!(away.delivery?, TypedReplyDelivery::Confirmed);
         assert!(away.next.is_none(), "another notebook cannot accept Submit");

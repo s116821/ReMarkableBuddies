@@ -1458,7 +1458,7 @@ fn keyboard_after_question(insertion: &TextInsertion) -> StockCursor {
     StockCursor::AfterHeading(insertion.before.chars().count() + insertion.text.chars().count())
 }
 
-fn typed_insertion(
+pub(super) fn typed_insertion(
     page: PageKey,
     header: &str,
     history: &str,

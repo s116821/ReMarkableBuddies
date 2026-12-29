@@ -1,4 +1,4 @@
-//! Guarded keyboard output on the original typed submission's cleared page.
+//! Guarded output on the original typed submission's cleared page.
 use super::*;
 use crate::{
     conversation::{
@@ -8,7 +8,7 @@ use crate::{
     storage::selection::SelectedEffectPin,
     workflow::resident_source::SelectedFirstOutputTarget,
 };
-use remarkable_open_sdk::native_adapter::RuntimeIdentity;
+use remarkable_open_sdk::native_adapter::{Reply, RuntimeIdentity, TextInsertion};
 
 pub(super) struct Question<'a> {
     target: &'a StockOutputTarget<'a>,
@@ -197,12 +197,45 @@ impl<'a> Question<'a> {
                 == Some(self.revision.as_str()),
             "Staged shared Reader question changed before the answer"
         );
-        let (pin, pending, tail) = claim_answer(scope, &proof, token, generated, |text| {
-            self.output.supports_text(text)
-        })?;
-        confirm_stock(target.notebook, target.opened, input)?;
-        self.output
-            .write(workflow, target, input, &tail, Some(&self.revision))?;
+        let edit = if native.is_some_and(crate::workflow::resident_source::editor::matches_preview)
+        {
+            editor_answer(scope, target.opened, &self.prefix, generated)?
+        } else {
+            None
+        };
+        let (pin, pending, tail) = if let Some(edit) = edit {
+            let tail = edit.text.clone();
+            let mut claim = None;
+            let reply = workflow.insert_typed_text(
+                &proof.source().session,
+                scope.binding.receipt().conversation,
+                edit,
+                &mut || {
+                    ensure!(claim.is_none(), "Shared typed answer already claimed");
+                    confirm_stock(target.notebook, target.opened, input)?;
+                    self.output
+                        .scene
+                        .require_revision(target, Some(&self.revision))?;
+                    input.require_quiet()?;
+                    claim = Some(claim_generation(scope, &proof, token, generated)?);
+                    Ok(())
+                },
+            )?;
+            ensure!(
+                matches!(reply, Reply::TextInserted),
+                "Shared typed answer edit unconfirmed"
+            );
+            let (pin, pending) = claim.context("Shared typed answer claim absent")?;
+            (pin, Some(pending), tail)
+        } else {
+            let claimed = claim_answer(scope, &proof, token, generated, |text| {
+                self.output.supports_text(text)
+            })?;
+            confirm_stock(target.notebook, target.opened, input)?;
+            self.output
+                .write(workflow, target, input, &claimed.2, Some(&self.revision))?;
+            claimed
+        };
         let expected = format!("{}{tail}", self.prefix);
         if native.is_some() {
             workflow.listen_for_typed_save(target.opened, &scope.previous, &expected);
@@ -227,7 +260,7 @@ impl<'a> Question<'a> {
         drop(pin);
         if let Some(mut original) = current {
             input.poll()?;
-            // After the last key, wait_for_submitted_text verifies the original
+            // After output, wait_for_submitted_text verifies the original
             // file, page order, session and exact reply even if the user left.
             if let Some(pending) = pending {
                 return saved_native_answer(&proof, &pending, revision, page).map(Some);
@@ -615,6 +648,32 @@ pub(super) fn claim_question<'a>(
     )
 }
 
+pub(super) fn editor_answer(
+    scope: &SharedStockReader,
+    opened: &Selection,
+    prefix: &str,
+    generated: &SelectedReaderAcknowledgment,
+) -> Result<Option<TextInsertion>> {
+    let previous = scope.previous.text();
+    let (header, history) = previous
+        .split_once("\n\n")
+        .context("Missing cleared Shared heading")?;
+    let answer = generated
+        .written
+        .text
+        .as_deref()
+        .context("Typed answer absent")?;
+    Ok(
+        crate::workflow::orchestrator::stock_reader::typed::typed_insertion(
+            opened.facts.page(),
+            header,
+            history,
+            prefix,
+            format_answer_after_question(answer),
+        ),
+    )
+}
+
 pub(super) fn claim_answer<'a>(
     scope: &'a SharedStockReader,
     proof: &SelectedFirstOutputTarget,
@@ -640,8 +699,25 @@ pub(super) fn claim_answer<'a>(
         let pin = pin_stock_feedback(&scope.policy, &scope.reader, token)?;
         return Ok((pin, None, tail));
     }
+    let (pin, pending) = claim_generation(scope, proof, token, generated)?;
+    Ok((pin, Some(pending), tail))
+}
+
+pub(super) fn claim_generation<'a>(
+    scope: &'a SharedStockReader,
+    proof: &SelectedFirstOutputTarget,
+    token: &SelectionToken,
+    generated: &SelectedReaderAcknowledgment,
+) -> Result<(
+    SelectedEffectPin<'a>,
+    crate::conversation::selected_reader_output::Pending,
+)> {
+    ensure!(
+        generated.user == *scope.user(),
+        "Shared Reader answer belongs to another submission"
+    );
     let operation = Uuid::new_v4();
-    let (pin, pending) = pin_output(
+    pin_output(
         &scope.reader,
         &scope.policy,
         token,
@@ -657,6 +733,5 @@ pub(super) fn claim_answer<'a>(
                 reads,
             )
         },
-    )?;
-    Ok((pin, Some(pending), tail))
+    )
 }

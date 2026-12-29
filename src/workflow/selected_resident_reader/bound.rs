@@ -63,8 +63,8 @@ pub(in crate::workflow) struct FirstAnswerPage {
 }
 
 impl FirstAnswerPage {
-    /// Check only the keys still needed. A staged heading or question is
-    /// already part of the foreground page and must never be repeated.
+    /// A staged question may already have an exact editor insertion point.
+    /// Consult the keyboard only for a renderer that uses it.
     pub(in crate::workflow) fn saved_answer_notice(
         &self,
         text: super::super::resident_output::ResidentOutputText<'_>,
@@ -85,11 +85,17 @@ impl FirstAnswerPage {
             self.backend
                 .supports_bound_reader_text(self.binding.receipt(), body, new_page)
         };
+        let fits_tail = |tail: &str, answer| match self
+            .prefix
+            .as_ref()
+            .and_then(|p| p.editor_tail_fits(tail, answer))
+        {
+            Some(fits) => Ok(fits),
+            None => fits(ResidentOutputText::Plain(tail)),
+        };
         let notice = if let Some(shown) = self.prefix.as_ref().and_then(|p| p.question.as_deref()) {
             ensure!(shown == question, "Shared Reader question changed");
-            if fits(ResidentOutputText::Plain(&format_answer_after_question(
-                answer,
-            )))? {
+            if fits_tail(&format_answer_after_question(answer), true)? {
                 return Ok(None);
             }
             format_answer_after_question(NOTICE)
@@ -104,7 +110,7 @@ impl FirstAnswerPage {
             format!("A: {NOTICE}\n")
         };
         ensure!(
-            fits(ResidentOutputText::Plain(&notice))?,
+            fits_tail(&notice, false)?,
             "The saved-answer notice does not fit the page"
         );
         Ok(Some(notice))
