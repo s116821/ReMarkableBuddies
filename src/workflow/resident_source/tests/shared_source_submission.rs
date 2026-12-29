@@ -3298,6 +3298,7 @@ impl ResidentRenderer for SavedSceneOutput {
     ) -> Result<()> {
         assert_eq!(conversation, self.conversation);
         assert_eq!(edit.page, self.output.target);
+        lease.check_local_insertion(&edit)?;
         let scene = self.editor_scene.as_ref().unwrap().borrow();
         let saved = scene
             .last()
@@ -3323,8 +3324,16 @@ impl ResidentRenderer for SavedSceneOutput {
             }
             return Ok(());
         }
-        assert!(edit.before.ends_with(&format!("Q: {QUESTION}\n")));
-        assert!(edit.text.starts_with("\nA: "));
+        if edit.before == "ReMarkableBuddies\n\n" {
+            assert!(edit.after.is_empty());
+            assert_eq!(
+                edit.text,
+                format!("About: 24 / 6\nQ: {QUESTION}\n\nA: 24 ÷ 6 = 4\n")
+            );
+        } else {
+            assert!(edit.before.ends_with(&format!("Q: {QUESTION}\n")));
+            assert!(edit.text.starts_with("\nA: "));
+        }
         assert_eq!(format!("{}{}", edit.before, edit.after), saved);
         self.render(&edit.text, lease)?;
         ensure!(
@@ -4905,11 +4914,11 @@ fn check_ordinary_submissions(
         };
         let source_digest = Rc::new(RefCell::new(None));
         let stock_navigation = stock_adjacent.then(|| Rc::new(RefCell::new(Vec::new())));
-        let short_answer = if title_save == Some(TitleSave::BeforeAnswer) {
-            "24 ÷ 6 = 4"
-        } else {
-            "Four."
-        };
+        let math_answer = matches!(
+            title_save,
+            Some(TitleSave::BeforeAnswer | TitleSave::DuringAnswer)
+        );
+        let short_answer = if math_answer { "24 ÷ 6 = 4" } else { "Four." };
         let mut backend = RecognitionProbe {
             conversation: was_classified.clone(),
             confirmed_source: true,
@@ -4961,7 +4970,9 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
-            editor_answer: title_save == Some(TitleSave::BeforeAnswer)
+            // A reopened native question must also work without a key mapping.
+            refuse_new_reader_text: reuse && saved_readback == Some(SavedReadback::Exact),
+            editor_answer: math_answer
                 || (reuse && (saved_readback == Some(SavedReadback::Exact) || missing_key))
                 || uncertain_answer,
             reader_switch: (leave_after_title
