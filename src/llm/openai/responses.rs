@@ -197,6 +197,9 @@ pub(super) fn parse(body: &str) -> Result<String> {
         }
     }
     ensure!(!answer.trim().is_empty(), INVALID);
+    log::info!(
+        "Reader provider output: completed_web_calls={tools} url_citations={annotation_count}"
+    );
     // Preserve the provider's inline wording, including any inline URLs.
     // Keep annotations as HTTPS links even on a plain-text page.
     let mut references = citations
