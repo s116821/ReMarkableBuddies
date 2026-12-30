@@ -288,6 +288,44 @@ impl DraftInput {
     pub(super) fn supports_history(&self) -> bool {
         self.history_supported
     }
+
+    #[cfg(test)]
+    pub(super) fn question_fixture(&self) -> Option<&StockTypedBaseline> {
+        assert!(self.history.is_none() && self.offer.is_none());
+        self.baseline.as_ref()
+    }
+
+    pub(super) fn resume_local_question(
+        &mut self,
+        ledger: &Ledger,
+        opened: &super::OpenedOutput,
+        root: Uuid,
+        save: crate::workflow::resident_output::ReaderReplySave,
+    ) {
+        let Some(page) = save.baseline else { return };
+        let saved = save.observation;
+        let binding = opened.association.binding_revision();
+        let receipt = opened.association.receipt();
+        let runtime = &opened.placement.runtime;
+        if saved.document != receipt.observed_document
+            || saved.page != receipt.observed_page
+            || saved.session != super::runtime_session(runtime)
+            || saved.capability_revision != runtime_fingerprint(&runtime.profile_sha256)
+            || saved.visit.is_empty()
+        {
+            return;
+        }
+        if let Ok(armed) =
+            StockTypedBaseline::native_arm(ledger, saved.clone(), binding, root, page.clone())
+        {
+            self.history = None;
+            self.stage(Some(armed));
+            if !StockTypedBaseline::remember_native_reply(ledger, saved, binding, root, page) {
+                log::warn!("Could not cache the handwritten question for a later visit");
+            }
+        }
+    }
+
     pub(super) fn stage(&mut self, baseline: Option<StockTypedBaseline>) {
         self.baseline = baseline;
     }
@@ -811,6 +849,59 @@ impl ResidentSourceOwner {
             )?;
         }
         offer.retain(ledger, config)
+    }
+
+    pub(in crate::workflow) fn resume_shared_question(
+        &mut self,
+        attempt: &crate::workflow::reader_attempt::Attempt,
+        page: &mut crate::workflow::selected_resident_reader::bound::FirstAnswerPage,
+    ) -> Result<()> {
+        if !self.editor.enabled() || self.canceled || self.fatal {
+            return Ok(());
+        }
+        let Some(prefix) = page
+            .prefix
+            .as_mut()
+            .filter(|p| p.question.is_some() && p.question == attempt.user.text)
+        else {
+            return Ok(());
+        };
+        let Some(save) = prefix.output.watch.question_input(&prefix.typed)? else {
+            return Ok(());
+        };
+        let Some(scene) = save.baseline else {
+            return Ok(());
+        };
+        let saved = save.observation;
+        let receipt = page.binding.receipt();
+        let selected = attempt.selected_first_answer()?;
+        let (_, reader) = selected.first_output_admission()?;
+        let Some((_, generated)) = selected
+            .live_question(&page.binding, prefix.reused.is_some(), &saved)
+            .and_then(|active| active.answer)
+        else {
+            return Ok(());
+        };
+        ensure!(
+            generated.user == attempt.user
+                && saved.document == receipt.observed_document
+                && saved.page == receipt.observed_page
+                && saved.session == receipt.source.session
+                && saved.capability_revision == receipt.source.capability_revision
+                && !saved.visit.is_empty(),
+            "Handwritten follow-up belongs to a different visit"
+        );
+        // As for an undeliverable-answer notice, Submit must match the
+        // generated turn and its original capture. No Save permission.
+        let armed = StockTypedBaseline::remember_shared_question(
+            reader,
+            saved,
+            &page.binding,
+            scene,
+            generated,
+        )?;
+        self.editor.arm_selected(receipt.conversation, Some(armed));
+        Ok(())
     }
 
     /// Reuse the page already parsed by the save watcher. The original page

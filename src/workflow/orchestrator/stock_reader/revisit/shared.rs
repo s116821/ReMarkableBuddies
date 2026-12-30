@@ -379,7 +379,12 @@ fn shared_page(
     insert: impl FnOnce(Uuid, TextInsertion, &mut dyn FnMut() -> Result<()>) -> Result<Reply>,
 ) -> Result<Option<Visit>> {
     ensure!(live.visit == opened.visit, "Shared Reader visit changed");
-    if let Some(answer) = deferred.take_if(|answer| answer.matches(&opened)) {
+    // A draft saved while away invalidates a deferred write. Still allow
+    // the authenticated composer below to verify its unchanged transcript.
+    if let Some(answer) = deferred
+        .take_if(|answer| answer.matches(&opened))
+        .filter(|answer| live.content_revision.as_deref() == Some(answer.revision.as_str()))
+    {
         let target = answer.target(&opened, &live)?;
         let previous = native_text::read(&scene)?;
         let edit = answer.edit(opened.facts.page(), &previous)?;
@@ -411,6 +416,64 @@ fn shared_page(
 
 #[cfg(test)]
 impl SharedStockReader {
+    pub(crate) fn check_shared_handwritten_draft(
+        reader: &SelectedAdmission,
+        policy: &ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        generated: &SelectedReaderAcknowledgment,
+        saved: &SourceObservation,
+        mut opened: Selection,
+        (text, draft): (&str, &str),
+    ) -> Result<(SourceObservation, String, Uuid)> {
+        let original = staged_question_scene(text);
+        let mut live = saved.clone();
+        let revision = digest(&original);
+        live.content_revision = Some(revision.clone());
+        let mut deferred = Some(Box::new(SharedReturn::new(
+            policy,
+            binding,
+            binding.selection(),
+            generated,
+            &live,
+            &revision,
+            Some("4"),
+        )));
+        let notice = generated.turn.revision_id;
+        let armed = StockTypedBaseline::remember_shared_question(
+            reader,
+            live.clone(),
+            binding,
+            native_text::read(&original)?,
+            generated,
+        )?;
+        assert_eq!(armed.saved_notice_revision(), Some(notice));
+        let scene = staged_question_scene(&text.replacen("\n\n", &format!("\n{draft}\n"), 1));
+        opened.visit = Uuid::new_v4().to_string();
+        live.visit.clone_from(&opened.visit);
+        live.content_revision = Some(digest(&scene));
+        let notebook =
+            Notebook::fixture(reader.writer_store().paths.cache.clone()).for_typed_reply();
+        let result = shared_page(
+            reader,
+            (notebook, opened),
+            (live, scene.clone()),
+            &mut deferred,
+            |_| panic!("A draft must not start output"),
+            |_, _, _| panic!("Unexpected dispatch"),
+            |_, _, _| panic!("Deferred answer overwrote a draft"),
+        )?;
+        assert!(deferred.is_none());
+        let Some(Visit::Listen(conversation, armed)) = result else {
+            anyhow::bail!("Expected a listener for the handwritten follow-up")
+        };
+        assert_eq!(conversation, binding.receipt().conversation);
+        assert_eq!(armed.saved_notice_revision(), Some(notice));
+        let (visit, recovered) = armed.saved_draft(&scene)?.context("Missing unsent reply")?;
+        assert_eq!(recovered, draft);
+        assert_eq!(visit.content_revision, Some(revision));
+        Ok((visit, recovered, notice))
+    }
+
     pub(crate) fn check_shared_writer_return(
         reader: &SelectedAdmission,
         binding: &SelectedBindingCandidate,

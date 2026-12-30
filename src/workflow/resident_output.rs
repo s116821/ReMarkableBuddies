@@ -104,6 +104,12 @@ pub trait ReaderSaveObservation {
         }))
     }
 
+    /// Recover the composer boundary on the current visit without waiting.
+    /// The saved question may already have an unsent draft above it.
+    fn question_input(&mut self, _expected: &str) -> Result<Option<ReaderReplySave>> {
+        Ok(None)
+    }
+
     /// Witness an acknowledged prefix on its original page for later recovery.
     /// This is never permission to type on the current page.
     fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {

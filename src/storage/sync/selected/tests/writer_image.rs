@@ -5125,6 +5125,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         UnclearReading,
         Superseded,
         SupersededAfterGeneration,
+        DraftAfterGeneration,
         SupersededDuringLookup,
     }
 
@@ -5234,6 +5235,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (2, true, false, Failure::Provider, false),
         (2, false, false, Failure::Superseded, false),
         (2, false, false, Failure::SupersededAfterGeneration, false),
+        (2, false, false, Failure::DraftAfterGeneration, false),
         (2, false, false, Failure::SupersededDuringLookup, false),
         (2, false, true, Failure::Provider, false),
         (1, false, false, Failure::Local, false),
@@ -5278,7 +5280,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let circled_note =
             matches!(failure, Failure::Unreadable(raw) if raw.contains("writer-circled"));
         let during_lookup = failure == Failure::SupersededDuringLookup;
-        let after_generation = failure == Failure::SupersededAfterGeneration;
+        let drafted = failure == Failure::DraftAfterGeneration;
+        let after_generation = drafted || failure == Failure::SupersededAfterGeneration;
         let superseded = during_lookup || after_generation || failure == Failure::Superseded;
         let expect_notice = !edit_prefix && !depart_during_question && !superseded;
         let SharedReaderFixture {
@@ -5355,10 +5358,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                     &reader,
                     &policy,
                     &token,
-                    document,
-                    target,
+                    (document, target),
                     saved,
                     after_generation,
+                    drafted,
                 )
             }) as SubmitFollowup
         });
@@ -5568,6 +5571,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             ),
             Failure::Superseded
             | Failure::SupersededAfterGeneration
+            | Failure::DraftAfterGeneration
             | Failure::SupersededDuringLookup => {
                 unreachable!("superseded answer was checked above")
             }
@@ -5663,15 +5667,16 @@ fn submit_during_handwritten_answer(
     reader: &SelectedAdmission,
     policy: &ReaderPreferences,
     claim: &crate::storage::selection::SelectionToken,
-    document: Uuid,
-    page: Uuid,
+    (document, page): (Uuid, Uuid),
     text: &str,
     after_generation: bool,
+    drafted: bool,
 ) -> Result<()> {
     use crate::conversation::{
         selected_reader_output::first_reader_scene_operation,
         selected_reviewed_save::{
-            submit_handwritten_successor, LiveHandwrittenQuestion, INSTALLED_SAVED_DRAFT,
+            submit_handwritten_successor, submit_native_after_writer, LiveHandwrittenQuestion,
+            WriterDisplay, INSTALLED_SAVED_DRAFT,
         },
         Ledger, Mode, Outcome, Record, Role, SelectedBindingInspection, SelectedDomainProjection,
         SelectedReaderPublication, SelectedReaderText, SelectedReaderWrite, SourceObservation,
@@ -5782,27 +5787,28 @@ fn submit_during_handwritten_answer(
         saved: &saved,
     };
     let exchange = Uuid::new_v4();
+    let make_user = |text: &str| Turn {
+        id: writer::stage(exchange, "composer-user"),
+        conversation,
+        exchange,
+        sequence: 0,
+        role: Role::User,
+        mode: Mode::Reader,
+        outcome: Outcome::Interpreted,
+        text: Some(text.into()),
+        sources: vec![],
+        correction_of: None,
+        created_ms: question.updated_ms,
+        updated_ms: question.updated_ms,
+        completion: None,
+    };
     let submit = |text: &str, observation: &SourceObservation, active| {
         submit_handwritten_successor(
             reader,
             policy,
             binding,
             observation,
-            Turn {
-                id: writer::stage(exchange, "composer-user"),
-                conversation,
-                exchange,
-                sequence: 0,
-                role: Role::User,
-                mode: Mode::Reader,
-                outcome: Outcome::Interpreted,
-                text: Some(text.into()),
-                sources: vec![],
-                correction_of: None,
-                created_ms: question.updated_ms,
-                updated_ms: question.updated_ms,
-                completion: None,
-            },
+            make_user(text),
             text,
             active,
         )
@@ -5824,10 +5830,44 @@ fn submit_during_handwritten_answer(
         };
         assert!(submit(followup, &observed, stale).is_err());
     }
-    let submitted = submit(followup, &observed, active).context("retain the follow-up")?;
+    let reopened = if drafted {
+        let (_, generated) = answer.context("expected the published answer")?;
+        let input = crate::workflow::SharedStockReader::check_shared_handwritten_draft(
+            reader,
+            policy,
+            binding,
+            generated,
+            &observed,
+            editor_selection(binding, &observed)?,
+            (text, followup),
+        )?;
+        assert_eq!(
+            &store
+                .selected_snapshot(reader.scope(), MAX_ITEMS)?
+                .unwrap()
+                .token,
+            binding.selection()
+        );
+        Some(input)
+    } else {
+        None
+    };
+    let send = || match &reopened {
+        Some((visit, draft, revision)) => submit_native_after_writer(
+            reader,
+            policy,
+            binding,
+            visit,
+            make_user(draft),
+            draft,
+            WriterDisplay::Notice(*revision),
+        ),
+        None => submit(followup, &observed, active),
+    };
+    let submitted = send().context("retain the follow-up")?;
     assert_eq!(submitted.user().text.as_deref(), Some(followup));
     assert!(submitted.user().sources.is_empty());
-    assert!(submit(followup, &observed, active).is_err());
+    assert!(send().is_err());
     let request = submitted.context(reader, policy, binding)?;
     assert!(request.context.handwritten.contains(&question.id));
     if let Some((_, answer)) = answer {

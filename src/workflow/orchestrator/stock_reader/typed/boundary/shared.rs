@@ -121,6 +121,29 @@ impl Pending {
 }
 
 impl StockTypedBaseline {
+    pub(in crate::workflow) fn remember_shared_question(
+        reader: &SelectedAdmission,
+        saved: SourceObservation,
+        binding: &SelectedBindingCandidate,
+        page: native_text::NativeText,
+        generated: &crate::conversation::SelectedReaderAcknowledgment,
+    ) -> Result<Self> {
+        // The opening predates generation. Only the acknowledged answer's
+        // root can authorize a subsequent Submit.
+        let binding = binding.binding_revision();
+        let root = generated.root.revision_id;
+        let armed =
+            Self::saved_selected_notice(saved, binding, root, page, generated.turn.revision_id)?;
+        reader.remember_shared_input(
+            armed.observation(),
+            binding,
+            root,
+            &armed.page,
+            armed.writer_display,
+        );
+        Ok(armed)
+    }
+
     pub(in crate::workflow) fn remember_shared_writer(
         reader: &SelectedAdmission,
         mut saved: SourceObservation,

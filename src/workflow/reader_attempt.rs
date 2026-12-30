@@ -1322,9 +1322,9 @@ impl Attempt {
         ledger: &Ledger,
         opened: &crate::conversation::HistoricalPageAssociation,
         scene_sha256: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Uuid> {
         let draft = self.assistant.clone().context("Reader answer absent")?;
-        let retained =
+        let (retained, root) =
             ledger.defer_resident_reader_answer(draft, &self.user, opened, scene_sha256)?;
         match &retained.outcome {
             Outcome::AwaitingPage {
@@ -1338,7 +1338,7 @@ impl Attempt {
             _ => log::warn!("Reader answer retained in history only: no verified page save"),
         }
         self.assistant = Some(retained);
-        Ok(())
+        Ok(root)
     }
 
     #[cfg(target_os = "linux")]

@@ -3414,6 +3414,30 @@ pub(in crate::workflow) mod saved_reader {
             Ok(self.scene.stable()? && snapshot?.is_some())
         }
 
+        fn question_input(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+            // A completed save may already have been observed by the prefix
+            // listener. Check the stable current file without waiting for an event.
+            self.scene.follow_replacement = true;
+            self.scene.drain()?;
+            if self.scene.replacement_pending {
+                return Ok(None);
+            }
+            let snapshot =
+                self.read_scene(SavedText::SubmittedReply(expected), SaveScope::CurrentVisit);
+            if !self.scene.stable()? {
+                return Ok(None);
+            }
+            snapshot?
+                .map(|(revision, page)| {
+                    self.saved_reply(
+                        revision,
+                        page,
+                        Some(crate::conversation::selected_reviewed_save::INSTALLED_SAVED_DRAFT),
+                    )
+                })
+                .transpose()
+        }
+
         fn confirm_question(
             &mut self,
             expected: &str,
@@ -3698,6 +3722,30 @@ pub(in crate::workflow) mod saved_reader {
                 read_revision(&path, owner, Some(&revision), Some(&before), added, false).is_err()
             );
             assert_eq!(std::fs::read(&path)?, appended_bytes.as_slice());
+
+            // The first save of a question can already include the next draft.
+            use crate::workflow::orchestrator::stock_reader::staged_question_scene;
+            let title = crate::conversation_layout::CONVERSATION_TITLE;
+            let history = "Q: Old question\n\nA: Earlier answer\n";
+            let question = "Q: New question\n";
+            let prior = staged_question_scene(&format!("{title}\n\n{history}"));
+            let prior_revision = crate::storage::digest(&prior);
+            let prior = native_text::read(&prior)?;
+            let raw = staged_question_scene(&format!("{title}\nNext draft\n{question}{history}"));
+            std::fs::write(&path, &raw)?;
+            let (revision, composer) = read_revision_at(
+                &path,
+                owner,
+                Some(&prior_revision),
+                Some(&prior),
+                SavedText::SubmittedReply(question),
+                false,
+                2,
+            )?
+            .context("Question and unsent draft must share a composer readback")?;
+            assert_eq!(revision, crate::storage::digest(&raw));
+            assert_eq!(composer.text(), format!("{title}\n\n{question}{history}"));
+
             // A late scene alone is insufficient when the page was deleted.
             let target = crate::workflow::history::Owner {
                 document: Uuid::new_v4().to_string(),
