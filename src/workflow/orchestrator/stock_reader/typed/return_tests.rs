@@ -369,7 +369,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
 #[test]
 fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -> Result<()> {
     let title = crate::conversation_layout::CONVERSATION_TITLE;
-    let question = "Double that.";
+    let question = "Double 24 ÷ 6.";
     let staged = format_question(question);
     let prefix = format!("{title}\n\n{staged}");
     let history = "Q: What is 24 / 6?\n\nA: 4\n";
@@ -395,14 +395,13 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     };
     let original = scene(&format!("{prefix}{history}"));
     let previous = native_text::read(&original)?;
-    let (cursor, before_paragraphs) = return_question_position(&previous, question, None)?;
-    assert_eq!(cursor, prefix.len());
-    assert_eq!(before_paragraphs, 3);
+    assert!(return_question_position(&previous, question, None).is_err());
     use super::super::revisit::{local_return_edit, question_boundary, return_edit};
     let target = PageKey {
         document: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
         page: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
     };
+    assert!(!Keyboard::rm2_maps_text(question));
     assert!(!Keyboard::rm2_maps_text(answer));
     let question_edit =
         |prior: &str| super::typed_insertion(target, title, prior, "", staged.clone());
@@ -414,9 +413,18 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         scene(&format!("{}{}{}", asked.before, asked.text, asked.after)),
         original
     );
-    assert!(
-        matches!(super::keyboard_after_question(&asked), super::StockCursor::AfterHeading(steps) if steps == cursor)
-    );
+    assert!(matches!(
+        super::keyboard_after_question(&asked),
+        StockCursor::EditorOnly
+    ));
+    let long = format_question(&"a".repeat(513));
+    let long_edit = super::typed_insertion(target, title, history, "", long.clone())
+        .expect("long native question");
+    assert_eq!(long_edit.text, long);
+    assert!(matches!(
+        super::keyboard_after_question(&long_edit),
+        StockCursor::EditorOnly
+    ));
     let mut full_question = "a".repeat(60_000 - prefix.len());
     assert!(question_edit(&full_question).is_some());
     full_question.push('a');
@@ -448,6 +456,13 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     let returned = |page: &native_text::NativeText, reply: &str| {
         local_return_edit(target, page, question, reply, false, None)
     };
+    let (resumed, before_paragraphs, notice) =
+        returned(&previous, answer)?.expect("returned answer");
+    assert!(!notice);
+    assert_eq!(before_paragraphs, 3);
+    assert_eq!(resumed.before, native.before);
+    assert_eq!(resumed.text, native.text);
+    assert_eq!(resumed.after, native.after);
     let (exact, _, notice) = returned(&previous, &longest)?.expect("full returned exchange");
     assert!(!notice);
     assert_eq!(exact.text, limit.text);
@@ -488,18 +503,30 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         (labeled, history.into(), 4)
     );
     assert!(question_boundary(&page, question, false).is_err());
-    assert_eq!(
-        return_question_position(&previous, question, Some("About: omitted"))?,
-        (cursor, before_paragraphs)
+    let short = "Double that.";
+    let stock = super::typed_insertion(target, title, history, "", format_question(short)).unwrap();
+    let ascii = native_text::read(&scene(&format!("{heading}{}{history}", stock.text)))?;
+    let (cursor, paragraphs) = return_question_position(&ascii, short, None)?;
+    assert_eq!(cursor, heading.len() + stock.text.len());
+    assert_eq!(paragraphs, 3);
+    assert!(
+        matches!(super::keyboard_after_question(&stock), StockCursor::AfterHeading(steps) if steps == cursor)
     );
-    assert!(return_question_position(&previous, "What is 24 / 6?", None).is_err());
-    assert!(return_question_position(&previous, "Double that", None).is_err());
+    assert_eq!(
+        return_question_position(&ascii, short, Some("About: omitted"))?,
+        (cursor, paragraphs)
+    );
+    assert!(return_question_position(&ascii, "What is 24 / 6?", None).is_err());
+    assert!(return_question_position(&ascii, "Double that", None).is_err());
 
     let directory = std::env::temp_dir().join(format!("stock-typed-return-{}", Uuid::new_v4()));
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let path = directory.join("answer.rm");
     let result = (|| -> Result<()> {
-        let saved = scene(&format!("{}{}{}", native.before, native.text, native.after));
+        let saved = scene(&format!(
+            "{}{}{}",
+            resumed.before, resumed.text, resumed.after
+        ));
         fs::OpenOptions::new()
             .write(true)
             .create_new(true)

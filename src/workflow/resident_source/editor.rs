@@ -246,10 +246,18 @@ impl DraftInput {
         text: String,
         input: RequestInput,
     ) -> Result<bool> {
-        // Return can capture more than the stock writer can echo. An offer
-        // also interrupts an active reply, so check before taking the baseline.
-        if text.contains(['\x08', '\x1b']) || !stock_question_fits(false, &text) {
-            log::warn!("Buddy kept the draft because the keyboard cannot reproduce it");
+        // Taking the baseline can interrupt a reply. Check the exact question
+        // against the armed editor before committing to this submission.
+        let armed = self.baseline.as_ref().context("Missing editor baseline")?;
+        if text.len() > 4096
+            || text.trim().is_empty()
+            || text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+            || !(self.enabled() && armed.editor_question_fits(&text)
+                || stock_question_fits(false, &text))
+        {
+            log::warn!("Buddy kept a draft that cannot be submitted intact");
             return Ok(false);
         }
         self.offer = Some(Offer {
@@ -1471,6 +1479,28 @@ pub(in crate::workflow) fn check_typed_listener(
     }
     assert!(submit(&mut editor, &longest)?);
     assert_eq!(editor.offer.unwrap().text, longest);
+
+    let mut editor = DraftInput::default();
+    editor.enable_shortcut_fixture();
+    let limit = "÷".repeat(2048);
+    editor.stage(Some(saved.clone()));
+    for text in ["a\x08b", "a\x1bb", "a\0b", " \n", &format!("{limit}a")] {
+        assert!(!submit(&mut editor, text)?);
+        assert!(editor.offer.is_none());
+        assert_eq!(editor.baseline.as_ref().unwrap().subscription()?, expected);
+    }
+    for text in [
+        "don’t look online",
+        "24 ÷ 6",
+        "24 ÷ 6\nthen double it",
+        &limit,
+    ] {
+        assert!(submit(&mut editor, text)?);
+        let accepted = editor.offer.take().unwrap();
+        assert_eq!(accepted.text, text);
+        assert_eq!(accepted.armed.subscription()?, expected);
+        editor.stage(Some(accepted.armed));
+    }
     Ok(())
 }
 

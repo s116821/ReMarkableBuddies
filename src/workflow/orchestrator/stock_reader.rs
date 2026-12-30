@@ -1595,6 +1595,7 @@ pub(in crate::workflow) enum StockCursor {
     Body,
     AfterHeading(usize),
     AfterOwnedPrefix,
+    EditorOnly,
 }
 
 fn history_heading_steps(previous: &native_text::NativeText) -> Result<usize> {
@@ -1833,9 +1834,11 @@ impl StockWrite {
     }
 
     fn supports_text(&self, text: &str) -> bool {
-        self.keyboard
-            .try_borrow()
-            .is_ok_and(|keyboard| keyboard.supports_text(text))
+        !matches!(self.cursor, StockCursor::EditorOnly)
+            && self
+                .keyboard
+                .try_borrow()
+                .is_ok_and(|keyboard| keyboard.supports_text(text))
     }
 
     fn check_text(&self, text: &str) -> Result<()> {
