@@ -204,23 +204,26 @@ fn production_shaped_batch_refuses_duplicate_units_fields_unknowns_and_policy_sk
 
 #[test]
 fn pending_bus_read_preserves_cancellation_cause() {
-    let mut polls = 0;
+    use crate::workflow::resident_request::{input_checkpoint, InputProgress};
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut waits = 0;
+    let mut scans = 0;
     let result = observe_many_with(
         &["xochitl.service"],
-        Instant::now() + Duration::from_secs(3),
+        deadline,
         &mut |point| {
-            if !point.needs_owner_check(true) {
-                return Ok(());
+            if point.needs_owner_check(true) {
+                waits += 1;
             }
-            polls += 1;
-            if polls >= 2 {
-                return crate::workflow::resident_request::admission(
-                    Instant::now() + Duration::from_secs(1),
-                    &mut || Ok(crate::device::request_input::InputProgress::Canceled),
-                    &mut || Ok(()),
-                );
-            }
-            Ok(())
+            input_checkpoint(deadline, &mut || {
+                scans += 1;
+                Ok(if waits >= 2 {
+                    InputProgress::Canceled
+                } else {
+                    InputProgress::Quiet
+                })
+            })
         },
         |_, deadline, pulse| {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -238,7 +241,8 @@ fn pending_bus_read_preserves_cancellation_cause() {
         },
     );
     let error = result.err().expect("cancel refused batch");
-    assert_eq!(polls, 2);
+    assert_eq!(waits, 2);
+    assert_eq!(scans, 3, "one scan on entry and one per wait");
     assert!(crate::workflow::resident_request::is_request_retirement(
         &error
     ));
