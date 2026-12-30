@@ -2427,6 +2427,25 @@ pub(in crate::workflow) fn first_page_editor(
     }))
 }
 
+/// The first Shared question can arrive before the heading save. Use the
+/// same formatted text for preflight and dispatch, even for a combined reply.
+#[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) fn shared_heading_text<'a>(
+    editor: &dyn ResidentRenderer,
+    text: ResidentOutputText<'a>,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    let fits = |s: &str| editor.editor_tail_fits(s) == Some(true);
+    let body = match text {
+        ResidentOutputText::Plain(s) | ResidentOutputText::WriterSourceDraft(s) => Cow::Borrowed(s),
+        _ => {
+            editor.editor_tail_fits("")?;
+            Cow::Owned(unified_stock_reader_text(false, text, fits))
+        }
+    };
+    fits(&body).then_some(body)
+}
+
 #[cfg(feature = "installed-resident-output")]
 impl ResidentRenderer for SharedInsertion {
     fn editor_tail_fits(&self, text: &str) -> Option<bool> {
@@ -4193,9 +4212,36 @@ mod tests {
                     page: remarkable_open_sdk::Uuid::parse("00000000-0000-0000-0000-000000000002")
                         .unwrap(),
                 },
-                before: "ReMarkableBuddies\n\nQ: double that\n".into(),
+                before: "ReMarkableBuddies\n\n".into(),
                 after: String::new(),
             };
+            let question = "What is 24 ÷ 6?";
+            let about = Some(ReaderAbout::PreparedLine("About: arithmetic"));
+            let staged = ResidentOutputText::ReaderQuestion { question, about };
+            let combined = ResidentOutputText::Reader {
+                question,
+                answer: "4",
+                center: crate::analysis::SelectionCenter::from_pixels(384.0, 256.0, 768, 1024)
+                    .unwrap(),
+                about,
+            };
+            for (body, expected) in [
+                (staged, "About: arithmetic\nQ: What is 24 ÷ 6?\n"),
+                (combined, "About: arithmetic\nQ: What is 24 ÷ 6?\n\nA: 4\n"),
+                (
+                    ResidentOutputText::Plain("Q: 24 ÷ 6\n\nA: Retry.\n"),
+                    "Q: 24 ÷ 6\n\nA: Retry.\n",
+                ),
+            ] {
+                assert!(display
+                    .text_for_keyboard(false, body, str::is_ascii)
+                    .is_none());
+                assert_eq!(
+                    shared_heading_text(&editor, body).as_deref(),
+                    Some(expected)
+                );
+            }
+            editor.before.push_str("Q: double that\n");
             let tail = format_answer_after_question("4 × 2 = 8");
             assert_eq!(editor.editor_tail_fits(&tail), Some(true));
             assert_eq!(editor.editor_tail_fits(&draft), Some(true));

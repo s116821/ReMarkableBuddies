@@ -618,8 +618,18 @@ impl SelectedReaderPrefix {
             .is_some_and(|e| e.editor_tail_fits(tail) == Some(true))
     }
 
-    pub(in crate::workflow) fn writer_editor_fits(&self, exchange: &str) -> bool {
-        self.question.is_none() && self.editor_tail_fits(exchange, true) == Some(true)
+    pub(in crate::workflow) fn heading_edit<'a>(
+        &self,
+        text: super::resident_output::ResidentOutputText<'a>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        if self.question.is_some() {
+            return None;
+        }
+        let editor = self
+            .first_editor
+            .as_deref()
+            .unwrap_or(self.output.renderer.as_ref());
+        super::resident_output::development::shared_heading_text(editor, text)
     }
 
     pub(in crate::workflow) fn saved_question(
@@ -4308,6 +4318,7 @@ impl ResidentSourceOwner {
         // Keep the question watcher available until the first write is claimed.
         // A draft can reach the page during the last readback or focus check.
         let mut unprefixed = None;
+        let heading_edit;
         let (output, previous, tail) = if after_heading {
             let staged = prefix.as_mut().unwrap();
             // A slow first save must never hold up the answer request. The
@@ -4329,20 +4340,22 @@ impl ResidentSourceOwner {
                         admitted_progress(end, || self.progress(health))
                     })?;
             }
-            // A complete Writer exchange goes directly below the saved heading.
-            // Keep the heading's watch and publication claim for the edit.
-            let note = match text {
-                ResidentOutputText::WriterSourceDraft(full)
-                    if draft.is_some() && staged.writer_editor_fits(full) =>
-                {
-                    if let Some(editor) = staged.first_editor.take() {
-                        staged.output.renderer = editor;
-                    }
-                    Some(full)
-                }
-                _ => None,
+            // Keep the heading's watch and claim. The editor advances its
+            // exact prefix after a question, so notices also use that boundary.
+            heading_edit = match text {
+                ResidentOutputText::WriterSourceDraft(_) if draft.is_none() => None,
+                _ => staged.heading_edit(text),
             };
-            (&mut staged.output, Some(staged.typed.as_str()), note)
+            if heading_edit.is_some() {
+                if let Some(editor) = staged.first_editor.take() {
+                    staged.output.renderer = editor;
+                }
+            }
+            (
+                &mut staged.output,
+                Some(staged.typed.as_str()),
+                heading_edit.as_deref(),
+            )
         } else if let Some(staged) = prefix.as_mut() {
             let tail = match text {
                 ResidentOutputText::Reader {
@@ -4458,7 +4471,18 @@ impl ResidentSourceOwner {
             },
         };
         let expected = if let Some(tail) = tail {
-            output.renderer.render_reader_tail(tail, &mut lease)?
+            match output.renderer.render_reader_tail(tail, &mut lease) {
+                Err(error)
+                    if staged_question.is_some()
+                        && error.is::<super::resident_output::ReaderTextUnavailable>() =>
+                {
+                    // The editor refused the question. Keep the binding for
+                    // history, but never try an answer-only edit or retype.
+                    lease.owner.foreground_interrupted = true;
+                    return Err(error);
+                }
+                result => result?,
+            }
         } else if after_heading {
             output.renderer.render_after_heading(text, &mut lease)?
         } else {
@@ -4485,7 +4509,7 @@ impl ResidentSourceOwner {
         };
         // A reused page already has its two-sided editor boundary. For a
         // first heading or question keep its watch and require an empty suffix.
-        let first_editor = if new_prefix {
+        let first_editor = if new_prefix && output.renderer.editor_tail_fits("").is_none() {
             super::resident_output::development::first_page_editor(
                 receipt,
                 target.page(),
@@ -8304,6 +8328,13 @@ pub(crate) mod tests {
             text: ResidentOutputText<'_>,
             lease: &mut DevelopmentTargetLease<'_>,
         ) -> Result<Option<String>> {
+            if matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
+                assert_eq!(
+                    self.editor_tail_fits(""),
+                    None,
+                    "question fell back to typing"
+                );
+            }
             self.render_recorded(text, lease, true)
         }
 
@@ -8314,7 +8345,10 @@ pub(crate) mod tests {
         ) -> Result<Option<String>> {
             self.render(text, lease)?;
             lease.after_text_release(Ok(()))?;
-            if let Some(edit) = self.writer_edit.filter(|_| text.starts_with("Q: ")) {
+            if text.starts_with("About: ") && text.contains("\nQ: ") && !text.contains("\nA: ") {
+                assert_eq!(self.editor_tail_fits(text), Some(true));
+                self.scene.borrow_mut().push(text.to_owned());
+            } else if let Some(edit) = self.writer_edit.filter(|_| text.starts_with("Q: ")) {
                 assert_eq!(self.editor_tail_fits(text), Some(true));
                 assert!(text.chars().count() > 512 && !text.is_ascii());
                 self.scene

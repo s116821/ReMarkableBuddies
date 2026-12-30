@@ -82,6 +82,13 @@ impl FirstAnswerPage {
         };
         let new_page = self.prefix.is_none() && self.reused.is_none();
         let fits = |body: ResidentOutputText<'_>| {
+            if self
+                .prefix
+                .as_ref()
+                .is_some_and(|p| p.heading_edit(body).is_some())
+            {
+                return Ok(true);
+            }
             self.backend
                 .supports_bound_reader_text(self.binding.receipt(), body, new_page)
         };
@@ -960,11 +967,11 @@ fn present_writer(
         !full.contains('\0')
             && full.len() <= 16_384
             && history.len() + full.len() <= crate::workflow::resident_source::EDIT_BYTES
-    } else if page
-        .prefix
-        .as_ref()
-        .is_some_and(|shown| shown.writer_editor_fits(&full))
-    {
+    } else if page.prefix.as_ref().is_some_and(|shown| {
+        shown
+            .heading_edit(ResidentOutputText::WriterSourceDraft(&full))
+            .is_some()
+    }) {
         true
     } else {
         page.backend.supports_bound_reader_text(
