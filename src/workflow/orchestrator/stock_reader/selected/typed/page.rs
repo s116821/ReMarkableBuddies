@@ -205,8 +205,16 @@ impl<'a> Question<'a> {
         input: &mut RequestInput,
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
-        native: Option<&RuntimeIdentity>,
+        destination: Option<(&RuntimeIdentity, &mut Option<StockTypedBaseline>)>,
     ) -> Result<Option<StockTypedBaseline>> {
+        let (native, mut waiting) = destination.unzip();
+        // Even a late edit can veto output at the editor journal. Retire
+        // the input boundary just before a claim, never after trying a write.
+        let mut begin_output = || {
+            if let Some(slot) = waiting.as_mut() {
+                **slot = None;
+            }
+        };
         let target = self.target;
         if let Err(error) = confirm_stock(target.notebook, target.opened, input) {
             // Only a departure before any answer claim or keystroke may
@@ -259,6 +267,7 @@ impl<'a> Question<'a> {
             let (pin, pending) =
                 self.output
                     .insert_shared(workflow, target, input, &proof, edit, || {
+                        begin_output();
                         claim_generation(scope, &proof, token, generated)
                     })?;
             (pin, Some(pending), tail)
@@ -274,10 +283,12 @@ impl<'a> Question<'a> {
             let pin = self
                 .output
                 .insert_shared(workflow, target, input, &proof, edit, || {
+                    begin_output();
                     pin_stock_feedback(&scope.policy, &scope.reader, token)
                 })?;
             (pin, None, tail)
         } else {
+            begin_output();
             let claimed = claim_answer(scope, &proof, token, generated, |text| {
                 self.output.supports_text(text)
             })?;
@@ -587,7 +598,7 @@ fn arm_notice(
     scope: &SharedStockReader,
     token: &SelectionToken,
     (revision, message): (Uuid, &str),
-    mut saved: SourceObservation,
+    saved: SourceObservation,
     page: native_text::NativeText,
 ) -> Result<Option<StockTypedBaseline>> {
     let current = bound_page(&scope.reader, token, scope.user().conversation, &saved)?;
@@ -595,6 +606,28 @@ fn arm_notice(
         current.binding_revision() == scope.binding.binding_revision(),
         "Conversation binding changed during notice"
     );
+    let cache = message == crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+        || message == crate::conversation_feedback::HISTORY_LIMIT
+        || [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
+            .iter()
+            .any(|reason| {
+                message == crate::conversation_feedback::describe_reason(reason, false).2
+            });
+    Ok(Some(arm_unconfirmed(
+        scope, &current, saved, page, revision, cache,
+    )?))
+}
+
+// Preserve only the verified transcript as input. This carries a turn
+// reference without granting a display receipt or a Writer Save.
+pub(super) fn arm_unconfirmed(
+    scope: &SharedStockReader,
+    current: &SelectedBindingCandidate,
+    mut saved: SourceObservation,
+    page: native_text::NativeText,
+    revision: Uuid,
+    cache: bool,
+) -> Result<StockTypedBaseline> {
     if saved.session != current.receipt().source.session {
         saved.evidence_procedure =
             crate::conversation::selected_reviewed_save::REOPENED_READER_DRAFT.into();
@@ -606,12 +639,7 @@ fn arm_notice(
         page,
         revision,
     )?;
-    if message == crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
-        || message == crate::conversation_feedback::HISTORY_LIMIT
-        || [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
-            .iter()
-            .any(|reason| message == crate::conversation_feedback::describe_reason(reason, false).2)
-    {
+    if cache {
         scope.reader.remember_shared_input(
             armed.observation(),
             current.binding_revision(),
@@ -620,7 +648,7 @@ fn arm_notice(
             armed.writer_display,
         );
     }
-    Ok(Some(armed))
+    Ok(armed)
 }
 
 pub(super) fn pin_writer_output<'a>(

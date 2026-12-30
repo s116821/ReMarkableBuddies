@@ -9,6 +9,7 @@ mod boundary;
 mod return_tests;
 use crate::{
     conversation::{CompletionEvidence, SubmittedUser},
+    device::request_input::InputProgress,
     workflow::{
         conversation_dispatch::{AcceptedTyped, Dispatch, TypedReplyDelivery},
         exchange_history::{
@@ -54,6 +55,28 @@ pub(super) fn return_question_position(
 }
 
 impl StockTypedBaseline {
+    // An input event can precede the editor's save. Only the exact original
+    // transcript (possibly with a new top edit) can keep accepting Return.
+    pub(in crate::workflow) fn protects_next_draft(
+        &self,
+        current: &SourceObservation,
+        scene: &[u8],
+        interrupted: bool,
+    ) -> Result<bool> {
+        let saved = self.observation();
+        ensure!(
+            self.matches_visit(self.binding_revision, current)
+                && current.capability_revision == saved.capability_revision,
+            "Draft left the submitted question"
+        );
+        if current.content_revision == saved.content_revision {
+            return Ok(interrupted);
+        }
+        let page = native_text::read(scene)?;
+        let draft = TopInsertion::Draft.read(&self.page, &page)?;
+        Ok(interrupted || !draft.is_empty())
+    }
+
     pub(in crate::workflow) fn saved_selected_reply(
         observation: SourceObservation,
         binding_revision: Uuid,
@@ -864,10 +887,12 @@ struct StockTypedPage<'a> {
     prefix: String,
     readback: TypedReadback,
     question: Option<native_text::NativeText>,
+    waiting_question: Option<StockTypedBaseline>,
 }
 
 enum TypedReadback {
     None,
+    ProtectedDraft(Box<StockTypedBaseline>),
     Answer(Box<Selection>, SourceObservation, native_text::NativeText),
     Feedback(Box<Selection>, SourceObservation, native_text::NativeText),
 }
@@ -910,7 +935,7 @@ impl TypedReadback {
             Self::Answer(selected, original, _) | Self::Feedback(selected, original, _) => {
                 (selected, original)
             }
-            Self::None => anyhow::bail!("No terminal stock presentation"),
+            Self::None | Self::ProtectedDraft(_) => anyhow::bail!("No terminal stock presentation"),
         };
         let target = StockOutputTarget {
             notebook,
@@ -939,7 +964,7 @@ impl TypedReadback {
             Self::Answer(_, observation, page) | Self::Feedback(_, observation, page) => {
                 (observation, page)
             }
-            Self::None => return None,
+            Self::None | Self::ProtectedDraft(_) => return None,
         };
         Some(StockTypedBaseline {
             observation,
@@ -1067,20 +1092,20 @@ impl<'a> StockTypedPage<'a> {
             prefix: String::new(),
             readback: TypedReadback::None,
             question: None,
+            waiting_question: None,
         })
     }
 
     // An edit or departure prevents further keystrokes, but we can still
     // confirm a reply already saved on the submitted page. Keep observing
     // input so loss of the device and new activity are never forgotten.
-    fn read_progress(workflow: &mut Workflow, input: &mut RequestInput) -> Result<()> {
+    fn read_progress(workflow: &mut Workflow, input: &mut RequestInput) -> Result<InputProgress> {
         workflow.check_request_progress()?;
-        input.poll()?;
-        Ok(())
+        input.poll()
     }
 
-    fn observe_source_scene(&mut self) -> Result<(SourceObservation, Vec<u8>)> {
-        Self::read_progress(self.workflow, self.input)?;
+    fn observe_source_scene(&mut self) -> Result<(SourceObservation, Vec<u8>, InputProgress)> {
+        let progress = Self::read_progress(self.workflow, self.input)?;
         let owner = &self.state.owner;
         let editor = self.visit.editor(owner);
         let active =
@@ -1098,20 +1123,25 @@ impl<'a> StockTypedPage<'a> {
             result => result?.with_context(left)?,
         };
         let observation = self.visit.observation(&selected, digest(&scene), false)?;
-        Ok((observation, scene))
+        Ok((observation, scene, progress))
     }
 
     fn settled_readback(mut self, delivery: &Result<TypedReplyDelivery>) -> TypedReadback {
         // Dispatch can report a provider failure even after it successfully
         // showed a notice. Recheck that save without masking the original error.
-        if matches!(self.readback, TypedReadback::Feedback(..)) {
-            if delivery.is_ok() || self.recheck_display().is_ok() {
-                return self.readback;
+        let keep = match self.readback {
+            TypedReadback::Feedback(..) => delivery.is_ok() || self.recheck_display().is_ok(),
+            TypedReadback::ProtectedDraft(_) => {
+                matches!(delivery, Ok(TypedReplyDelivery::AwaitingPage))
             }
-        } else if matches!(delivery, Ok(TypedReplyDelivery::Confirmed)) {
-            return self.readback;
+            TypedReadback::Answer(..) => matches!(delivery, Ok(TypedReplyDelivery::Confirmed)),
+            TypedReadback::None => false,
+        };
+        if keep {
+            self.readback
+        } else {
+            TypedReadback::None
         }
-        TypedReadback::None
     }
 
     fn recheck_display(&mut self) -> Result<SourceObservation> {
@@ -1599,7 +1629,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
         ledger: &Ledger,
         binding: &HistoricalPageAssociation,
     ) -> Result<SourceObservation> {
-        let (current, scene) = self.observe_source_scene()?;
+        let (current, scene, _) = self.observe_source_scene()?;
         if let TypedVisit::Native { config, .. } = self.visit {
             let question = self
                 .question
@@ -1642,12 +1672,41 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             config,
             None,
             Some((binding, generated_root)),
-        )
+        )?;
+        if let Some(mut armed) = self.workflow.take_waiting_question() {
+            armed.advance_question(
+                binding.binding_revision(),
+                binding.root_revision(),
+                generated_root,
+            )?;
+            // The first progress check may have already seen the next draft.
+            // Compare against the saved question, never against that later edit.
+            armed.observation.content_revision = Some(self.state.seal.clone());
+            self.waiting_question = Some(armed);
+        }
+        Ok(())
     }
 
     fn finish_answer_progress(&mut self) {
         if matches!(self.visit, TypedVisit::Native { .. }) {
             self.workflow.end_next_message_wait();
+        }
+    }
+
+    fn observe_answer_target(&mut self) -> Result<Option<SourceObservation>> {
+        let (current, scene, progress) = self.observe_source_scene()?;
+        match self.waiting_question.take() {
+            Some(armed)
+                if armed.protects_next_draft(
+                    &current,
+                    &scene,
+                    progress == InputProgress::Canceled,
+                )? =>
+            {
+                self.readback = TypedReadback::ProtectedDraft(Box::new(armed));
+                Ok(None)
+            }
+            _ => Ok(Some(current)),
         }
     }
 
@@ -1691,7 +1750,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
 
     fn observe_source(&mut self) -> Result<SourceObservation> {
         self.observe_source_scene()
-            .map(|(observation, _)| observation)
+            .map(|(observation, _, _)| observation)
     }
 
     fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {

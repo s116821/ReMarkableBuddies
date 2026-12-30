@@ -10,8 +10,12 @@ use crate::{
         SelectedReaderAcknowledgment,
     },
     conversation_feedback::ReaderFailure,
+    device::request_input::InputProgress,
     memory::{Provider, QueryResult},
-    workflow::resident_source::editor::{EditorReply, Offer, Submitted},
+    workflow::{
+        resident_output::development::saved_reader::draft_scene,
+        resident_source::editor::{EditorReply, Offer, Submitted},
+    },
     writer::selected::TypedNote,
 };
 use remarkable_open_sdk::{native_adapter::RuntimeIdentity, OperationId};
@@ -266,6 +270,7 @@ impl Workflow {
                         // Leave the unacknowledged offer on the same editor connection.
                         return Err(Submitted.into());
                     }
+                    let mut waiting = workflow.take_waiting_question();
                     workflow.end_next_message_wait();
                     match response? {
                         Route::Answer(reply) => {
@@ -276,8 +281,20 @@ impl Workflow {
                                 input,
                                 &accepted,
                                 &generated,
-                                Some(identity),
+                                Some((identity, &mut waiting)),
                             );
+                            if let (Err(_), Some(armed)) = (&saved, waiting) {
+                                let interrupted = input.poll()? == InputProgress::Canceled;
+                                let (live, scene) = draft_scene(identity, &opened.facts)?;
+                                return scope.keep_next_draft(
+                                    armed,
+                                    &accepted,
+                                    &generated,
+                                    &live,
+                                    &scene,
+                                    interrupted,
+                                );
+                            }
                             Ok(displayed_answer(saved, |revision| {
                                 notebook.select_in(&opened.session).as_ref().ok() == Some(&opened)
                                     && page::native_observation(identity, &target, revision).is_ok()
@@ -471,9 +488,7 @@ impl SharedEditor<'_> {
         armed: &StockTypedBaseline,
         text: &str,
     ) -> Result<(Selection, SourceObservation)> {
-        use crate::workflow::resident_output::development::saved_reader::{
-            draft_scene, TopInsertion,
-        };
+        use crate::workflow::resident_output::development::saved_reader::TopInsertion;
 
         let expected = armed.observation();
         let opened = StockTypedBaseline::submitted_page(self.notebook, self.identity, expected)?;
@@ -532,6 +547,42 @@ impl SharedStockReader {
         )
         .with_single_request();
         Ok((engine, effective.model))
+    }
+
+    fn keep_next_draft(
+        &self,
+        armed: StockTypedBaseline,
+        accepted: &SelectionToken,
+        generated: &SelectedReaderAcknowledgment,
+        live: &SourceObservation,
+        scene: &[u8],
+        interrupted: bool,
+    ) -> Result<EditorReply> {
+        ensure!(
+            armed.binding_revision == self.binding.binding_revision()
+                && armed.root_revision == Some(self.submitted.root().revision_id)
+                && generated.user == *self.user()
+                && armed.protects_next_draft(live, scene, interrupted)?,
+            "Unsent draft no longer matches the typed Reader question"
+        );
+        let current = bound_page(&self.reader, accepted, self.user().conversation, live)?;
+        ensure!(
+            current.binding_revision() == armed.binding_revision
+                && current.root_revision() == generated.root.revision_id,
+            "Shared answer changed before resuming input"
+        );
+        let next = page::arm_unconfirmed(
+            self,
+            &current,
+            armed.observation,
+            armed.page,
+            generated.turn.revision_id,
+            true,
+        )?;
+        Ok(EditorReply {
+            delivery: Ok(TypedReplyDelivery::AwaitingPage),
+            next: Some(next),
+        })
     }
 
     pub(super) fn respond(
@@ -1053,7 +1104,36 @@ impl SharedStockReader {
             stock_answer_tail(answer, Keyboard::rm2_maps_text),
             (format_answer_after_question(message), true),
         );
-        self.check_notice(&selected, generated.turn.revision_id, message)
+        self.check_notice(&selected, generated.turn.revision_id, message)?;
+
+        // If the next draft got there first, the page ends at the question.
+        // Continue from that boundary instead of the notice in the case above.
+        use super::super::super::tests::staged_question_scene;
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        let history = crate::workflow::resident_output::format_question(
+            self.user().text.as_deref().context("Missing question")?,
+        );
+        let original = staged_question_scene(&format!("{title}\n\n{history}"));
+        let mut saved = self.submitted.visit().clone();
+        saved.content_revision = Some(digest(&original));
+        let armed = StockTypedBaseline::saved_selected_reply(
+            saved.clone(),
+            self.binding.binding_revision(),
+            self.submitted.root().revision_id,
+            native_text::read(&original)?,
+        )?;
+        assert!(!armed.protects_next_draft(&saved, &original, false)?);
+        assert!(armed.protects_next_draft(&saved, &original, true)?);
+        let changed = staged_question_scene(&format!("{title}\nAnother one?\nEdited."));
+        saved.content_revision = Some(digest(&changed));
+        assert!(armed.protects_next_draft(&saved, &changed, true).is_err());
+        let scene = staged_question_scene(&format!("{title}\nAnother one?\n{history}"));
+        saved.content_revision = Some(digest(&scene));
+        let held = self.keep_next_draft(armed, &selected, &generated, &saved, &scene, false)?;
+        assert_eq!(held.delivery?, TypedReplyDelivery::AwaitingPage);
+        let next = held.next.context("Next draft lost its input")?;
+        assert_eq!(next.history_boundary()?.1, history);
+        self.check_reopened_input(next, generated.turn.revision_id, &history)
     }
 
     #[cfg(test)]
@@ -1095,6 +1175,21 @@ impl SharedStockReader {
         let history = format_exchange(question, message);
         assert_eq!(armed.history_boundary()?.1, history);
         assert_eq!(armed.saved_notice_revision(), Some(revision));
+        self.check_reopened_input(armed, revision, &history)
+    }
+
+    #[cfg(test)]
+    fn check_reopened_input(
+        &self,
+        armed: StockTypedBaseline,
+        revision: Uuid,
+        history: &str,
+    ) -> Result<(
+        SourceObservation,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+        String,
+    )> {
+        use super::super::super::tests::staged_question_scene;
         let title = crate::conversation_layout::CONVERSATION_TITLE;
         let draft = "Another one?";
         let scene = staged_question_scene(&format!("{title}\n{draft}\n{history}"));
@@ -1107,10 +1202,10 @@ impl SharedStockReader {
         live.content_revision = Some(digest(&scene));
         let (conversation, reopened) =
             StockTypedBaseline::reopen_shared(&self.reader, &live, order, &scene)?
-                .context("Verified notice did not reopen")?;
+                .context("Verified input did not reopen")?;
         assert_eq!(conversation, self.user().conversation);
         assert_eq!(reopened.saved_notice_revision(), Some(revision));
-        let display = reopened.writer_display.context("Missing notice")?;
+        let display = reopened.writer_display.context("Missing input revision")?;
         let (visit, recovered) = reopened
             .saved_draft(&scene)?
             .context("Missing unsent draft")?;

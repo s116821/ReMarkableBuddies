@@ -104,10 +104,10 @@ pub(in crate::workflow) struct EditorReply {
 impl EditorReply {
     fn finish(self, editor: Option<&mut DraftInput>) -> Result<()> {
         if let Some(editor) = editor {
-            if self.delivery.is_ok() {
+            if matches!(self.delivery, Ok(TypedReplyDelivery::Confirmed)) {
                 editor.delivered(self.next);
             } else if editor.enabled() {
-                // A notice does not grant ownership of an undoable answer.
+                // A notice or a question without a rendered answer is not undoable.
                 editor.stage(self.next);
             }
         }
@@ -1164,11 +1164,12 @@ impl Workflow {
         let next = result
             .as_ref()
             .ok()
-            .filter(|reply| healthy && matches!(reply.delivery, Ok(TypedReplyDelivery::Confirmed)))
+            .filter(|reply| healthy && reply.delivery.is_ok())
             .and_then(|reply| reply.next.as_ref());
         owner.finish_typed_listener(next);
         let reply = result?;
-        if healthy && matches!(reply.delivery?, TypedReplyDelivery::Confirmed) {
+        reply.delivery?;
+        if healthy {
             owner.editor.arm_selected(conversation, reply.next);
         }
         Ok(())
@@ -1378,6 +1379,16 @@ impl Workflow {
             }
         }
         Ok(())
+    }
+
+    // The listener is about to retire. An explicit Submit always owns its
+    // offer. Otherwise the verified question can still protect the next draft.
+    pub(in crate::workflow) fn take_waiting_question(&mut self) -> Option<StockTypedBaseline> {
+        let owner = self.resident_source.as_mut()?;
+        if owner.editor.offer.is_some() {
+            return None;
+        }
+        owner.editor.baseline.take()
     }
 
     pub(in crate::workflow) fn end_next_message_wait(&mut self) {
