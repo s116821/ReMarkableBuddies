@@ -2622,6 +2622,24 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
     let mut query = memory::Query::new("What is two plus two?".into(), 2);
     query.document = Some(*document);
     assert_eq!(provider.query(&query)?.context.facts.len(), 2);
+    let suffix = " two plus two";
+    query.text = format!(
+        "{}{suffix}",
+        "x".repeat(crate::conversation::MAX_REQUEST_BYTES - suffix.len())
+    );
+    assert!(provider.query(&query).is_err());
+    assert_eq!(
+        provider
+            .query_selected_composer(&query, selected_memory::budget())?
+            .context
+            .facts
+            .len(),
+        2
+    );
+    query.text.push('!');
+    assert!(provider
+        .query_selected_composer(&query, selected_memory::budget())
+        .is_err());
     let mut config: serde_json::Value = files::json(&fixture.path, MAX_METADATA as u64)?;
     config["memory"] = json!({"enabled":true,"profile":identity.profile,"selection":identity});
     files::atomic_json(&fixture.path, &config)?;

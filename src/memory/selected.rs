@@ -44,7 +44,7 @@ fn witness_composed_panic(valid: bool) {
     }
 }
 
-fn budget() -> SelectedReadBudget {
+pub(crate) fn budget() -> SelectedReadBudget {
     SelectedReadBudget::new(
         MEMORY_READ_AGGREGATES,
         MEMORY_READ_ITEMS,
@@ -654,6 +654,10 @@ pub(crate) fn with_reader_result<T>(
 impl SelectedMemory {
     fn query_with_budget(&self, query: &Query, budget: SelectedReadBudget) -> Result<QueryResult> {
         query.validate()?;
+        self.read_query(query, budget)
+    }
+
+    fn read_query(&self, query: &Query, budget: SelectedReadBudget) -> Result<QueryResult> {
         let mut view = match self.read_extra_with_budget(None, budget) {
             Ok(view) => view,
             Err(_) => {
@@ -763,23 +767,33 @@ impl SelectedMemory {
         }
     }
 }
+pub(crate) fn notebook_budget(calls: usize) -> Result<SelectedReadBudget> {
+    ensure!(
+        (1..=crate::writer::notebook::MAX_CALLS).contains(&calls),
+        "invalid notebook memory reservation"
+    );
+    // Discovery plus initial commit, each prepare/handoff/result, and final commit.
+    let phases = u64::try_from(3 * calls + 4)?;
+    Ok(SelectedReadBudget::new(
+        MEMORY_READ_AGGREGATES * phases,
+        MEMORY_READ_ITEMS * phases,
+        MEMORY_READ_METADATA * phases,
+        MEMORY_READ_MEDIA * phases,
+    ))
+}
+
 impl Provider for SelectedMemory {
+    fn query_selected_composer(
+        &self,
+        query: &Query,
+        reads: SelectedReadBudget,
+    ) -> Result<QueryResult> {
+        query.validate_conversation()?;
+        self.read_query(query, reads)
+    }
+
     fn query_selected_notebook(&self, query: &Query, calls: usize) -> Result<QueryResult> {
-        ensure!(
-            (1..=crate::writer::notebook::MAX_CALLS).contains(&calls),
-            "invalid notebook memory reservation"
-        );
-        // Discovery plus initial commit, each prepare/handoff/result, and final commit.
-        let phases = u64::try_from(3 * calls + 4)?;
-        self.query_with_budget(
-            query,
-            SelectedReadBudget::new(
-                MEMORY_READ_AGGREGATES * phases,
-                MEMORY_READ_ITEMS * phases,
-                MEMORY_READ_METADATA * phases,
-                MEMORY_READ_MEDIA * phases,
-            ),
-        )
+        self.query_with_budget(query, notebook_budget(calls)?)
     }
 
     fn with_selected_notebook_phase(

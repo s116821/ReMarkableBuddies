@@ -249,7 +249,7 @@ impl DraftInput {
         // Taking the baseline can interrupt a reply. Check the exact question
         // against the armed editor before committing to this submission.
         let armed = self.baseline.as_ref().context("Missing editor baseline")?;
-        if text.len() > 4096
+        if text.len() > crate::conversation::MAX_REQUEST_BYTES
             || text.trim().is_empty()
             || text
                 .chars()

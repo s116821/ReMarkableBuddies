@@ -599,7 +599,7 @@ impl SharedStockReader {
                     let mut reads = self.policy.reads(ReaderPhase::Result)?;
                     crate::memory::selected::reserve_reader_query(&mut reads, false)?
                 };
-                let view = provider.query_selected_reader(&query, reserved)?;
+                let view = provider.query_selected_composer(&query, reserved)?;
                 ensure!(
                     view.selected()
                         && match view.status {
@@ -763,6 +763,7 @@ impl SharedStockReader {
         struct FirstAnswer {
             submitted: bool,
             saw_global: bool,
+            request: Option<String>,
         }
         impl LLMEngine for FirstAnswer {
             fn guarded_timeout(&self) -> Option<Duration> {
@@ -771,6 +772,11 @@ impl SharedStockReader {
             fn add_text_content(&mut self, text: &str) {
                 assert!(!text.contains("notebook arithmetic convention"));
                 self.saw_global |= text.contains("global arithmetic convention");
+                if let Ok(payload) = serde_json::from_str::<serde_json::Value>(text) {
+                    if let Some(request) = payload["request"].as_str() {
+                        self.request = Some(request.to_owned());
+                    }
+                }
             }
             fn add_image_content(&mut self, _: &str) {
                 panic!("Blank Start sent an image")
@@ -798,9 +804,10 @@ impl SharedStockReader {
             .user()
             .text
             .as_deref()
-            .context("Missing typed question")?;
+            .context("Missing typed question")?
+            .to_owned();
         let heading = format!("{title}\n\n");
-        let prefix = crate::workflow::resident_output::format_question(question);
+        let prefix = crate::workflow::resident_output::format_question(&question);
         // The claim fixture has no editor scene. Use the cleared Blank Start
         // page for both the live insertion boundary and the saved readback.
         self.previous = native_text::read(&staged_question_scene(&heading))?;
@@ -837,6 +844,8 @@ impl SharedStockReader {
             anyhow::bail!("First typed question did not reach Reader");
         };
         assert!(model.submitted && model.saw_global);
+        assert_eq!(question.len(), crate::conversation::MAX_REQUEST_BYTES);
+        assert_eq!(model.request.as_deref(), Some(question.as_str()));
         let (accepted, generated) = *reply;
         let edit = page::editor_answer(self, opened, &prefix, &generated)?
             .context("Missing exact Shared answer insertion")?;
@@ -869,7 +878,7 @@ impl SharedStockReader {
         drop(pin);
         assert_eq!(
             page.text(),
-            format!("{heading}Q: What is two plus two?\n\nA: 2 × 2 = 4\n")
+            format!("{heading}Q: {question}\n\nA: 2 × 2 = 4\n")
         );
         let baseline = page::saved_native_answer(&proof, &pending, revision.clone(), page)?;
         let away = displayed_answer(Ok(Some(baseline.clone())), |_| false);

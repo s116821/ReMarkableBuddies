@@ -323,13 +323,13 @@ pub(crate) fn follow_up(
     progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {
-            crate::memory::receiving::OrdinarySnapshot::query(
-                provider,
-                ledger.store(),
-                request,
-                document,
-                now,
-            )
+            use crate::memory::receiving::OrdinarySnapshot;
+            let retrieve = if bound_page.is_some() {
+                OrdinarySnapshot::for_conversation
+            } else {
+                OrdinarySnapshot::query
+            };
+            retrieve(provider, ledger.store(), request, document, now)
         })
         .transpose()?;
     let memory_part = snapshot.as_ref().and_then(|snapshot| snapshot.part());

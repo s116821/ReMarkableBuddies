@@ -534,7 +534,12 @@ impl SharedStockReader {
         moved.page = Uuid::new_v4();
         assert!(StockTypedBaseline::reopen_shared(reader, &moved, order, &scene)?.is_none());
 
-        let message = "What is two plus two?";
+        // Neither matching term occurs until the end of the typed input.
+        let suffix = " What is two plus two?";
+        let message = format!(
+            "{}{suffix}",
+            "x".repeat(crate::conversation::MAX_REQUEST_BYTES - suffix.len())
+        );
         let (before, after) = StockTypedBaseline::composer_boundary(heading)
             .context("Blank heading has no input line")?;
         let drafted = staged_question_scene(&format!("{before}{message}{after}"));

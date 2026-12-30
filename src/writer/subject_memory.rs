@@ -7,13 +7,16 @@ pub(super) fn context(
     request: &str,
     document: Uuid,
     now_ms: u64,
+    composer: bool,
 ) -> Result<Option<String>, Failure> {
-    if request.len() > 2048 {
+    if request.len() > memory::query_limit(composer) {
         return Err(Failure::TooLarge);
     }
     let mut query = memory::Query::new(request.to_owned(), now_ms);
     query.document = Some(document);
-    query.validate().map_err(|_| Failure::Storage)?;
+    query
+        .validate_conversation()
+        .map_err(|_| Failure::Storage)?;
     let view = provider
         .query_for_conversation(&query)
         .map_err(|_| Failure::Storage)?;

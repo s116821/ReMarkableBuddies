@@ -364,15 +364,18 @@ fn finish_prepared<E: LLMEngine>(
             anyhow::bail!("selected Writer payload bound");
         }
         let context = if let Some(provider) = memory {
-            if text.len() > 2048 {
+            if text.len() > crate::memory::query_limit(typed.is_some()) {
                 failure = Some(Failure::TooLarge);
                 anyhow::bail!("selected Writer memory query bound");
             }
             let mut query = crate::memory::Query::new(text.to_owned(), now());
             query.document = Some(input.source.document.document);
-            query.validate()?;
+            query.validate_conversation()?;
             let view = match memory_view.take() {
                 Some(view) => view,
+                None if typed.is_some() => {
+                    provider.query_selected_composer(&query, crate::memory::selected::budget())?
+                }
                 None => provider.query(&query)?,
             };
             ensure!(

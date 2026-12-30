@@ -16,6 +16,20 @@ impl OrdinarySnapshot {
         document: Option<Uuid>,
         now_ms: u64,
     ) -> Result<Self> {
+        ensure!(
+            request.len() <= super::MAX_QUERY_BYTES,
+            "invalid memory query"
+        );
+        Self::for_conversation(provider, store, request, document, now_ms)
+    }
+
+    pub(crate) fn for_conversation(
+        provider: &LocalMemory,
+        store: &Store,
+        request: &str,
+        document: Option<Uuid>,
+        now_ms: u64,
+    ) -> Result<Self> {
         provider.admit_ordinary_writer(store)?;
         ensure!(
             document.is_none_or(|id| !id.is_nil()),
@@ -23,7 +37,7 @@ impl OrdinarySnapshot {
         );
         let mut query = Query::new(request.to_owned(), now_ms);
         query.document = document;
-        query.validate()?;
+        query.validate_conversation()?;
         let result = provider.query_for_conversation(&query)?;
         Self::from_result(result, provider.profile, &query)
     }
@@ -144,6 +158,24 @@ mod tests {
                 .part()
                 .is_none()
         );
+        // The only matching term is at the end of a complete UTF-8 draft.
+        let draft = format!("{} physics", "÷".repeat(2044));
+        assert_eq!(draft.len(), crate::conversation::MAX_REQUEST_BYTES);
+        let full =
+            OrdinarySnapshot::for_conversation(&provider, &store, &draft, Some(document), 2)?;
+        assert_eq!(full.part(), snapshot.part());
+        assert!(provider.query(&Query::new(draft.clone(), 2)).is_err());
+        let count = provider.query_count();
+        assert!(OrdinarySnapshot::for_conversation(
+            &provider,
+            &store,
+            &format!("{draft}!"),
+            Some(document),
+            2,
+        )
+        .is_err());
+        assert_eq!(provider.query_count(), count);
+
         let mut query = Query::new("physics".into(), 2);
         query.document = Some(document);
         let valid = provider.query(&query)?;
