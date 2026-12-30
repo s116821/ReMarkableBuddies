@@ -817,8 +817,13 @@ impl SharedStockReader {
         )));
         let mut shown = live.clone();
         shown.content_revision = Some(revision.clone());
-        let proof =
-            SelectedFirstOutputTarget::for_reused_native(&self.binding, opened, &revision, &shown)?;
+        let proof = SelectedFirstOutputTarget::for_typed_editor(
+            &self.binding,
+            opened,
+            &revision,
+            &shown,
+            &self.submitted.visit().session,
+        )?;
         let mut model = FirstAnswer::default();
         let Route::Answer(reply) = self.route(
             token,
@@ -913,12 +918,14 @@ impl SharedStockReader {
         );
         let mut returned = live.clone();
         returned.visit = "return-after-answer-save".into();
+        returned.session = format!("{}:9000:1000", Uuid::new_v4());
         returned.content_revision = Some(revision);
         let (conversation, reopened) =
             StockTypedBaseline::reopen_shared(&self.reader, &returned, &opened.order(), &saved)?
                 .context("Missing original input after return")?;
         assert_eq!(conversation, self.user().conversation);
         assert_eq!(reopened.observation().visit, returned.visit);
+        assert_eq!(reopened.observation().session, returned.session);
         assert_eq!(
             reopened
                 .saved_draft(&saved)?

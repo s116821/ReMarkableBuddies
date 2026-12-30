@@ -1101,7 +1101,27 @@ fn commit<const SAVE: bool>(
         "selected composer submission identity or text differs"
     );
     let matching_procedure = if native {
-        native_answer_visit(receipt, observation)
+        // Only a new Reader turn can cross the editor that created this page.
+        // A live successor is pinned to its pending question above. An immediate
+        // follow-up must match the exact completed readback below.
+        let reader = !SAVE
+            && matches!(
+                submission,
+                Submission::Native
+                    | Submission::NativeBlank
+                    | Submission::DisplayedWriter(WriterDisplay::Notice(_))
+            );
+        let continuing = matches!(submission, Submission::NativeSuccessor(_))
+            || (reader
+                && matches!(submission, Submission::Native)
+                && observation.evidence_procedure == settlement::INSTALLED_REUSED_READBACK);
+        (reader || observation.evidence_procedure != REOPENED_READER_DRAFT)
+            && (native_answer_visit(receipt, observation)
+                || (continuing
+                    && receipt.evidence_origin == "installed-native-guarded-v1"
+                    && receipt.acquisition.is_inserted()
+                    && observation.capability_revision == receipt.source.capability_revision
+                    && settlement::installed_editor_session(&observation.session)))
     } else {
         receipt.evidence_origin == STOCK_READER_ORIGIN
             && observation.capability_revision == STOCK_READER_ORIGIN
@@ -1303,7 +1323,10 @@ fn commit<const SAVE: bool>(
                             handwritten_notice.is_some_and(|(_, notice, _)| notice.id == last.id);
                         ensure!(
                             !SAVE
-                                && observation.evidence_procedure == INSTALLED_SAVED_DRAFT
+                                && matches!(
+                                    observation.evidence_procedure.as_str(),
+                                    INSTALLED_SAVED_DRAFT | REOPENED_READER_DRAFT
+                                )
                                 && p.current_reference(Namespace::Conversation, last.id)?
                                     .revision_id
                                     == revision
@@ -1480,20 +1503,28 @@ fn commit<const SAVE: bool>(
 
 pub(crate) const INSTALLED_SAVED_DRAFT: &str = "installed-saved-draft-v1";
 
+// Transient only. The editor may carry this observation out of the cache
+// lookup only after it verifies the original transcript and local revisions.
+pub(crate) const REOPENED_READER_DRAFT: &str = "installed-reopened-reader-draft-v1";
+
 pub(crate) fn native_answer_visit(
     binding: &BindingReceipt,
     observation: &SourceObservation,
 ) -> bool {
     binding.evidence_origin == "installed-native-guarded-v1"
-        && observation.session == binding.source.session
         && observation.capability_revision == binding.source.capability_revision
+        && (observation.session == binding.source.session
+            || (observation.evidence_procedure == REOPENED_READER_DRAFT
+                && settlement::installed_editor_session(&observation.session)))
         && (matches!(
             observation.evidence_procedure.as_str(),
             settlement::INSTALLED_FIRST_READER_READBACK
                 | settlement::INSTALLED_FIRST_COMPOSER_READBACK
                 | settlement::INSTALLED_REUSED_READBACK
-        ) || (observation.evidence_procedure == INSTALLED_SAVED_DRAFT
-            && binding.acquisition.is_inserted()
+        ) || (matches!(
+            observation.evidence_procedure.as_str(),
+            INSTALLED_SAVED_DRAFT | REOPENED_READER_DRAFT
+        ) && binding.acquisition.is_inserted()
             && observation.order_revision.is_none()))
 }
 
@@ -1567,8 +1598,10 @@ pub(super) fn matches_empty_native_root(
     observation: &SourceObservation,
     actor: Uuid,
 ) -> Result<bool> {
-    Ok(observation.evidence_procedure == INSTALLED_SAVED_DRAFT
-        && root.next_sequence == 0
+    Ok(matches!(
+        observation.evidence_procedure.as_str(),
+        INSTALLED_SAVED_DRAFT | REOPENED_READER_DRAFT
+    ) && root.next_sequence == 0
         && projection
             .head(Namespace::Conversation, root.id)
             .is_some_and(|(head, _)| head.actor_id == actor)
@@ -1599,7 +1632,10 @@ pub(super) fn matches_latest_native_answer(
                 let saved = &completed.observation;
                 completed.procedure == saved.evidence_procedure
                     && turn.text.as_deref() == Some(completed.exact_text.as_str())
-                    && if observation.evidence_procedure == INSTALLED_SAVED_DRAFT {
+                    && if matches!(
+                        observation.evidence_procedure.as_str(),
+                        INSTALLED_SAVED_DRAFT | REOPENED_READER_DRAFT
+                    ) {
                         matches!(
                             saved.evidence_procedure.as_str(),
                             settlement::INSTALLED_FIRST_READER_READBACK
@@ -1607,7 +1643,8 @@ pub(super) fn matches_latest_native_answer(
                                 | settlement::INSTALLED_REUSED_READBACK
                         ) && saved.document == observation.document
                             && saved.page == observation.page
-                            && saved.session == observation.session
+                            && (saved.session == observation.session
+                                || observation.evidence_procedure == REOPENED_READER_DRAFT)
                             && saved.capability_revision == observation.capability_revision
                             && saved.content_revision == observation.content_revision
                     } else {

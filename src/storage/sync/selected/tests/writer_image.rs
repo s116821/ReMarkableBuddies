@@ -2665,10 +2665,14 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
     };
     live.evidence_procedure = "installed-saved-draft-v1".into();
     live.order_revision = None;
-    let submitted = crate::workflow::SharedStockReader::check_shared_blank_return(
-        &reader, &policy, &binding, &live, &heading,
+    let (_, mut opened) = reused_editor(&binding, &live)?;
+    opened.session = "8765:4321".into();
+    opened.visit = Uuid::new_v4().to_string();
+    live.session = format!("{}:{}", Uuid::new_v4(), opened.session);
+    live.visit = opened.visit.clone();
+    let (submitted, proof) = crate::workflow::SharedStockReader::check_shared_blank_return(
+        &reader, &policy, &binding, &live, &heading, &opened,
     )?;
-    let (proof, opened) = reused_editor(&binding, &live)?;
     let (mut editor, request, claimed) =
         crate::workflow::SharedStockReader::claimed_editor_question(
             &reader, policy, *binding, submitted, &proof,
@@ -2710,6 +2714,8 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
         .context("Missing first save")?
         .observation;
     assert_eq!((shown.document, shown.page), (*document, live.page));
+    assert_eq!(shown.session, live.session);
+    assert_eq!(shown.visit, live.visit);
     assert_eq!(attempts(store)?.len(), 1);
     Ok(())
 }

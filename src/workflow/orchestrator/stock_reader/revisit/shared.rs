@@ -19,6 +19,7 @@ pub(in crate::workflow) struct SharedReturn {
     mode: SyncModeToken,
     binding: SelectedBindingCandidate,
     token: SelectionToken,
+    session: String,
     visit: String,
     revision: String,
     content: Content,
@@ -45,7 +46,7 @@ impl SharedReturn {
         binding: &SelectedBindingCandidate,
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
-        visit: &str,
+        submitted: &SourceObservation,
         revision: &str,
         handwritten_answer: Option<&str>,
     ) -> Self {
@@ -54,7 +55,12 @@ impl SharedReturn {
             mode: policy.mode_token().clone(),
             binding: binding.clone(),
             token: token.clone(),
-            visit: visit.to_owned(),
+            session: if handwritten_answer.is_some() {
+                binding.receipt().source.session.clone()
+            } else {
+                submitted.session.clone()
+            },
+            visit: submitted.visit.clone(),
             revision: revision.to_owned(),
             content: Content::Answer {
                 reply: Box::new(generated.clone()),
@@ -88,6 +94,11 @@ impl SharedReturn {
         Some(Self {
             config: policy.config_path().to_owned(),
             mode: policy.mode_token().clone(),
+            session: if handwritten {
+                binding.receipt().source.session.clone()
+            } else {
+                saved.session
+            },
             binding,
             token: failed.selection,
             visit: saved.visit,
@@ -256,7 +267,13 @@ impl SharedReturn {
             self.matches(opened),
             "Expected a fresh visit to the same question"
         );
-        SelectedFirstOutputTarget::for_reused_native(&self.binding, opened, &self.revision, live)
+        SelectedFirstOutputTarget::for_typed_editor(
+            &self.binding,
+            opened,
+            &self.revision,
+            live,
+            &self.session,
+        )
     }
 
     fn send(
@@ -436,13 +453,20 @@ impl SharedStockReader {
         binding: &SelectedBindingCandidate,
         live: &SourceObservation,
         heading: &str,
-    ) -> Result<crate::conversation::selected_reviewed_save::SelectedSubmittedReader> {
+        opened: &Selection,
+    ) -> Result<(
+        crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
+        SelectedFirstOutputTarget,
+    )> {
         use crate::conversation::selected_reviewed_save::{
             submit_native_after_writer, WriterDisplay,
         };
 
         let order = &binding.receipt().observed_order;
         let scene = staged_question_scene(heading);
+        let mut different = live.clone();
+        different.capability_revision = digest(b"another profile");
+        assert!(StockTypedBaseline::reopen_shared(reader, &different, order, &scene)?.is_none());
         let wrong = staged_question_scene("Other heading\n\n");
         let mut changed = live.clone();
         changed.content_revision = Some(digest(&wrong));
@@ -490,7 +514,21 @@ impl SharedStockReader {
         assert_eq!(submitted.user().sequence, 0);
         assert!(submit().is_err());
         assert!(StockTypedBaseline::reopen_shared(reader, live, order, &scene)?.is_none());
-        Ok(submitted)
+        let revision = live
+            .content_revision
+            .as_deref()
+            .context("Missing cleared scene")?;
+        assert!(
+            SelectedFirstOutputTarget::for_reused_native(binding, opened, revision, live).is_err()
+        );
+        let proof = SelectedFirstOutputTarget::for_typed_editor(
+            binding,
+            opened,
+            revision,
+            live,
+            &submitted.visit().session,
+        )?;
+        Ok((submitted, proof))
     }
 
     pub(crate) fn check_shared_notice_return(
@@ -509,6 +547,11 @@ impl SharedStockReader {
             reader, binding, &saved, order, &unchanged,
         )?
         .is_some());
+        saved.session = format!("{}:8765:4321", Uuid::new_v4());
+        assert!(StockTypedBaseline::shared_handwritten_boundary(
+            reader, binding, &saved, order, &unchanged,
+        )?
+        .is_none());
         let scene = staged_question_scene(&format!("{title}\n{question}\n{saved_reply}"));
         let mut current = saved.clone();
         current.content_revision = Some(digest(&scene));
@@ -527,6 +570,8 @@ impl SharedStockReader {
         let (visit, draft) = armed
             .saved_draft(&scene)?
             .context("Missing clarification")?;
+        saved.evidence_procedure =
+            crate::conversation::selected_reviewed_save::REOPENED_READER_DRAFT.into();
         assert_eq!(visit, saved);
         assert_eq!(draft, question);
         Ok((visit, revision))
@@ -554,7 +599,7 @@ impl SharedStockReader {
             binding,
             accepted,
             generated,
-            &original.visit,
+            displayed,
             &digest(&bytes),
             None,
         );
@@ -567,6 +612,9 @@ impl SharedStockReader {
         let mut edited = live.clone();
         edited.content_revision = Some(digest(b"changed question"));
         assert!(answer.target(&opened, &edited).is_err());
+        let mut restarted = live.clone();
+        restarted.session = format!("{}:{}", Uuid::new_v4(), opened.session);
+        assert!(answer.target(&opened, &restarted).is_err());
         let target = answer.target(&opened, &live)?;
         let (edit, _) = answer.edit(opened.facts.page(), &native_text::read(&bytes)?)?;
         assert_eq!(edit.before, before);

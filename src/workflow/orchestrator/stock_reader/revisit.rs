@@ -378,9 +378,9 @@ impl ReturnedAnswer {
                 revision,
             } => {
                 use crate::conversation::selected_reviewed_save::{
-                    WriterDisplay, INSTALLED_SAVED_DRAFT,
+                    WriterDisplay, REOPENED_READER_DRAFT,
                 };
-                observation.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+                observation.evidence_procedure = REOPENED_READER_DRAFT.into();
                 observation.order_revision = None;
                 let display = Some(WriterDisplay::Notice(*revision));
                 // A later submission may already have established a newer boundary.

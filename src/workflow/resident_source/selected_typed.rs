@@ -1,7 +1,10 @@
 //! Installed proof for writes on the selected typed Reader conversation page.
 use super::SelectedFirstOutputTarget;
 use crate::{
-    conversation::{SelectedBindingCandidate, SourceObservation, INSTALLED_REUSED_PREWRITE},
+    conversation::{
+        installed_editor_session, SelectedBindingCandidate, SourceObservation,
+        INSTALLED_REOPENED_PREWRITE, INSTALLED_REUSED_PREWRITE,
+    },
     device::stock_reader::Selection,
     storage::{digest, valid_digest},
 };
@@ -24,7 +27,24 @@ impl SelectedFirstOutputTarget {
         revision: &str,
         native: &SourceObservation,
     ) -> Result<Self> {
+        Self::for_typed_editor(
+            binding,
+            opened,
+            revision,
+            native,
+            &binding.receipt().source.session,
+        )
+    }
+
+    pub(in crate::workflow) fn for_typed_editor(
+        binding: &SelectedBindingCandidate,
+        opened: &Selection,
+        revision: &str,
+        native: &SourceObservation,
+        submitted_session: &str,
+    ) -> Result<Self> {
         let receipt = binding.receipt();
+        let reopened = submitted_session != receipt.source.session;
         let order = opened.order();
         // The installed witness includes the boot UUID. The native selection
         // witness supplies the same editor's PID and start ticks.
@@ -44,7 +64,8 @@ impl SelectedFirstOutputTarget {
                 && native.document == opened.document()
                 && native.page == opened.page()
                 && same_editor
-                && native.session == receipt.source.session
+                && native.session == submitted_session
+                && (!reopened || installed_editor_session(submitted_session))
                 && !native.visit.is_empty()
                 && native.visit == opened.visit
                 && valid_digest(&native.capability_revision)
@@ -55,7 +76,12 @@ impl SelectedFirstOutputTarget {
         );
         let mut source = native.clone();
         source.order_revision = Some(digest(&serde_json::to_vec(&order)?));
-        source.evidence_procedure = INSTALLED_REUSED_PREWRITE.into();
+        source.evidence_procedure = if reopened {
+            INSTALLED_REOPENED_PREWRITE
+        } else {
+            INSTALLED_REUSED_PREWRITE
+        }
+        .into();
         Ok(Self {
             conversation: receipt.conversation,
             source,

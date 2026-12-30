@@ -284,9 +284,10 @@ answer is saving. Buddy processes that submission only when the saved page
 and text match the expected conversation. A verified failure notice can also
 allow a new question.
 
-On return or service restart, Buddy checks the saved conversation before
-listening again. Shared notebooks require the same running tablet editor
-and matching saved content from this tablet.
+On return or restart, Buddy checks the saved conversation before listening
+again. After the tablet editor restarts, the Shared page must match this
+tablet's saved heading, Reader answer or error message and the original
+page binding. Unsent text stays editable. Only a new Submit starts a request.
 
 For a physical key with a native scan code, the editor sends the unchanged
 draft on release. Committed newline
