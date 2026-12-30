@@ -2261,7 +2261,7 @@ struct QuestionDisplay {
     writes: Rc<RefCell<Vec<String>>>,
     scene: Rc<RefCell<Vec<String>>>,
     previous: String,
-    edited: bool,
+    readback: Option<SavedReadback>,
 }
 
 // The question can save before its answer. Both saves insert at the same
@@ -2616,11 +2616,17 @@ impl crate::LLMEngine for PageFirstModel {
                     .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
                 assert!(!writes[0].contains("\nA:"));
                 if !Rc::ptr_eq(&display.scene, &display.writes) {
-                    let saved = if display.edited {
-                        "My new page text".to_owned()
-                    } else {
-                        scene_with_exchange(&display.previous, &writes[0])
-                    };
+                    let mut saved = scene_with_exchange(&display.previous, &writes[0]);
+                    match display.readback {
+                        Some(SavedReadback::EditedWhileAnswering) => {
+                            saved = "My new page text".into()
+                        }
+                        Some(SavedReadback::DraftWhileAnswering) => {
+                            let first_line = saved.find('\n').context("missing title")? + 1;
+                            saved.insert_str(first_line, "double that");
+                        }
+                        _ => {}
+                    }
                     display.scene.borrow_mut().push(saved);
                 }
             }
@@ -3118,6 +3124,21 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         Ok(())
     }
 
+    fn question_input(
+        &mut self,
+        expected: &str,
+    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        if self.switch.as_ref().is_some_and(|switch| switch.is_file()) {
+            return Ok(None);
+        }
+        let mut input = self.submitted_scene(expected)?;
+        if let Some(save) = &mut input {
+            save.observation.evidence_procedure =
+                crate::conversation::selected_reviewed_save::INSTALLED_SAVED_DRAFT.into();
+        }
+        Ok(input)
+    }
+
     fn confirm_question(
         &mut self,
         expected: &str,
@@ -3491,6 +3512,7 @@ enum SavedReadback {
         depart: bool,
     },
     EditedWhileAnswering,
+    DraftWhileAnswering,
     DestinationDeleted,
     Exact,
     Edited,
@@ -3833,6 +3855,11 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
         [(None, Submission::Reader, false, true, None, None)],
         false,
         Some(SavedReadback::EditedWhileAnswering),
+    )?;
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, true, None, None)],
+        false,
+        Some(SavedReadback::DraftWhileAnswering),
     )?;
     check_ordinary_submissions(
         [
@@ -4264,6 +4291,10 @@ fn check_ordinary_submissions(
         };
         let notice_readback = saved_readback == Some(SavedReadback::ReaderNotice);
         let writer_readback = saved_readback == Some(SavedReadback::WriterDraft);
+        let editing_question = matches!(
+            saved_readback,
+            Some(SavedReadback::EditedWhileAnswering | SavedReadback::DraftWhileAnswering)
+        );
         let depart_before_save = matches!(
             saved_readback,
             Some(SavedReadback::WithUnsentDraft { depart: true, .. })
@@ -4928,6 +4959,9 @@ fn check_ordinary_submissions(
                 .borrow_mut()
                 .push("interrupt before observing insertion");
         }
+        if editing_question {
+            owner.editor.enable_shortcut_fixture();
+        }
         let submit_during_answer =
             matches!(failure, Some(SubmissionFailure::SupersededAnswer { .. }));
         let followup = match failure {
@@ -5051,6 +5085,8 @@ fn check_ordinary_submissions(
             saved_reader_procedure: match saved_readback {
                 Some(
                     SavedReadback::WithUnsentDraft { .. }
+                    | SavedReadback::DraftWhileAnswering
+                    | SavedReadback::EditedWhileAnswering
                     | SavedReadback::ReaderNotice
                     | SavedReadback::WriterDraft,
                 ) => Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
@@ -5116,7 +5152,7 @@ fn check_ordinary_submissions(
                 writes: written.clone(),
                 scene,
                 previous: previous.to_owned(),
-                edited: saved_readback == Some(SavedReadback::EditedWhileAnswering),
+                readback: saved_readback,
             }),
             inner: SubmissionModel {
                 reference: None,
@@ -5131,9 +5167,7 @@ fn check_ordinary_submissions(
             },
             observed_open_page: observed_open_page.clone(),
             preserved_neighbor: insert_before_neighbor.then_some(buddy),
-            switch_notebook: (switch_page
-                && saved_readback != Some(SavedReadback::EditedWhileAnswering))
-            .then_some(NotebookSwitch {
+            switch_notebook: (switch_page && !editing_question).then_some(NotebookSwitch {
                 signal: switch.clone(),
                 step: usize::from(!writer_enabled)
                     + usize::from(saved_readback.is_some() && !leave_after_title),
@@ -6591,9 +6625,7 @@ fn check_ordinary_submissions(
                             scene.borrow().last().unwrap()
                         ))
                     );
-                } else if saved_readback.is_none()
-                    || saved_readback == Some(SavedReadback::EditedWhileAnswering)
-                {
+                } else if saved_readback.is_none() || editing_question {
                     assert!(prewrite.is_none());
                 }
                 assert!(records
@@ -6801,6 +6833,33 @@ fn check_ordinary_submissions(
         }
         let mut workflow = service.into_workflow();
         let displayed_page = || scene_with_exchange(previous, &written.borrow().concat());
+        if editing_question {
+            let owner = workflow.resident_source.as_ref().unwrap();
+            let armed = owner.editor.question_fixture();
+            if saved_readback == Some(SavedReadback::DraftWhileAnswering) {
+                use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
+                let armed = armed.context("Return lost after typing during the answer")?;
+                let live = armed.observation().clone();
+                let raw = staged_question_scene(scene.as_ref().unwrap().borrow().last().unwrap());
+                let input = armed.subscription()?;
+                assert_eq!(format!("{}{}", input.before, input.after), displayed_page());
+                assert_eq!(ledger.inspect(conversation, false)?, records);
+                let (again, bytes) =
+                    StockTypedBaseline::reopen_native(&ledger, document, opened, || {
+                        Ok((live.clone(), raw))
+                    })?
+                    .context("Saved draft lost on reopen")?;
+                let (_, draft) = again
+                    .clone()
+                    .saved_draft(&bytes)?
+                    .context("Missing draft")?;
+                assert_eq!(draft, "double that");
+                let submitted = again.retain_live(&ledger, ConversationId::new_v4(), &draft)?;
+                assert_eq!(submitted.turn().text.as_deref(), Some("double that"));
+            } else {
+                assert!(armed.is_none(), "changed history cannot arm Return");
+            }
+        }
         if switch_page && refuse && saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) {
             let owner = workflow.resident_source.as_mut().unwrap();
             let current = owner
@@ -7112,6 +7171,7 @@ fn check_ordinary_submissions(
                     | SavedReadback::FirstScene(_)
                     | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
+                    | SavedReadback::DraftWhileAnswering
                     | SavedReadback::DestinationDeleted
                     | SavedReadback::ReaderNotice
                     | SavedReadback::WriterDraft => {

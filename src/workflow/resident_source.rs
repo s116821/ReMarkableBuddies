@@ -676,10 +676,7 @@ pub(crate) struct SelectedFirstOutputTarget {
 
 #[cfg(feature = "installed-resident-output")]
 impl SelectedFirstOutputTarget {
-    fn after_saved_question(
-        mut self,
-        saved: crate::conversation::SourceObservation,
-    ) -> Result<Self> {
+    fn after_saved_question(&self, saved: crate::conversation::SourceObservation) -> Result<Self> {
         ensure!(
             saved.document == self.source.document
                 && saved.page == self.source.page
@@ -693,8 +690,12 @@ impl SelectedFirstOutputTarget {
                 && saved.content_revision != self.source.content_revision,
             "Shared Reader question was not saved on the original visit"
         );
-        self.source.content_revision = saved.content_revision;
-        Ok(self)
+        let mut source = self.source.clone();
+        source.content_revision = saved.content_revision;
+        Ok(Self {
+            conversation: self.conversation,
+            source,
+        })
     }
 
     pub(in crate::workflow) fn for_reused_stock(
@@ -3517,8 +3518,23 @@ impl ResidentSourceOwner {
                 }
             })
             .and_then(DisplayedReaderPrefix::saved_revision);
-        attempt.retain_answer_for_page(ledger, &opened.association, scene_sha256)?;
+        let root = attempt.retain_answer_for_page(ledger, &opened.association, scene_sha256)?;
         opened.answer_retained = true;
+
+        // A draft can be saved with the question, or be live in the editor
+        // before a save. Neither is evidence that the answer was displayed.
+        if self.editor.enabled() && !opened.render_started {
+            if let Some(prefix) = opened
+                .prefix
+                .as_mut()
+                .filter(|prefix| prefix.question.is_some() && prefix.question == attempt.user.text)
+            {
+                if let Ok(Some(input)) = prefix.watch.question_input(&prefix.typed) {
+                    self.editor
+                        .resume_local_question(ledger, opened, root, input);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -4289,17 +4305,17 @@ impl ResidentSourceOwner {
         );
         let answer_tail;
         let mut reuse_claim = None;
-        let (mut output, previous, tail) = if after_heading {
-            let mut staged = prefix.take().unwrap();
+        // Keep the question watcher available until the first write is claimed.
+        // A draft can reach the page during the last readback or focus check.
+        let mut unprefixed = None;
+        let (output, previous, tail) = if after_heading {
+            let staged = prefix.as_mut().unwrap();
             // A slow first save must never hold up the answer request. The
             // final render can still append the entire exchange to the title.
             if staged_question.is_some() {
                 match staged.output.watch.check_prefix(&staged.typed) {
                     Ok(true) => {}
-                    Ok(false) => {
-                        *prefix = Some(staged);
-                        return Ok(());
-                    }
+                    Ok(false) => return Ok(()),
                     Err(error) => {
                         self.foreground_interrupted = true;
                         return Err(error);
@@ -4319,15 +4335,15 @@ impl ResidentSourceOwner {
                 ResidentOutputText::WriterSourceDraft(full)
                     if draft.is_some() && staged.writer_editor_fits(full) =>
                 {
-                    if let Some(editor) = staged.first_editor {
+                    if let Some(editor) = staged.first_editor.take() {
                         staged.output.renderer = editor;
                     }
                     Some(full)
                 }
                 _ => None,
             };
-            (staged.output, Some(staged.typed), note)
-        } else if let Some(staged) = prefix.take() {
+            (&mut staged.output, Some(staged.typed.as_str()), note)
+        } else if let Some(staged) = prefix.as_mut() {
             let tail = match text {
                 ResidentOutputText::Reader {
                     question, answer, ..
@@ -4345,12 +4361,12 @@ impl ResidentSourceOwner {
             // Only switch a fresh page to editor output for a fitting reply.
             // A provider failure or saved-answer notice keeps its original writer.
             let use_editor = first_answer && staged.use_first_editor(tail);
-            let mut output = staged.output;
+            let output = &mut staged.output;
             if use_editor {
-                output.renderer = staged.first_editor.context("Reader editor absent")?;
+                output.renderer = staged.first_editor.take().context("Reader editor absent")?;
             }
             let mut progress = || admitted_progress(end, || self.progress(health));
-            if let Some(claim) = staged.reused {
+            if let Some(claim) = &staged.reused {
                 let saved =
                     match output
                         .watch
@@ -4371,7 +4387,7 @@ impl ResidentSourceOwner {
             let observed = self.output_observe(health, end)?;
             self.foreground_interrupted |= observed != target;
             exact(&observed, &target)?;
-            (output, Some(staged.typed), Some(tail))
+            (output, Some(staged.typed.as_str()), Some(tail))
         } else if let Some(prepared) = reused.take() {
             let insertion = match text {
                 ResidentOutputText::ReaderQuestion { .. }
@@ -4380,14 +4396,14 @@ impl ResidentSourceOwner {
                 _ => anyhow::bail!("Expected a handwritten question, draft or clarification"),
             };
             reuse_claim = Some(prepared.admission);
-            (prepared.output, None, insertion)
+            (unprefixed.insert(prepared.output), None, insertion)
         } else {
             let Some(output) =
                 backend.prepare_selected_first_answer(&runtime, &target, receipt, text)?
             else {
                 return Ok(());
             };
-            (output, None, None)
+            (unprefixed.insert(output), None, None)
         };
         if heading {
             // Consume before any key can land, even if its acknowledgment is lost.
@@ -4401,7 +4417,7 @@ impl ResidentSourceOwner {
         let mut pending = None;
         let mut before_input = || {
             if pending.is_none() {
-                if let Some(previous) = &previous {
+                if let Some(previous) = previous {
                     ensure!(
                         output.watch.check_prefix(previous)?,
                         "selected Reader prefix changed"
@@ -4460,9 +4476,12 @@ impl ResidentSourceOwner {
             && backend.supports_reader_insertion(&lease.runtime);
         drop(lease);
         let pending = pending.context("selected Reader output lacked admission")?;
-        let expected = match previous {
-            Some(prefix) => prefix + &expected,
-            None => expected,
+        let (mut output, expected) = match prefix.take() {
+            Some(staged) => (staged.output, staged.typed + &expected),
+            None => (
+                unprefixed.context("selected Reader renderer absent")?,
+                expected,
+            ),
         };
         // A reused page already has its two-sided editor boundary. For a
         // first heading or question keep its watch and require an empty suffix.

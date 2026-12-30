@@ -1694,7 +1694,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             if attempt.selected_resident() {
                 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                 if allow_native {
-                    if let Some(page) = self.selected_first_answer.take() {
+                    if let Some(mut page) = self.selected_first_answer.take() {
                         use anyhow::Context as _;
 
                         let selected = attempt.selected_first_answer()?;
@@ -1736,9 +1736,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                                 .as_deref()
                                 .map(super::resident_output::ResidentOutputText::Plain)
                                 .unwrap_or(text);
-                            let rendered = owner.render_selected_first_answer(
+                            let rendered = owner.render_selected_first_output(
                                 health,
-                                page,
+                                &mut page,
                                 output,
                                 deadline,
                                 &mut |target| {
@@ -1766,6 +1766,17 @@ impl<M: LLMEngine> Orchestrator<M> {
                             }
                             rendered
                         };
+                        // The user's draft may first appear during the final
+                        // save check, before any answer write has begun.
+                        use super::resident_output::development::saved_reader::InexactSave;
+                        let changed = rendered.as_ref().is_err_and(|e| e.is::<InexactSave>());
+                        if !started
+                            && !health.failed()
+                            && (owner.selected_foreground_interrupted() || changed)
+                            && owner.resume_shared_question(attempt, &mut page).is_err()
+                        {
+                            log::debug!("No current Shared question to resume");
+                        }
                         if !started && !health.failed() && owner.selected_foreground_interrupted() {
                             if let Some(saved) = saved {
                                 self.workflow

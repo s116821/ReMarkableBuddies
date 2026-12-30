@@ -315,7 +315,7 @@ impl Ledger {
         generated_root: &ExpectedHeads,
         write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<ReaderReadback> {
-        let saved = self.defer_resident_reader_answer(draft, question, binding, None)?;
+        let (saved, _) = self.defer_resident_reader_answer(draft, question, binding, None)?;
         let captured = self.capture_reader_exchange(question, binding, saved.id)?;
         let root = reader_head(&captured, saved.conversation)?;
         ensure!(
@@ -337,7 +337,8 @@ impl Ledger {
         binding: &HistoricalPageAssociation,
         scene: &str,
     ) -> Result<UnwrittenReaderReply> {
-        let saved = self.defer_resident_reader_answer(draft, question, binding, Some(scene))?;
+        let (saved, _) =
+            self.defer_resident_reader_answer(draft, question, binding, Some(scene))?;
         let bound = binding.receipt();
         let HistoricalPageAssociationInspection::HistoricalCandidate(current) = self
             .inspect_page_association(
@@ -506,13 +507,14 @@ impl Ledger {
         Ok(())
     }
 
+    /// Return the saved turn and its acknowledged root, even if later edits advance the page.
     pub(crate) fn defer_resident_reader_answer(
         &self,
         draft: Turn,
         user: &Turn,
         opened: &HistoricalPageAssociation,
         scene_sha256: Option<&str>,
-    ) -> Result<Turn> {
+    ) -> Result<(Turn, Uuid)> {
         let receipt = opened.receipt();
         ensure!(
             draft.outcome == Outcome::Generated
@@ -606,7 +608,7 @@ impl Ledger {
         opened: &HistoricalPageAssociation,
         original: &Captured,
         proof: Option<(ReaderPrewrite, Captured)>,
-    ) -> Result<Turn> {
+    ) -> Result<(Turn, Uuid)> {
         let receipt = opened.receipt();
         let outcome = |prewrite| Outcome::AwaitingPage {
             document: receipt.observed_document,
@@ -621,7 +623,7 @@ impl Ledger {
         if let Some((proof, captured)) = proof {
             draft.outcome = outcome(Some(Box::new(proof)));
             match self.publish_reader_deferral(&draft, original, &captured) {
-                Ok(()) => return Ok(draft),
+                Ok(root) => return Ok((draft, root)),
                 Err(error) if error.is::<Refused>() => (),
                 Err(error) => return Err(error),
             }
@@ -629,8 +631,8 @@ impl Ledger {
         // Losing the optional proof cannot authorize writing a different draft
         // or crossing a Store generation. The original draft read set is still required.
         draft.outcome = outcome(None);
-        self.publish_reader_deferral(&draft, original, original)?;
-        Ok(draft)
+        let root = self.publish_reader_deferral(&draft, original, original)?;
+        Ok((draft, root))
     }
 
     fn publish_reader_deferral(
@@ -638,7 +640,7 @@ impl Ledger {
         retained: &Turn,
         original: &Captured,
         captured: &Captured,
-    ) -> Result<()> {
+    ) -> Result<Uuid> {
         let operation = crate::writer::stage(retained.id, "reader-awaiting-page");
         let expected = ExpectedHeads([original.records[0].1.revision].into());
         let root = self.expected(Namespace::Conversation, retained.conversation)?;
@@ -654,8 +656,9 @@ impl Ledger {
             None,
             None,
         );
-        let Err(error) = result else {
-            return Ok(());
+        let error = match result {
+            Ok((commit, _)) => return Ok(commit.historical.applied_root_revision),
+            Err(error) => error,
         };
         // Failure may occur after the commit. Reconcile only the exact operation
         // and current child of the original draft before considering a fallback.
@@ -688,7 +691,9 @@ impl Ledger {
                 }),
             "Reader deferral receipt differs from the current saved reply"
         );
-        saved.with_current(&self.store, || Ok(()))
+        saved.with_current(&self.store, || {
+            Ok(replayed.historical.applied_root_revision)
+        })
     }
 }
 
@@ -869,7 +874,8 @@ mod tests {
                 assert_eq!(store.manifests()?.len(), before);
                 return Ok(());
             }
-            let retained = retained?;
+            let (retained, acknowledged_root) = retained?;
+            assert_eq!(root()?, ExpectedHeads([acknowledged_root].into()));
             assert!(matches!(&retained.outcome, Outcome::AwaitingPage {
                 document: saved_document, page: saved_page, prewrite
             } if *saved_document == document && *saved_page == page
