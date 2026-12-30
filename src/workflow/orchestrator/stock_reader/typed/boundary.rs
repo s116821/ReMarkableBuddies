@@ -398,10 +398,14 @@ impl StockTypedBaseline {
             return None;
         }
         self.root_revision = Some(binding.root_revision());
-        if save_boundary(ledger, &binding, saved, &self.page).is_err() {
+        self.cache_input_boundary(ledger, &binding);
+        Some(self)
+    }
+
+    fn cache_input_boundary(&self, ledger: &Ledger, binding: &HistoricalPageAssociation) {
+        if save_boundary(ledger, binding, self.observation(), &self.page).is_err() {
             log::warn!("Could not cache the conversation for draft recovery");
         }
-        Some(self)
     }
 
     pub(in crate::workflow) fn remember_native_reply(
@@ -435,6 +439,18 @@ impl StockTypedBaseline {
         let (current, page, feedback) = match saved {
             TypedReadback::Answer(_, observation, page) => (observation, page, false),
             TypedReadback::Feedback(_, observation, page) => (observation, page, true),
+            TypedReadback::ProtectedDraft(armed) => {
+                // Cache only the verified question, never the unsent draft
+                // or the generated answer that was not written.
+                let binding = armed.current_native_binding(ledger)?;
+                if binding.receipt().conversation != conversation
+                    || !armed.matches_visit(binding.binding_revision(), expected)
+                {
+                    return Ok(None);
+                }
+                armed.cache_input_boundary(ledger, &binding);
+                return Ok(Some(*armed));
+            }
             TypedReadback::None => return Ok(None),
         };
         if current.document != expected.document
@@ -483,9 +499,7 @@ impl StockTypedBaseline {
             binding.root_revision(),
             page,
         )?;
-        if save_boundary(ledger, &binding, armed.observation(), &armed.page).is_err() {
-            log::warn!("Could not cache the visible native reply for draft recovery");
-        }
+        armed.cache_input_boundary(ledger, &binding);
         Ok(Some(armed))
     }
 

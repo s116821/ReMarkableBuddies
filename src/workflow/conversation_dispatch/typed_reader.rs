@@ -336,7 +336,12 @@ impl Dispatch<'_> {
             .context("conversation revision missing")?;
         // Observe before any answer effect. An unavailable observation leaves
         // the saved draft intact without recording an uncertain native write.
-        let current = scope.submitted_foreground(composer_bound, page.observe_source())?;
+        let Some(target) = page.observe_answer_target().transpose() else {
+            // The user is drafting above the question. Keep the Generated turn
+            // as context, without a page claim or a write on the next visit.
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        };
+        let current = scope.submitted_foreground(composer_bound, target)?;
         ensure!(
             current
                 .as_ref()

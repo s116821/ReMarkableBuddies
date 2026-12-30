@@ -3442,6 +3442,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         BeforeAnswer,
         UnknownWrite,
         SamePageSubmit,
+        UnsentDraft,
         SubmitDuringCommit,
         SubmitBeforeSend,
         RejectedByEditor,
@@ -3543,6 +3544,11 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                 let content = &self.original.state.content;
                 assert_eq!(content.exchanges[0].turns.len(), 1);
                 assert_eq!(content.exchanges[0].turns[0].text, "24 / 6");
+                if self.departure == Departure::UnsentDraft {
+                    self.original.state.content.composer = "double that".into();
+                    self.original.state.seal = crate::storage::digest(b"unsent draft");
+                    return self.observe_source();
+                }
                 let request = scope(ledger, binding.receipt().conversation, &current)?;
                 let next = submit_typed_question(ledger, &request, "double that")?;
                 assert!(self.next.replace(next).is_none());
@@ -3583,6 +3589,14 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
 
         fn finish_answer_progress(&mut self) {
             self.progress_finished += 1;
+        }
+
+        fn observe_answer_target(&mut self) -> Result<Option<SourceObservation>> {
+            if self.departure == Departure::UnsentDraft && self.progress_finished == 1 {
+                assert_eq!(self.original.state.content.composer, "double that");
+                return Ok(None);
+            }
+            self.observe_source().map(Some)
         }
 
         fn observe_typed_answer(
@@ -3644,6 +3658,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                     self.departed = !matches!(
                         self.departure,
                         Departure::SamePageSubmit
+                            | Departure::UnsentDraft
                             | Departure::SubmitDuringCommit
                             | Departure::SubmitBeforeSend
                     );
@@ -3659,6 +3674,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         Departure::BeforeAnswer,
         Departure::UnknownWrite,
         Departure::SamePageSubmit,
+        Departure::UnsentDraft,
         Departure::SubmitDuringCommit,
         Departure::SubmitBeforeSend,
         Departure::RejectedByEditor,
@@ -3666,11 +3682,11 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
     ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
-        let queued = matches!(
+        let generated = matches!(
             departure,
-            Departure::SubmitDuringCommit | Departure::SubmitBeforeSend
+            Departure::SubmitDuringCommit | Departure::SubmitBeforeSend | Departure::UnsentDraft
         );
-        let same_page_submit = departure == Departure::SamePageSubmit || queued;
+        let same_page_submit = departure == Departure::SamePageSubmit || generated;
         let (conversation, owner, ..) = seed(&ledger, usize::from(!same_page_submit))?;
         let history = project(&ledger, conversation, &owner, "draft still open")?.exchanges;
         let original = PageState {
@@ -3726,17 +3742,21 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         let mut model = Model {
             replies: if failed_away {
                 VecDeque::new()
-            } else if queued {
+            } else if generated {
                 ["4".into(), "8".into()].into()
             } else if same_page_submit {
                 ["LATE".into(), "8".into()].into()
             } else {
                 [answer.to_owned()].into()
             },
-            after_execute: if departure == Departure::SamePageSubmit || failed_away {
+            after_execute: if matches!(
+                departure,
+                Departure::SamePageSubmit | Departure::UnsentDraft
+            ) || failed_away
+            {
                 let ready = page.event_ready.clone();
                 Some(Box::new(move || {
-                    // The user submits or switches notebooks during the call.
+                    // The user types, submits or switches notebooks during the call.
                     ready.set(true);
                     Ok(())
                 }))
@@ -3750,7 +3770,18 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         let result =
             dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
         if same_page_submit {
-            assert!(result.is_err());
+            if departure == Departure::UnsentDraft {
+                assert_eq!(result?, TypedReplyDelivery::AwaitingPage);
+                assert!(page.next.is_none() && page.original_save.is_none());
+                assert_eq!(model.seen.len(), 1);
+                // Only the next explicit Submit consumes the preserved text.
+                let draft = std::mem::take(&mut page.original.state.content.composer);
+                assert_eq!(draft, "double that");
+                let request = scope(&ledger, conversation, &page.observe_source()?)?;
+                page.next = Some(submit_typed_question(&ledger, &request, &draft)?);
+            } else {
+                assert!(result.is_err());
+            }
             assert_eq!(page.progress_finished, 1);
             assert_eq!(
                 page.original.calls, 1,
@@ -3771,7 +3802,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             let payload: Value = serde_json::from_str(&model.seen[1].0[1])?;
             assert_eq!(payload["request"], "double that");
             assert_eq!(payload["history"][0]["text"], "24 / 6");
-            if queued {
+            if generated {
                 assert_eq!(payload["history"][1]["role"], "assistant");
                 assert_eq!(payload["history"][1]["text"], "4");
                 let prior = ledger

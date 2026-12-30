@@ -176,6 +176,12 @@ pub trait SubmittedReaderPage: PageBackend {
 
     fn finish_answer_progress(&mut self) {}
 
+    /// Observe before any answer write. Only a verified next draft on the
+    /// original question may reserve the input line by returning None.
+    fn observe_answer_target(&mut self) -> Result<Option<SourceObservation>> {
+        self.observe_source().map(Some)
+    }
+
     /// A failed reply was saved after leaving a confirmed question. Only the
     /// original editor may offer it again, and only before any feedback edit.
     fn defer_provider_feedback(
