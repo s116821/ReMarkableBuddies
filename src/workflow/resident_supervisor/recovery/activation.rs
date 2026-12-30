@@ -1030,13 +1030,13 @@ impl Session {
             }
             check_deadline(deadline)
         };
-        check(ConnectionCheck::Session)?;
-        if start {
-            runtime.reconnect_with_checks(deadline, &mut check)?;
-        }
-        runtime.with_connection_checks(deadline, &mut check, during, |connection, progress| {
-            action(connection, deadline, progress)
-        })
+        runtime.with_connection_checks(
+            deadline,
+            start,
+            &mut check,
+            during,
+            |connection, progress| action(connection, deadline, progress),
+        )
     }
 
     pub(crate) fn finish_source_request(&mut self) {
