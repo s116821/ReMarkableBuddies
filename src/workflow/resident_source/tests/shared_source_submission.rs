@@ -2616,6 +2616,26 @@ impl crate::LLMEngine for PageFirstModel {
                     1,
                     "show the interpreted question before answering"
                 );
+                if !display.previous.is_empty() && display.readback == Some(SavedReadback::Exact) {
+                    let events = display.events.borrow();
+                    let setup = events.iter().rposition(|e| *e == "question setup").unwrap();
+                    let checks = events[setup + 1..]
+                        .iter()
+                        .copied()
+                        .filter(|e| matches!(*e, "observe" | "opened renderer"))
+                        .collect::<Vec<_>>();
+                    // This renderer uses one guarded step. A reopened page
+                    // already has its watch when recognition starts.
+                    if self.inner.expect_reopened_history {
+                        assert_eq!(checks, ["opened renderer", "observe"], "{events:?}");
+                    } else {
+                        assert_eq!(
+                            checks,
+                            ["observe", "opened renderer", "observe"],
+                            "{events:?}"
+                        );
+                    }
+                }
                 assert!(writes[0]
                     .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
                 assert!(!writes[0].contains("\nA:"));

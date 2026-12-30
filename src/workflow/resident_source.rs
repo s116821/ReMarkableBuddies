@@ -4901,11 +4901,19 @@ impl ResidentSourceOwner {
             return Ok(Outcome::ReusedWithoutWrite);
         }
         let target_ready = Instant::now();
+        let reused_question = showing_question && !initial_display;
         let check_setup_target = |owner: &mut Self, health: &mut ServiceHealth| {
             // The opening already bound this page. Heading setup and appending
             // to an acknowledged prefix only look up that binding. The lease
             // observes the live page before any claim or keyboard action.
             if showing_title || append {
+                return Ok(());
+            }
+            // A page reopened across an editor update already has its save watch.
+            // Otherwise observe before arming it so a departure keeps the answer
+            // with the original conversation.
+            #[cfg(feature = "installed-resident-output")]
+            if reused_question && reopened {
                 return Ok(());
             }
             let observed = owner.output_observe(health, end)?;
@@ -5051,7 +5059,11 @@ impl ResidentSourceOwner {
             )?,
         };
         admitted_progress(end, || self.progress(health))?;
-        check_setup_target(self, health)?;
+        // Preparing a reused question has no page effect. Both editor insertion
+        // and keyboard input check the live page and order at the first step.
+        if !reused_question {
+            check_setup_target(self, health)?;
+        }
         // Check the binding once after reading back the heading or question.
         // Even a pending save must not hide a changed conversation.
         #[cfg(feature = "installed-resident-output")]
@@ -8798,6 +8810,12 @@ pub(crate) mod tests {
         }
 
         fn supports_page_text(&self, text: ResidentOutputText<'_>, new_page: bool) -> Result<bool> {
+            #[cfg(feature = "installed-resident-output")]
+            if !new_page && matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
+                if let Some(events) = &self.title_events {
+                    events.borrow_mut().push("question setup");
+                }
+            }
             #[cfg(feature = "installed-resident-output")]
             if matches!(
                 text,
