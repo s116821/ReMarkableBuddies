@@ -30,7 +30,7 @@ use super::resident_supervisor::writer_request::{
 };
 use super::{
     resident_request::{FailureKind, RequestFailure},
-    resident_runtime::{ReadOnlyRequest as Request, ResidentRuntime},
+    resident_runtime::{ReadOnlyRequest as Request, ResidentRuntime, SelectionAfterInsert},
     resident_supervisor::{
         health::ServiceHealth,
         recovery::activation::{InstalledReaderSelection, Session},
@@ -214,10 +214,10 @@ trait SourceSession {
         _health: &mut ServiceHealth,
         _input: &mut RequestInput,
         _conversation: crate::storage::Uuid,
-        _operation: OperationId,
+        _operations: (OperationId, Option<OperationId>),
         _insertion: remarkable_open_sdk::native_adapter::InsertAfter,
         _deadline: Instant,
-    ) -> std::result::Result<Reply, RequestFailure> {
+    ) -> std::result::Result<(Reply, Option<Reply>), RequestFailure> {
         Err(RequestFailure {
             kind: FailureKind::Refused,
             lost: remarkable_open_sdk::native_adapter::LostRequest::NoPendingMutation,
@@ -320,11 +320,11 @@ impl SourceSession for Session {
         health: &mut ServiceHealth,
         input: &mut RequestInput,
         conversation: crate::storage::Uuid,
-        operation: OperationId,
+        operations: (OperationId, Option<OperationId>),
         insertion: remarkable_open_sdk::native_adapter::InsertAfter,
         deadline: Instant,
-    ) -> std::result::Result<Reply, RequestFailure> {
-        self.source_insert(health, input, conversation, operation, insertion, deadline)
+    ) -> std::result::Result<(Reply, Option<Reply>), RequestFailure> {
+        self.source_insert(health, input, conversation, operations, insertion, deadline)
     }
     fn finish(&mut self) {
         self.finish_source_request();
@@ -2847,7 +2847,7 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         conversation: crate::storage::Uuid,
-        operation: OperationId,
+        effect: OperationId,
         insertion: remarkable_open_sdk::native_adapter::InsertAfter,
         end: Instant,
         before_effect: &mut dyn FnMut() -> Result<()>,
@@ -2861,48 +2861,68 @@ impl ResidentSourceOwner {
             page: insertion.target,
         };
         let after_order = insertion.expected_after_order();
+        #[cfg(feature = "installed-resident-output")]
+        let observe = (self.installed_output_selected()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.supports_editor_order()))
+        .then(operation);
+        #[cfg(not(feature = "installed-resident-output"))]
+        let observe = None;
         // The client reserves the exact request before dispatch. An unknown
         // reply never permits another insertion from this release.
         before_effect()?;
-        let result = {
-            let _timing = crate::measurement::Span::new("resident.insert_after");
-            self.session
-                .as_mut()
-                .context("resident output Session absent")?
-                .insert(
-                    health,
-                    self.input
-                        .as_mut()
-                        .context("resident output guard absent")?,
-                    conversation,
-                    operation,
-                    insertion,
-                    end.min(Instant::now() + Duration::from_secs(30)),
-                )
+        let result = self
+            .session
+            .as_mut()
+            .context("resident output Session absent")?
+            .insert(
+                health,
+                self.input
+                    .as_mut()
+                    .context("resident output guard absent")?,
+                conversation,
+                (effect, observe),
+                insertion,
+                end,
+            );
+        let (receipt, selected) = match result {
+            Ok(pair) => pair,
+            Err(error) if error.error.is::<SelectionAfterInsert>() => {
+                return self.read_failure(health, error)
+            }
+            Err(error) => return self.failure(health, error),
         };
-        match result {
-            Ok(Reply::InsertionObserved {
+        match receipt {
+            Reply::InsertionObserved {
                 target: observed,
                 after_order: order,
-            }) => {
+            } => {
                 ensure!(
                     observed == target && order == after_order,
                     "insertion result does not match original source/allocated target/order"
                 );
                 log::info!("Resident insertion observed on {}", target.page);
             }
-            Ok(Reply::Rejected(reason)) => {
+            Reply::Rejected(reason) => {
                 log::info!("Resident page insertion refused: {reason:?}");
                 return Ok(None);
             }
-            Ok(other) => anyhow::bail!("resident insertion unresolved; no retry: {other:?}"),
-            Err(error) => return self.failure(health, error),
+            other => anyhow::bail!("resident insertion unresolved; no retry: {other:?}"),
         }
         let expected = ReaderFacts::new(target, after_order.clone())
             .map_err(|error| anyhow::anyhow!("inserted target facts: {error:?}"))?;
-        let observed = {
-            let _timing = crate::measurement::Span::new("resident.selection_after_insert");
-            self.output_observe(health, end)?
+        let observed = match selected {
+            Some(Reply::Observed(facts)) => {
+                admitted_progress(end, || self.progress(health))?;
+                facts
+            }
+            Some(other) => anyhow::bail!("resident output observation refused: {other:?}"),
+            None => {
+                let _timing = crate::measurement::Span::new("resident.selection_after_insert");
+                self.output_observe(health, end)?
+            }
         };
         if observed != expected {
             let source_after = ReaderFacts::new(source, after_order)
@@ -5872,10 +5892,10 @@ pub(crate) mod tests {
             health: &mut ServiceHealth,
             input: &mut RequestInput,
             conversation: ConversationId,
-            operation: OperationId,
+            (operation, _): (OperationId, Option<OperationId>),
             insertion: InsertAfter,
             deadline: Instant,
-        ) -> std::result::Result<Reply, RequestFailure> {
+        ) -> std::result::Result<(Reply, Option<Reply>), RequestFailure> {
             self.events.borrow_mut().push("insert");
             let result = self.runtime.insert_admitted(
                 conversation,
@@ -5908,6 +5928,7 @@ pub(crate) mod tests {
                 }
             }
             super::super::resident_request::finish(&mut self.runtime, result)
+                .map(|reply| (reply, None))
         }
         fn finish(&mut self) {
             self.runtime.retire_connection();
