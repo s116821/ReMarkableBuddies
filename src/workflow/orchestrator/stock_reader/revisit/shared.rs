@@ -417,10 +417,10 @@ impl SharedStockReader {
         draft_revision: Uuid,
         saved: &str,
         revision: &str,
-    ) -> Result<()> {
+    ) -> Result<SourceObservation> {
         let receipt = binding.receipt();
         let scene = staged_question_scene(saved);
-        let live = SourceObservation {
+        let mut live = SourceObservation {
             document: receipt.observed_document,
             page: receipt.observed_page,
             session: receipt.source.session.clone(),
@@ -430,9 +430,29 @@ impl SharedStockReader {
             capability_revision: receipt.source.capability_revision.clone(),
             evidence_procedure: "installed-saved-draft-v1".into(),
         };
-        let (conversation, armed) =
-            StockTypedBaseline::reopen_shared(reader, &live, &receipt.observed_order, &scene)?
-                .context("Writer draft did not restore its composer on return")?;
+        let reopen = |current: &SourceObservation, bytes: &[u8]| {
+            StockTypedBaseline::reopen_shared(reader, current, &receipt.observed_order, bytes)
+        };
+        assert!(reopen(&live, &scene)?.is_some());
+        live.session = format!("{}:7213:9876", Uuid::new_v4());
+        live.visit = Uuid::new_v4().to_string();
+        let mut other = live.clone();
+        other.capability_revision = digest(b"different profile");
+        assert!(reopen(&other, &scene)?.is_none());
+        let changed = staged_question_scene(&format!("{saved}edited"));
+        let mut edited = live.clone();
+        edited.content_revision = Some(digest(&changed));
+        assert!(reopen(&edited, &changed)?.is_none());
+        assert!(StockTypedBaseline::shared_handwritten_boundary(
+            reader,
+            binding,
+            &live,
+            &receipt.observed_order,
+            &scene,
+        )?
+        .is_none());
+        let (conversation, armed) = reopen(&live, &scene)?
+            .context("Writer draft did not restore its composer on return")?;
         assert_eq!(conversation, receipt.conversation);
         assert_eq!(armed.observation().content_revision, live.content_revision);
         assert_eq!(
@@ -443,8 +463,47 @@ impl SharedStockReader {
             .saved_draft(&scene)?
             .context("Missing unsent Writer revision")?;
         assert_eq!(visit.visit, live.visit);
+        assert_eq!(visit.session, live.session);
         assert_eq!(recovered, revision);
-        Ok(())
+        Ok(visit)
+    }
+
+    pub(crate) fn check_shared_writer_feedback(
+        reader: &SelectedAdmission,
+        binding: &SelectedBindingCandidate,
+        draft_revision: Uuid,
+        mut live: SourceObservation,
+        feedback: &str,
+    ) -> Result<SourceObservation> {
+        let scene = staged_question_scene(feedback);
+        live.content_revision = Some(digest(&scene));
+        let armed = StockTypedBaseline::remember_shared_writer(
+            reader,
+            live.clone(),
+            binding,
+            binding.root_revision(),
+            native_text::read(&scene)?,
+            draft_revision,
+        )?;
+        assert_eq!(
+            armed.observation().evidence_procedure,
+            crate::conversation::selected_reviewed_save::REOPENED_WRITER_DRAFT
+        );
+        live.session = format!("{}:7214:9879", Uuid::new_v4());
+        live.visit = Uuid::new_v4().to_string();
+        let (conversation, reopened) = StockTypedBaseline::reopen_shared(
+            reader,
+            &live,
+            &binding.receipt().observed_order,
+            &scene,
+        )?
+        .context("Save feedback lost the reviewed note on return")?;
+        assert_eq!(conversation, binding.receipt().conversation);
+        assert_eq!(
+            reopened.writer_display.and_then(|display| display.draft()),
+            Some(draft_revision)
+        );
+        Ok(reopened.observation().clone())
     }
 
     pub(crate) fn check_shared_blank_return(

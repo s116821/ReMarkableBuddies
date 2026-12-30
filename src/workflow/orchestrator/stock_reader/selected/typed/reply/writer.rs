@@ -312,7 +312,7 @@ impl SharedStockReader {
         let armed = StockTypedBaseline::remember_shared_writer(
             reader,
             observed,
-            scope.binding.binding_revision(),
+            &scope.binding,
             acknowledgment.root.revision_id,
             native_text::read(&saved)?,
             acknowledgment.turn.revision_id,

@@ -1605,6 +1605,24 @@ fn reused_editor(
     crate::device::stock_reader::Selection,
 )> {
     use crate::workflow::resident_source::SelectedFirstOutputTarget;
+    let opened = editor_selection(binding, visit)?;
+    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+        binding,
+        &opened,
+        visit
+            .content_revision
+            .as_deref()
+            .context("cleared scene absent")?,
+        visit,
+    )?;
+    Ok((proof, opened))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn editor_selection(
+    binding: &crate::conversation::SelectedBindingCandidate,
+    visit: &crate::conversation::SourceObservation,
+) -> Result<crate::device::stock_reader::Selection> {
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
 
     let receipt = binding.receipt();
@@ -1633,16 +1651,7 @@ fn reused_editor(
         template: "Blank".into(),
         pdf: None,
     };
-    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
-        binding,
-        &opened,
-        visit
-            .content_revision
-            .as_deref()
-            .context("cleared scene absent")?,
-        visit,
-    )?;
-    Ok((proof, opened))
+    Ok(opened)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1657,7 +1666,17 @@ fn claim_reused_scene(
     crate::device::stock_reader::Selection,
 )> {
     use crate::conversation::selected_reader_output::reader_scene_operation;
-    let (proof, opened) = reused_editor(binding, visit)?;
+    let opened = editor_selection(binding, visit)?;
+    let proof = crate::workflow::resident_source::SelectedFirstOutputTarget::for_editor_submit(
+        binding,
+        &opened,
+        visit
+            .content_revision
+            .as_deref()
+            .context("cleared scene absent")?,
+        visit,
+        followup,
+    )?;
     let operation = reader_scene_operation(binding, followup.user_ref(), &proof);
     let [catalog, preference] = policy.gates();
     let claimed = SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
@@ -1753,7 +1772,7 @@ fn check_installed_selected_native_writer_save(
         .revision_id;
     let (policy, token) = open_policy()?;
     let binding = bound(&token)?;
-    crate::workflow::SharedStockReader::check_shared_writer_return(
+    let observation = crate::workflow::SharedStockReader::check_shared_writer_return(
         reader,
         &binding,
         draft_revision,
@@ -1761,17 +1780,25 @@ fn check_installed_selected_native_writer_save(
         UNSENT_WRITER_REVISION,
     )?;
     assert_eq!(snapshot()?.token, original.token);
-    let observation = SourceObservation {
-        document: receipt.observed_document,
-        page: receipt.observed_page,
-        session: receipt.source.session.clone(),
-        visit: "fixture-open-page-visit".into(),
-        content_revision: Some(digest(saved.as_bytes())),
-        order_revision: Some(digest(&serde_json::to_vec(&receipt.observed_order)?)),
-        capability_revision: receipt.source.capability_revision.clone(),
-        evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
-    };
+    assert_ne!(observation.session, receipt.source.session);
     let save = user_turn(SAVE);
+    let mut unverified = observation.clone();
+    for procedure in [
+        "installed-saved-draft-v1",
+        crate::conversation::selected_reviewed_save::REOPENED_READER_DRAFT,
+    ] {
+        unverified.evidence_procedure = procedure.into();
+        assert!(submit_native_save(
+            reader,
+            &policy,
+            &binding,
+            &unverified,
+            save.clone(),
+            SAVE,
+            draft_revision,
+        )
+        .is_err());
+    }
     assert!(submit(reader, &policy, &binding, &observation, save.clone(), SAVE).is_err());
     assert!(submit_native_save(
         reader,
@@ -1800,6 +1827,26 @@ fn check_installed_selected_native_writer_save(
         submitted.draft().context("reviewed draft missing")?.written,
         *draft
     );
+    use crate::workflow::resident_source::SelectedFirstOutputTarget;
+    let cleared = SourceObservation {
+        evidence_procedure: "installed-saved-draft-v1".into(),
+        content_revision: Some(digest(saved.as_bytes())),
+        ..observation.clone()
+    };
+    let opened = editor_selection(&binding, &cleared)?;
+    let check_clear = |seen: &SourceObservation| {
+        SelectedFirstOutputTarget::for_editor_submit(
+            &binding,
+            &opened,
+            &digest(saved.as_bytes()),
+            seen,
+            &submitted,
+        )
+    };
+    let mut stale = cleared.clone();
+    stale.session = receipt.source.session.clone();
+    assert!(check_clear(&stale).is_err());
+    check_clear(&cleared)?;
     let journal = SelectedNoteExport::from_reviewed(reader, &policy, &binding, &submitted)?;
     let note = journal.note();
     assert_eq!(note.conversation, draft.conversation);
@@ -1832,12 +1879,13 @@ fn check_installed_selected_native_writer_save(
     let after_save = format!(
         "{heading}\n\nQ: {SAVE}\n\nA: Draft saved. Export could not be verified.\n{history}"
     );
-    let after_save = SourceObservation {
-        content_revision: Some(digest(after_save.as_bytes())),
-        order_revision: None,
-        evidence_procedure: "installed-saved-draft-v1".into(),
-        ..observation
-    };
+    let after_save = crate::workflow::SharedStockReader::check_shared_writer_feedback(
+        reader,
+        &binding,
+        draft_revision,
+        cleared,
+        &after_save,
+    )?;
     let followup = submit_native_after_writer(
         reader,
         &policy,
@@ -1859,7 +1907,9 @@ fn check_installed_selected_native_writer_save(
     assert_eq!(capture.before.page, receipt.source.page);
     assert!(!prepared.images.attachments.is_empty());
 
-    let (claimed, _) = claim_reused_scene(reader, &policy, &binding, &followup, &after_save)?;
+    let mut cleared = after_save;
+    cleared.evidence_procedure = "installed-saved-draft-v1".into();
+    let (claimed, _) = claim_reused_scene(reader, &policy, &binding, &followup, &cleared)?;
     let (confirmation_policy, current) = open_policy()?;
     assert_eq!(current, claimed);
     let confirmation = followup.confirmed_handwriting(
