@@ -536,14 +536,23 @@ impl<M: LLMEngine> Orchestrator<M> {
         }
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         if let super::AcquiredEvidence::ResidentHistorical(capture) = &acquired {
-            let continue_captured_reader = local
-                .is_some_and(|dispatch| dispatch.config.reader_enabled())
-                && observed_book.as_ref().is_ok_and(Option::is_none);
+            use crate::conversation::Mode;
+            let heading_mode = local
+                .filter(|_| observed_book.as_ref().is_ok_and(Option::is_none))
+                .and_then(|dispatch| {
+                    if dispatch.config.reader_enabled() {
+                        Some(Mode::Reader)
+                    } else {
+                        dispatch
+                            .shared_source_writer_enabled()
+                            .then_some(Mode::Writer)
+                    }
+                });
             let opening = self.workflow.open_installed_submission(
                 &self.ledger,
                 capture,
                 current_page_writer::source_conversation(capture),
-                continue_captured_reader,
+                heading_mode,
             );
             if opening.is_err() || self.workflow.opened_submission().is_none() {
                 self.workflow.retire_capture_peer();
