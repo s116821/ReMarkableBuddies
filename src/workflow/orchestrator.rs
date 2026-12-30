@@ -306,7 +306,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             Self::parse_analysis_response(text).context("bound Reader question unavailable")?;
         anyhow::ensure!(
             header.question() == result.question
-                && header.intent() != super::reader_intent::Intent::Unclear
                 && result
                     ._question_box
                     .as_ref()
