@@ -5153,7 +5153,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         NoSelection,
         Unreadable(&'static str),
         Oversized,
-        UnclearReading,
+        InvalidWebEvidence,
         Superseded,
         SupersededAfterGeneration,
         DraftAfterGeneration,
@@ -5230,9 +5230,12 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                             routed_reader_fixture("private text", true)
                         ))
                     }
-                    Failure::UnclearReading => {
+                    Failure::InvalidWebEvidence => {
                         let mut reading = reader_metadata_fixture("private text", true);
-                        reading["request_web"]["intent"] = json!("unclear");
+                        // A quote is valid only for an explicit no-internet instruction.
+                        reading["request_web"] = json!({
+                            "version": 1, "intent": "unclear", "quote": "private text"
+                        });
                         return Ok(reading.to_string());
                     }
                     _ => {}
@@ -5305,7 +5308,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             false,
         ),
         (1, false, false, Failure::Oversized, false),
-        (1, false, false, Failure::UnclearReading, false),
+        (1, false, false, Failure::InvalidWebEvidence, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
         let circled_note =
@@ -5609,7 +5612,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             Failure::Local
             | Failure::Unreadable(_)
             | Failure::Oversized
-            | Failure::UnclearReading => (
+            | Failure::InvalidWebEvidence => (
                 AttemptReason::RequestFailed,
                 "This request could not be completed.",
             ),
