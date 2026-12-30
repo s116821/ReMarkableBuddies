@@ -4930,11 +4930,17 @@ fn check_ordinary_submissions(
         }
         let submit_during_answer =
             matches!(failure, Some(SubmissionFailure::SupersededAnswer { .. }));
+        let followup = match failure {
+            Some(SubmissionFailure::SupersededAnswer { after_commit: true }) => "multiply by ×2",
+            _ => "double that",
+        };
         if let Some(SubmissionFailure::SupersededAnswer { after_commit }) = failure {
             owner.editor.enable_shortcut_fixture();
             owner.editor.scripted_followup = Some(Followup {
-                unsupported: Some("multiply by ×2"),
-                text: "double that",
+                // A control key must leave the first reply alone. The native
+                // editor can accept a multiplication sign on the next Return.
+                unsupported: Some("multiply by \x1b"),
+                text: followup,
                 after_commit,
                 queued: None,
                 document,
@@ -5334,7 +5340,7 @@ fn check_ordinary_submissions(
                         && turn.outcome == Outcome::Generated && turn.completion.is_none()
                 )));
             }
-            expected.push((&Role::User, Some("double that")));
+            expected.push((&Role::User, Some(followup)));
             assert_eq!(turns, expected);
             assert!(!written.borrow().iter().any(|write| write.contains("A:")));
             let owner = workflow.resident_source.as_mut().unwrap();
