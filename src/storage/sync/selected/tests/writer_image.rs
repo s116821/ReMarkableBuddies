@@ -2311,6 +2311,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
         reading: String,
         researches: bool,
         automatic: bool,
+        unclear: bool,
         question: &'a str,
         saved: Rc<RefCell<Vec<String>>>,
         peer: &'a SearchPeer,
@@ -2347,7 +2348,10 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
             handoff: &mut ModelHandoff<'_>,
             _deadline: Instant,
         ) -> Result<String> {
-            assert!(self.automatic);
+            assert!(
+                self.automatic && !self.unclear,
+                "web search lacks permission"
+            );
             progress()?;
             handoff(&mut || {
                 assert_eq!(self.calls.get(), 1);
@@ -2378,7 +2382,10 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                     Ok(self.reading.clone())
                 }
                 2 => {
-                    assert!(!self.automatic, "Automatic bypassed the optional tool");
+                    assert!(
+                        !self.automatic || self.unclear,
+                        "Automatic bypassed the optional tool"
+                    );
                     let saved = self.saved.borrow().concat();
                     assert!(saved.contains(&format!("Q: {}\n", self.question)));
                     assert!(!saved.contains("\nA: "));
@@ -2404,14 +2411,28 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
         }
     }
 
-    for (automatic, disabled, opt_out, refused) in [
-        (true, false, false, false),
-        (false, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
-        (false, false, false, true),
+    use crate::conversation::receiving::memory::research::ResearchPolicy::{
+        Automatic, Disabled, Required,
+    };
+    use crate::workflow::orchestrator::stock_research_fixture::FixtureIntent::{
+        NoInternet, NoRestriction, Unclear,
+    };
+    for (policy, intent, refused) in [
+        (Automatic, NoRestriction, false),
+        (Automatic, Unclear, false),
+        (Disabled, NoRestriction, false),
+        (Disabled, Unclear, false),
+        (Required, NoRestriction, false),
+        (Required, NoInternet, false),
+        (Required, Unclear, false),
+        (Required, NoRestriction, true),
     ] {
-        let researches = !automatic && !disabled && !opt_out;
+        let automatic = policy == Automatic;
+        let disabled = policy == Disabled;
+        let opt_out = intent == NoInternet;
+        let unclear = intent == Unclear;
+        let researches = policy == Required && intent == NoRestriction;
+        let refuses_intent = policy == Required && unclear;
         let SharedReaderFixture {
             store,
             document,
@@ -2449,6 +2470,8 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
         let mut reading = reader_metadata_fixture(question, true);
         if opt_out {
             reading["request_web"] = json!({"version":1,"intent":"no-internet","quote":OPT_OUT});
+        } else if unclear {
+            reading["request_web"] = json!({"version":1,"intent":"unclear"});
         }
         let source = Uuid::new_v4();
         let calls = Rc::new(Cell::new(0));
@@ -2464,7 +2487,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                 saved: Some(saved.clone()),
                 // The fixture completes pending editor saves on failed turns
                 // only when the notice observer is active.
-                notice: refused.then(Default::default),
+                notice: (refused || refuses_intent).then(Default::default),
                 early_draft: None,
                 depart_during_question: false,
                 progress_events: None,
@@ -2473,6 +2496,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                 reading: json!({"intent":"reader","reading":reading}).to_string(),
                 researches,
                 automatic,
+                unclear,
                 question,
                 saved: saved.clone(),
                 peer: &peer,
@@ -2480,14 +2504,18 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                 prompt: Vec::new(),
             },
         );
-        assert_eq!(calls.get(), if refused { 1 } else { 2 }, "{result:?}");
+        assert_eq!(
+            calls.get(),
+            if refused || refuses_intent { 1 } else { 2 },
+            "{result:?}"
+        );
         assert_eq!(network.constructions(), usize::from(researches));
         let requests = peer.requests.lock().unwrap();
         assert_eq!(requests.len(), usize::from(researches));
         if let [request] = requests.as_slice() {
             check_handwritten_lookup(request, question, source)?;
         }
-        if refused {
+        if refused || refuses_intent {
             assert!(
                 result.is_err(),
                 "Required research refusal became an answer"
@@ -2516,26 +2544,27 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                 _ => None,
             })
             .context("missing Shared Reader answer")?;
-        if refused {
+        if refused || refuses_intent {
+            use crate::conversation::AttemptReason;
+            let (outcome, reason) = if refuses_intent {
+                (Outcome::Interpreted, AttemptReason::UnclearRequest)
+            } else {
+                (Outcome::Failed, AttemptReason::RequestFailed)
+            };
             assert!(records
                 .iter()
                 .any(|record| matches!(record, Record::Turn(turn)
                 if turn.role == Role::User && turn.text.as_deref() == Some(question)
-                && turn.exchange == answer.exchange && turn.outcome == Outcome::Failed)));
+                && turn.exchange == answer.exchange && turn.outcome == outcome)));
             assert_eq!(answer.outcome, Outcome::Failed);
             let message = answer.text.as_deref().context("missing failure message")?;
             assert_eq!(
                 message,
-                crate::conversation_feedback::describe_reason(
-                    &crate::conversation::AttemptReason::RequestFailed,
-                    false
-                )
-                .2
+                crate::conversation_feedback::describe_reason(&reason, false).2
             );
-            assert!(saved
-                .borrow()
-                .concat()
-                .contains(&format!("Q: {question}\n\nA: {message}\n")));
+            let saved = saved.borrow().concat();
+            assert!(!saved.contains(ANSWER));
+            assert!(saved.contains(&format!("Q: {question}\n\nA: {message}\n")));
             continue;
         }
         assert_eq!(answer.outcome, Outcome::Completed);
@@ -2543,10 +2572,12 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
             answer.completion.as_ref().unwrap().observation.page,
             binding.receipt.observed_page
         );
-        assert!(saved
-            .borrow()
-            .concat()
-            .contains(if researches { RESEARCHED } else { ANSWER }));
+        let saved = saved.borrow().concat();
+        if unclear {
+            assert!(saved.contains(&format!("Q: {question}\n\nA: {ANSWER}\n")));
+        } else {
+            assert!(saved.contains(if researches { RESEARCHED } else { ANSWER }));
+        }
     }
     Ok(())
 }

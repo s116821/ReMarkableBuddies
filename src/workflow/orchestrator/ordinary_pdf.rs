@@ -24,7 +24,7 @@ use crate::{
     storage::{captured::Captured, Namespace},
     workflow::{
         conversation_dispatch::{followup_research, Dispatch},
-        reader_intent::{self, Intent},
+        reader_intent,
         resident_output::{format_exchange, ResidentOutputText},
         resident_source::original_pdf::{
             CapturedOriginalBook, ObservedOriginalBook, OrdinaryBookSource, OriginalFilePin,
@@ -445,9 +445,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                 analysis.question() == result.question,
                 "Reader question changed during parsing"
             );
-            if analysis.intent() == Intent::Unclear {
-                return Err(RefusedSubmission(AttemptReason::UnclearRequest).into());
-            }
             analysis.intent()
         } else {
             // The independent reader receives the acknowledged images again and
@@ -504,15 +501,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
             agreement.intent()
         };
-        let directive = match intent {
-            Intent::NoInternet => {
-                crate::conversation::receiving::memory::research::ResearchDirective::NoInternet
-            }
-            Intent::NoRestriction => {
-                crate::conversation::receiving::memory::research::ResearchDirective::UsePolicy
-            }
-            Intent::Unclear => anyhow::bail!("Reader question web intent is unclear"),
-        };
+        let directive = super::stock_reader::research::notebook_directive(policy, intent)
+            .map_err(|failure| RefusedSubmission(failure.0))?;
         source.require_current(&mut self.workflow)?;
         let marked_region = marked
             .as_ref()

@@ -40,6 +40,21 @@ pub(crate) fn with_web_policy<T>(
     }
 }
 
+// Only the permission to search is uncertain. Keep the verified question and
+// withhold the tool for this turn unless a required lookup needs clarification.
+pub(in crate::workflow::orchestrator) fn notebook_directive(
+    policy: ResearchPolicy,
+    intent: Intent,
+) -> Result<ResearchDirective, RequestFailure> {
+    match intent {
+        Intent::NoRestriction => Ok(ResearchDirective::UsePolicy),
+        Intent::Unclear if policy == ResearchPolicy::Required => {
+            Err(RequestFailure(AttemptReason::UnclearRequest))
+        }
+        Intent::Unclear | Intent::NoInternet => Ok(ResearchDirective::NoInternet),
+    }
+}
+
 pub(in crate::workflow::orchestrator) fn uses_web_policy(
     policy: ResearchPolicy,
     intent: Option<Intent>,
@@ -47,11 +62,8 @@ pub(in crate::workflow::orchestrator) fn uses_web_policy(
     if policy == ResearchPolicy::Disabled {
         return Ok(false);
     }
-    match intent {
-        Some(Intent::NoRestriction) => Ok(true),
-        Some(Intent::NoInternet) => Ok(false),
-        Some(Intent::Unclear) | None => Err(RequestFailure(AttemptReason::UnclearRequest).into()),
-    }
+    let intent = intent.ok_or(RequestFailure(AttemptReason::UnclearRequest))?;
+    Ok(notebook_directive(policy, intent)? == ResearchDirective::UsePolicy)
 }
 
 type SelectedMemory<'a> = (

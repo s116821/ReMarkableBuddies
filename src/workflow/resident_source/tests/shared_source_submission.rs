@@ -1,4 +1,5 @@
 use super::*;
+use crate::conversation::receiving::memory::research::ResearchPolicy;
 use crate::conversation::{
     BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads,
     HistoricalPageAssociationInspection, Mode, Outcome, Role, SourceObservation, Turn,
@@ -2311,6 +2312,7 @@ struct PageFirstModel {
     reader_enabled: bool,
     writer_enabled: bool,
     reader_proposal: Option<&'static str>,
+    unclear_web: Option<ResearchPolicy>,
     marked_question: bool,
     fresh_page: bool,
     preference_file: Option<std::path::PathBuf>,
@@ -2351,13 +2353,6 @@ fn answer_that_only_fits_without_legacy_markers() -> String {
     answer.trim_end().to_owned()
 }
 
-const UNCLEAR_WEB_READING: &str = r#"{
-    "status":"complete","question":"What is the answer to this?",
-    "question_box":[130,496,438,33],"handwritten_question_mark":"present",
-    "request_web":{"version":1,"intent":"unclear"},
-    "selection_center":[356,266],"selection_subject":"division expression 24 / 6"
-}"#;
-
 const READABLE_QUESTION_WITHOUT_SELECTION: &str = r#"{
     "status":"marked-only","question":"Explain this?",
     "question_box":[130,35,200,50],"handwritten_question_mark":"present",
@@ -2365,6 +2360,11 @@ const READABLE_QUESTION_WITHOUT_SELECTION: &str = r#"{
 }"#;
 
 impl crate::LLMEngine for PageFirstModel {
+    fn supports_optional_web(&self) -> bool {
+        // The default tool execution fails if the request offers search.
+        self.unclear_web.is_some()
+    }
+
     fn guarded_timeout(&self) -> Option<Duration> {
         if self.first && self.reader_enabled && self.writer_enabled {
             // The first shared call still has its normal provider budget after page opening.
@@ -2660,6 +2660,12 @@ impl crate::LLMEngine for PageFirstModel {
         if answering {
             let instructions = &self.inner.text[0];
             let request: serde_json::Value = serde_json::from_str(&self.inner.text[1])?;
+            if let Some(policy) = self.unclear_web {
+                let research = &request["research"];
+                assert_eq!(research["policy"], serde_json::json!(policy));
+                assert_eq!(research["status"], "disabled");
+                assert_eq!(research["queries"], serde_json::json!([]));
+            }
             assert_eq!(
                 request["context"]["request_context"]["request"]["text"],
                 QUESTION
@@ -2822,6 +2828,9 @@ impl crate::LLMEngine for PageFirstModel {
                     "request_web":{"version":1,"intent":"no-restriction"},
                     "selection_center":[385,230],
                 });
+                if self.unclear_web.is_some() {
+                    value["request_web"]["intent"] = "unclear".into();
+                }
                 if self.target_geometry {
                     value["target"] = serde_json::json!({
                         "subject": "24 / 6",
@@ -2915,7 +2924,7 @@ enum SubmissionFailure {
     },
     SourceReadback(usize),
     UnclearSelection,
-    UnclearWebIntent,
+    UnclearWebIntent(ResearchPolicy),
     ReadableQuestionWithoutSelection,
 }
 
@@ -4134,9 +4143,23 @@ fn writer_does_not_act_after_departure_at_opening() -> Result<()> {
 fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
     use SubmissionFailure::{ReadableQuestionWithoutSelection, UnclearSelection, UnclearWebIntent};
     check_ordinary_submissions(
+        [ResearchPolicy::Automatic, ResearchPolicy::Disabled].map(|policy| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(UnclearWebIntent(policy)),
+                None,
+            )
+        }),
+        false,
+        Some(SavedReadback::DuringRender),
+    )?;
+    check_ordinary_submissions(
         [
             (None, false, UnclearSelection),
-            (None, false, UnclearWebIntent),
+            (None, false, UnclearWebIntent(ResearchPolicy::Required)),
             (None, false, ReadableQuestionWithoutSelection),
             (None, true, ReadableQuestionWithoutSelection),
             (Some(Mode::Reader), false, ReadableQuestionWithoutSelection),
@@ -4330,9 +4353,14 @@ fn check_ordinary_submissions(
             Some(SourceReadback(step)) => Some(step),
             _ => None,
         };
+        let unclear_web = match failure {
+            Some(SubmissionFailure::UnclearWebIntent(policy)) => Some(policy),
+            _ => None,
+        };
+        let answer_without_web =
+            unclear_web.is_some_and(|policy| policy != ResearchPolicy::Required);
         let reader_proposal = match failure {
             Some(SubmissionFailure::UnclearSelection) => Some(r#"{"status":"none"}"#),
-            Some(SubmissionFailure::UnclearWebIntent) => Some(UNCLEAR_WEB_READING),
             Some(SubmissionFailure::ReadableQuestionWithoutSelection) => {
                 Some(READABLE_QUESTION_WITHOUT_SELECTION)
             }
@@ -4422,6 +4450,10 @@ fn check_ordinary_submissions(
             "product_settings": { "reader_enabled": reader_enabled, "writer_enabled": writer_enabled }
         });
         let missing_key = matches!(failure, Some(SubmissionFailure::MissingResearchKey { .. }));
+        if let Some(policy) = unclear_web {
+            raw["research_policy"] =
+                serde_json::json!((policy != ResearchPolicy::Automatic).then_some(policy));
+        }
         if let Some(SubmissionFailure::MissingResearchKey { has_reference }) = failure {
             raw["research_policy"] = "required".into();
             if has_reference {
@@ -5187,6 +5219,7 @@ fn check_ordinary_submissions(
             reader_enabled,
             writer_enabled,
             reader_proposal,
+            unclear_web,
             marked_question: matches!(
                 saved_readback,
                 Some(SavedReadback::WithUnsentDraft { marked: true, .. })
@@ -6257,6 +6290,7 @@ fn check_ordinary_submissions(
             && saved_readback.is_some()
             && submission == Submission::Reader
             && (failure.is_none()
+                || answer_without_web
                 || confirms_deletion_writes
                 || upgraded_binding.is_some()
                 || missing_key
@@ -6265,6 +6299,7 @@ fn check_ordinary_submissions(
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
         let refuse = failure.is_some()
+            && !answer_without_web
             && notebook_heading.is_none()
             && !stock_adjacent
             && upgraded_binding.is_none()
@@ -6362,7 +6397,7 @@ fn check_ordinary_submissions(
                         )
                     }
                 }
-                (false, None) if reader_proposal.is_some() => {
+                (false, None) if reader_proposal.is_some() || unclear_web.is_some() => {
                     assert_eq!(
                         steps.get() - usize::from(!writer_enabled),
                         1,
@@ -7723,6 +7758,7 @@ fn check_reopened_replacement(
         reader_enabled: true,
         writer_enabled: true,
         reader_proposal: None,
+        unclear_web: None,
         marked_question: false,
         fresh_page: false,
         preference_file: None,
