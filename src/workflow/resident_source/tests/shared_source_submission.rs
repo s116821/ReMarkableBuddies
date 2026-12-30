@@ -4060,7 +4060,8 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         None,
     )?;
     check_ordinary_submissions(
-        [(None, Submission::CurrentPage, false, false, None, None)],
+        [None, Some(Mode::Writer)]
+            .map(|mode| (mode, Submission::CurrentPage, false, false, None, None)),
         false,
         Some(SavedReadback::WriterDraft),
     )

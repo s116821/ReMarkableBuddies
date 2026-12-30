@@ -3090,7 +3090,7 @@ impl ResidentSourceOwner {
         ledger: &crate::conversation::Ledger,
         fresh_conversation: crate::storage::Uuid,
         capture: &crate::conversation::ResidentSourceCapture,
-        continue_captured_reader: bool,
+        heading_mode: Option<crate::conversation::Mode>,
     ) -> Result<()> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
 
@@ -3098,6 +3098,8 @@ impl ResidentSourceOwner {
             self.opened_output.is_none(),
             "Buddy page already opened for this request"
         );
+        // Writer alone needs the same opening heading, but must stop on departure.
+        let continue_captured_reader = heading_mode == Some(crate::conversation::Mode::Reader);
         let index_unchanged = ledger.store().watch_index()?;
         let association = ledger.resident_answer_association(capture)?;
         let association = association.as_ref();
@@ -3227,11 +3229,12 @@ impl ResidentSourceOwner {
         } else {
             None
         };
-        let feedback = continue_captured_reader && !self.foreground_interrupted;
+        let feedback = heading_mode.is_some() && !self.foreground_interrupted;
         // A previously opened page can still be awaiting its first text.
         let title = (feedback && initial_display && backend.can_stage_title(&placement.target))
             .then(|| (*binding).clone());
-        let reuse_progress = feedback
+        let reuse_progress = continue_captured_reader
+            && !self.foreground_interrupted
             && from_distinct_source
             && !initial_display
             && self
@@ -3279,7 +3282,7 @@ impl ResidentSourceOwner {
             // Before the first typing boundary the title is optional. Once we
             // could have typed, stop subsequent writes for this request.
             self.foreground_interrupted |= self.opened_render_started();
-            log::debug!("Optional Reader title was not confirmed: {error:#}");
+            log::debug!("Opening Buddy heading was not confirmed: {error:#}");
         }
         Ok(())
     }
