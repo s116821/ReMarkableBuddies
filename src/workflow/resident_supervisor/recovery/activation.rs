@@ -1162,10 +1162,9 @@ impl crate::workflow::resident_runtime::ReadOnlyAdmission for SourceAdmission<'_
         deadline: Instant,
         runtime_pulse: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        // source_boundary already checks the lease, artifacts and processes
-        // at both edges. Keep the input checks outside that same bracket.
-        let mut input =
-            || resident_request::admission(deadline, &mut || self.input.poll(), &mut || Ok(()));
+        // source_boundary brackets the ownership work. Each input-only
+        // checkpoint needs just one scan of the devices.
+        let mut input = || resident_request::input_checkpoint(deadline, &mut || self.input.poll());
         input()?;
         self.pending
             .source_boundary(Some(&self.identity), self.health, deadline, &mut || {
