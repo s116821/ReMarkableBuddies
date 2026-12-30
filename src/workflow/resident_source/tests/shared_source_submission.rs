@@ -2518,6 +2518,7 @@ impl crate::LLMEngine for PageFirstModel {
         let reader_first = usize::from(!self.writer_enabled);
         let interpreting = reader && step == reader_first;
         let answering = reader && step == reader_first + 1;
+        let question = handwritten_question(self.title_save);
         let question_display = self.question_display.as_ref().filter(|_| {
             self.skip_question_display_while_away
                 .as_ref()
@@ -2545,17 +2546,20 @@ impl crate::LLMEngine for PageFirstModel {
                     TitleSave::BeforeAnswer => {
                         assert_eq!(
                             writes.as_slice(),
-                            [heading, format!("About: 24 / 6\nQ: {QUESTION}\n")]
+                            [heading, format!("About: 24 / 6\nQ: {question}\n")]
                         );
                         saved.push(writes.concat());
                     }
-                    TitleSave::DuringAnswer => {
+                    TitleSave::DuringAnswer | TitleSave::LateFailure => {
                         assert_eq!(writes.as_slice(), [heading.as_str()]);
                         assert!(
                             saved.is_empty(),
                             "answer request must not wait for the title save"
                         );
                         saved.push(heading);
+                        if timing == TitleSave::LateFailure {
+                            return Err(crate::llm::ProviderRefused.into());
+                        }
                     }
                     TitleSave::LeaveAfterTitle | TitleSave::SaveAfterLeaving => {
                         assert_eq!(writes.as_slice(), [heading.as_str()]);
@@ -2668,7 +2672,7 @@ impl crate::LLMEngine for PageFirstModel {
             }
             assert_eq!(
                 request["context"]["request_context"]["request"]["text"],
-                QUESTION
+                question
             );
             if let Some(reopened) = self.replacement_history {
                 let history = request["context"]["request_context"]["history"]
@@ -2823,7 +2827,7 @@ impl crate::LLMEngine for PageFirstModel {
                 serde_json::from_str::<serde_json::Value>(proposal)?
             } else {
                 let mut value = serde_json::json!({
-                    "status":"complete", "question":QUESTION, "question_box":[130,35,200,50],
+                    "status":"complete", "question":question, "question_box":[130,35,200,50],
                     "handwritten_question_mark": if self.marked_question {"present"} else {"absent"},
                     "request_web":{"version":1,"intent":"no-restriction"},
                     "selection_center":[385,230],
@@ -2934,11 +2938,21 @@ enum TitleSave {
     LeaveAfterTitle,
     SaveAfterLeaving,
     DuringAnswer,
+    LateFailure,
     NoWatch,
     PartialInput,
     BeforeDispatchFailure,
     ProviderRefused,
     Edited,
+}
+
+fn handwritten_question(timing: Option<TitleSave>) -> &'static str {
+    static LONG: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!("{}What is 24 ÷ 6?", "Explain each step. ".repeat(30)));
+    match timing {
+        Some(TitleSave::BeforeAnswer | TitleSave::LateFailure) => LONG.as_str(),
+        _ => QUESTION,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3371,8 +3385,12 @@ impl ResidentRenderer for SavedSceneOutput {
                 );
                 assert!(edit.after.starts_with("Q: Earlier question\n"));
             }
-            assert_eq!(edit.text, format!("About: 24 / 6\nQ: {QUESTION}\n"));
-            self.check_question(QUESTION)?;
+            let question = edit
+                .text
+                .strip_prefix("About: 24 / 6\nQ: ")
+                .and_then(|q| q.strip_suffix('\n'))
+                .context("expected the complete question and About line")?;
+            self.check_question(question)?;
             self.render(&edit.text, lease)?;
             assert_eq!(format!("{}{}", edit.before, edit.after), saved);
             if let Some(scene) = &self.question_scene {
@@ -3397,15 +3415,22 @@ impl ResidentRenderer for SavedSceneOutput {
             assert_eq!(edit.text, format!("Q: {NOTE}\n\nA: {note}\n"));
         } else if edit.before == "ReMarkableBuddies\n\n" {
             assert!(edit.after.is_empty());
-            assert_eq!(
-                edit.text,
-                format!(
-                    "About: 24 / 6\nQ: {QUESTION}\n\nA: {}\n",
-                    cited_math_answer()
-                )
-            );
+            if edit.text.starts_with("Q: ") {
+                let question = handwritten_question(Some(TitleSave::LateFailure));
+                assert!(edit.text.starts_with(&format!("Q: {question}\n\nA: ")));
+            } else {
+                assert_eq!(
+                    edit.text,
+                    format!(
+                        "About: 24 / 6\nQ: {QUESTION}\n\nA: {}\n",
+                        cited_math_answer()
+                    )
+                );
+            }
         } else {
-            assert!(edit.before.ends_with(&format!("Q: {QUESTION}\n")));
+            let writes = self.output.text.borrow();
+            let staged = writes.last().context("expected a staged question")?;
+            assert!(edit.before.ends_with(staged.as_str()));
             assert!(edit.text.starts_with("\nA: "));
         }
         assert_eq!(format!("{}{}", edit.before, edit.after), saved);
@@ -3652,6 +3677,7 @@ fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Re
             TitleSave::LeaveAfterTitle,
             TitleSave::SaveAfterLeaving,
             TitleSave::DuringAnswer,
+            TitleSave::LateFailure,
             TitleSave::NoWatch,
             TitleSave::PartialInput,
             TitleSave::BeforeDispatchFailure,
@@ -5104,6 +5130,7 @@ fn check_ordinary_submissions(
             refuse_new_reader_text: (reuse && saved_readback == Some(SavedReadback::Exact))
                 || title_save == Some(TitleSave::BeforeAnswer),
             editor_answer: math_answer
+                || title_save == Some(TitleSave::LateFailure)
                 || writer_readback
                 || (reuse && (saved_readback == Some(SavedReadback::Exact) || missing_key))
                 || uncertain_answer,
@@ -5503,9 +5530,10 @@ fn check_ordinary_submissions(
                             "one live selection per write after the heading: {events:?}"
                         );
                     }
+                    let question = handwritten_question(title_save);
                     assert_eq!(
                         writes.concat(),
-                        format!("{heading}About: 24 / 6\nQ: {QUESTION}\n\nA: {expected_answer}\n")
+                        format!("{heading}About: 24 / 6\nQ: {question}\n\nA: {expected_answer}\n")
                     );
                     scene.borrow_mut().push(writes.concat());
                     let mut workflow = service.into_workflow();
@@ -5564,6 +5592,17 @@ fn check_ordinary_submissions(
                     assert!(ledger
                         .unwritten_reader_reply(&binding, &expected_scene)?
                         .is_none());
+                    drop(service);
+                }
+                TitleSave::LateFailure => {
+                    assert!(result.is_err());
+                    assert_eq!(steps.get(), 1);
+                    let question = handwritten_question(title_save);
+                    let notice = "The response service could not complete this request.";
+                    assert_eq!(
+                        writes.as_slice(),
+                        [heading, format!("Q: {question}\n\nA: {notice}\n")]
+                    );
                     drop(service);
                 }
                 TitleSave::BeforeDispatchFailure | TitleSave::ProviderRefused => {

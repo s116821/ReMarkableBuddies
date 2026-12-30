@@ -526,17 +526,16 @@ impl DisplayedReaderPrefix {
         history: &str,
         question: super::resident_output::ResidentOutputText<'_>,
     ) -> Option<remarkable_open_sdk::native_adapter::TextInsertion> {
-        use super::resident_output::development::{
-            unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
+        use super::resident_output::development::unified_stock_reader_text;
+        // Leave space above older exchanges for a short answer. Check the
+        // actual answer when it arrives, including any references.
+        const REPLY_RESERVE_BYTES: usize = 2_048;
+        let fits = |s: &str| {
+            reader_edit_fits(heading, s, history)
+                && heading.len() + s.len() + history.len() <= EDIT_BYTES - REPLY_RESERVE_BYTES
         };
-        let text = unified_stock_reader_text(false, question, |s| {
-            s.chars().count() <= KEYBOARD_MAX_CHARACTERS
-        });
-        // Keep room for a short reply. A longer answer is checked once known.
-        if heading.len() + history.len() + text.len() + 4 * KEYBOARD_MAX_CHARACTERS > EDIT_BYTES
-            || text.chars().count() > KEYBOARD_MAX_CHARACTERS
-            || text.contains('\0')
-        {
+        let text = unified_stock_reader_text(false, question, fits);
+        if !fits(&text) {
             return None;
         }
         Some(remarkable_open_sdk::native_adapter::TextInsertion {
@@ -4754,10 +4753,13 @@ impl ResidentSourceOwner {
                     output,
                 )
             }
+            // When the heading saved late, a failure notice carries the
+            // question too. Insert both without relying on keyboard mappings.
             (Some(page), ResidentOutputText::Plain(tail))
-                if (bound_answer || (failure_notice && editor_question))
-                    && question_on_page.is_some()
-                    && editor_available =>
+                if editor_available
+                    && append
+                    && (bound_answer
+                        || (failure_notice && (editor_question || question_on_page.is_none()))) =>
             {
                 page.prefix
                     .as_ref()
