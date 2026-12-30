@@ -228,7 +228,22 @@ fn declines_web(request: &str) -> bool {
     // request still leaves the decision to the model, including free-form
     // directions in the current message.
     words.iter().enumerate().any(|(i, word)| match *word {
-        "offline" => true,
+        // "How does offline mode work?" asks about a feature. Keep the veto
+        // for "answer offline", "use offline mode" and ambiguous requests.
+        "offline" => {
+            let topic = match &words[..i] {
+                [.., "about" | "explain" | "describe" | "for"]
+                | [.., "what" | "how", "is" | "does"] => true,
+                [.., "use" | "using" | "in" | "stay" | "switch" | "to"] => false,
+                _ => {
+                    words[..i]
+                        .windows(2)
+                        .any(|w| matches!(w, ["web" | "online", "for"]))
+                        && matches!(words.get(i + 2), Some(&"instructions" | &"documentation"))
+                }
+            };
+            !(topic && words.get(i + 1) == Some(&"mode"))
+        }
         "only" => local_source_only(&words, i),
         "web" | "internet" => words.get(i + 1) == Some(&"off"),
         "no" | "not" | "dont" | "without" | "never" | "avoid" | "skip" | "disable" | "off"
@@ -1226,6 +1241,16 @@ mod guarded_tests {
                 r#"{"kind":"reader-web"}"#,
                 &[false, true],
             ),
+            (
+                "Search the web for the latest reMarkable offline mode instructions.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            (
+                "How does offline mode work?",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
         ] {
             let mut calls = Vec::new();
             let result = send_followup(
@@ -1249,6 +1274,12 @@ mod guarded_tests {
         }
         for request in [
             "Turn off web search",
+            "Answer offline.",
+            "Stay in offline mode, please.",
+            "Offline mode. Instructions follow.",
+            "Use offline mode. Guide me through the steps.",
+            "How does offline mode work? Answer offline.",
+            "Explain the offline mode instructions without web search.",
             "don’t look online",
             "Do not look this up",
             "Use only the supplied material",
