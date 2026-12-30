@@ -2406,7 +2406,7 @@ struct SharedInsertion {
 }
 
 #[cfg(feature = "installed-resident-output")]
-pub(in crate::workflow) fn first_question_editor(
+pub(in crate::workflow) fn first_page_editor(
     binding: &BindingReceipt,
     page: remarkable_open_sdk::PageKey,
     prefix: &str,

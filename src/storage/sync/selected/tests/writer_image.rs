@@ -1245,6 +1245,11 @@ const FIRST_PAGE_HEADING: &str = "ReMarkableBuddies\n\n";
 const UNSENT_WRITER_REVISION: &str = "Make the note shorter.";
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn long_note_body() -> String {
+    "14 ÷ 2 = 7. ".repeat(48).trim_end().to_owned()
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<()> {
     use crate::conversation::{
         target::geometry::Geometry, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
@@ -1364,6 +1369,8 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         let circled = matches!(case, FirstDraft::Circled);
         let markdown = if oversized {
             format!("# Draft\n\n**{}**", "x ".repeat(800).trim_end())
+        } else if native_save {
+            format!("# Draft\n\n**{}**", long_note_body())
         } else {
             "# Draft\n\n**x = 7**".into()
         };
@@ -1387,8 +1394,8 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         let mut pages = vec![source];
         let requests: &[&str] = if circled { &CIRCLED } else { &[REQUEST] };
         let about = if circled { "About: arithmetic\n\n" } else { "" };
-        // A reused page accepts Unicode through a guarded editor edit.
-        let second = "# Draft\n\n**14 ÷ 2 = 7**";
+        // A reused page accepts the same long note above the prior exchange.
+        let second = format!("# Draft\n\n**{}**", long_note_body());
         let mut expected = FIRST_PAGE_HEADING.to_owned();
         for (i, &request) in requests.iter().enumerate() {
             let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
@@ -1413,7 +1420,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 observed,
                 target: &target,
                 calls: &calls,
-                markdown: if i == 0 { &markdown } else { second },
+                markdown: if i == 0 { &markdown } else { &second },
                 writes: &writes,
                 prior_writes: i + 1,
                 circled: circled.then_some(request),
@@ -1468,8 +1475,8 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
             assert_eq!(calls.get(), 3);
             let body = if oversized {
                 "Full draft saved in Buddy history.\n".to_owned()
-            } else if i > 0 {
-                format!("Q: {request}\n\nA: Draft\n\n{about}14 ÷ 2 = 7\n")
+            } else if native_save || i > 0 {
+                format!("Q: {request}\n\nA: Draft\n\n{about}{}\n", long_note_body())
             } else {
                 format!("Q: {request}\n\nA: Draft\n\n{about}x = 7\n")
             };
@@ -1507,7 +1514,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         turns.sort_by_key(|turn| turn.sequence);
         assert_eq!(turns.len(), 3 * requests.len());
         for (i, [user, normalization, draft]) in turns.as_chunks::<3>().0.iter().enumerate() {
-            let note = if i == 0 { markdown.as_str() } else { second };
+            let note = if i == 0 { &markdown } else { &second };
             let stored = note.replacen("\n\n", &format!("\n\n{about}"), 1);
             assert_eq!(user.role, Role::User);
             assert_eq!(user.mode, Mode::Writer);
@@ -1797,7 +1804,7 @@ fn check_installed_selected_native_writer_save(
     let note = journal.note();
     assert_eq!(note.conversation, draft.conversation);
     assert_eq!(note.title, "Draft");
-    assert_eq!(note.markdown, "**x = 7**");
+    assert_eq!(note.markdown, format!("**{}**", long_note_body()));
     assert_eq!(
         note.correlation,
         writer::page_note(receipt.source.document, receipt.source.page)

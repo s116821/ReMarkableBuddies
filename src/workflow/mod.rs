@@ -532,15 +532,22 @@ impl Workflow {
             .is_some_and(|owner| owner.opened_page_is_new());
         #[cfg(not(feature = "installed-resident-output"))]
         let new = false;
-        let full = WriterSourceDraft(full);
-        let output = if backend.supports_page_text(full, false)?
-            && ((!new && association.is_some()) || backend.supports_page_text(full, true)?)
+        let draft = WriterSourceDraft(full);
+        let output = if backend.supports_page_text(draft, false)?
+            && ((!new && association.is_some()) || backend.supports_page_text(draft, true)?)
         {
-            full
+            draft
         } else {
             WriterSourceDraft(receipt)
         };
-        self.place_resident_writer_draft(ledger, conversation, output, association, expected)
+        self.place_resident_writer_output(
+            ledger,
+            conversation,
+            output,
+            Some(full),
+            association,
+            expected,
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -552,14 +559,40 @@ impl Workflow {
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         expected: &crate::conversation::ExpectedHeads,
     ) -> Result<()> {
+        let draft = match text {
+            resident_output::ResidentOutputText::WriterSourceDraft(full) => Some(full),
+            _ => None,
+        };
+        self.place_resident_writer_output(ledger, conversation, text, draft, association, expected)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn place_resident_writer_output(
+        &mut self,
+        ledger: &crate::conversation::Ledger,
+        conversation: crate::storage::Uuid,
+        text: resident_output::ResidentOutputText<'_>,
+        draft: Option<&str>,
+        association: Option<&crate::conversation::HistoricalPageAssociation>,
+        expected: &crate::conversation::ExpectedHeads,
+    ) -> Result<()> {
         use resident_output::ResidentOutputOutcome;
 
         let backend = self
             .device
             .resident_output_backend()
             .ok_or_else(|| anyhow::anyhow!("resident output backend unavailable"))?;
+        // The editor can insert a complete note even when the keyboard can
+        // only type a receipt. Keep both until the previous text is known.
+        #[cfg(feature = "installed-resident-output")]
+        let can_insert = self.resident_source.as_ref().is_some_and(|owner| {
+            !owner.opened_page_is_new() && owner.output_editor_available(backend)
+        });
+        #[cfg(not(feature = "installed-resident-output"))]
+        let can_insert = false;
+        let draft = draft.filter(|_| can_insert);
         anyhow::ensure!(
-            backend.supports_page_text(text, false)?,
+            draft.is_some() || backend.supports_page_text(text, false)?,
             "Writer draft cannot be typed on the tablet"
         );
         // The binding was opened before generation. Only the revision that
@@ -572,6 +605,7 @@ impl Workflow {
             );
             resident_source::ResidentReply::Retained {
                 text,
+                draft,
                 root: *expected.0.first().expect("one Writer revision"),
             }
         } else {

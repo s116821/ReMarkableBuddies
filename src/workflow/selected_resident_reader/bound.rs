@@ -960,6 +960,12 @@ fn present_writer(
         !full.contains('\0')
             && full.len() <= 16_384
             && history.len() + full.len() <= crate::workflow::resident_source::EDIT_BYTES
+    } else if page
+        .prefix
+        .as_ref()
+        .is_some_and(|shown| shown.writer_editor_fits(&full))
+    {
+        true
     } else {
         page.backend.supports_bound_reader_text(
             &receipt,

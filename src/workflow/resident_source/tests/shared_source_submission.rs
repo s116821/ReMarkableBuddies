@@ -2295,6 +2295,7 @@ struct PageFirstModel {
     inner: SubmissionModel,
     case: String,
     title_save: Option<TitleSave>,
+    writer_readback: bool,
     reading_progress: Option<Events>,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
@@ -2333,6 +2334,13 @@ fn oversized_reader_answer() -> String {
     format!(
         "{}The final answer is four.",
         "Dividing 24 by 6 gives four. ".repeat(22)
+    )
+}
+
+fn long_writer_note() -> String {
+    format!(
+        "Page note\n\n{}24 ÷ 6 = 4",
+        "The equation is 24 ÷ 6 = 4. ".repeat(20)
     )
 }
 
@@ -2590,6 +2598,9 @@ impl crate::LLMEngine for PageFirstModel {
                     assert!(writes[1]
                         .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
                 }
+            } else if self.writer_readback && step == 0 {
+                assert_eq!(writes.as_slice(), ["ReMarkableBuddies\n\n"]);
+                display.scene.borrow_mut().push(writes.concat());
             } else if interpreting {
                 assert!(
                     writes.is_empty(),
@@ -2849,7 +2860,11 @@ impl crate::LLMEngine for PageFirstModel {
                     .to_string(),
             );
         }
-        self.inner.execute()
+        let reply = self.inner.execute()?;
+        if self.writer_readback && reply == DRAFT {
+            return Ok(format!("# {}", long_writer_note()));
+        }
+        Ok(reply)
     }
 }
 
@@ -3338,7 +3353,19 @@ impl ResidentRenderer for SavedSceneOutput {
             }
             return Ok(());
         }
-        if edit.before == "ReMarkableBuddies\n\n" {
+        if edit.text.starts_with(&format!("Q: {NOTE}\n")) {
+            assert!(matches!(
+                lease.reply_save,
+                super::super::ReplySavePhase::Typing
+            ));
+            assert!(matches!(lease.cursor, StockCursor::AfterOwnedPrefix));
+            assert_eq!(edit.before, "ReMarkableBuddies\n\n");
+            assert_eq!(self.output.text.borrow().as_slice(), [edit.before.as_str()]);
+            assert!(edit.after.is_empty());
+            let note = long_writer_note();
+            assert!(note.chars().count() > 512 && !note.is_ascii());
+            assert_eq!(edit.text, format!("Q: {NOTE}\n\nA: {note}\n"));
+        } else if edit.before == "ReMarkableBuddies\n\n" {
             assert!(edit.after.is_empty());
             assert_eq!(
                 edit.text,
@@ -3371,6 +3398,10 @@ impl ResidentRenderer for SavedSceneOutput {
         lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
         if self.editor_scene.is_some() {
+            assert!(
+                !matches!(text, ResidentOutputText::WriterSourceDraft(_)),
+                "the full Writer exchange must use one editor insertion"
+            );
             assert!(
                 !matches!(text, ResidentOutputText::Plain(tail) if tail.starts_with("\nA: ")),
                 "a saved question takes one editor insertion, never a second typing attempt"
@@ -4991,7 +5022,7 @@ fn check_ordinary_submissions(
             rendered_text: Some(written.clone()),
             rendered_pages: (confirms_deletion_writes || insert_before_neighbor)
                 .then(|| rendered_pages.clone()),
-            title_events: (title_save.is_some() || reuse || resume_unwritten)
+            title_events: (title_save.is_some() || reuse || resume_unwritten || writer_readback)
                 .then(|| events.clone()),
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
@@ -5000,6 +5031,7 @@ fn check_ordinary_submissions(
             refuse_new_reader_text: (reuse && saved_readback == Some(SavedReadback::Exact))
                 || title_save == Some(TitleSave::BeforeAnswer),
             editor_answer: math_answer
+                || writer_readback
                 || (reuse && (saved_readback == Some(SavedReadback::Exact) || missing_key))
                 || uncertain_answer,
             reader_switch: (leave_after_title
@@ -5070,6 +5102,7 @@ fn check_ordinary_submissions(
         let model = PageFirstModel {
             case: case.clone(),
             title_save,
+            writer_readback,
             reading_progress: reading_progress.then(|| events.clone()),
             question_display: scene.clone().map(|scene| QuestionDisplay {
                 events: events.clone(),
@@ -6614,7 +6647,10 @@ fn check_ordinary_submissions(
             }
         } else {
             result.with_context(|| case.clone())?;
-            assert_eq!(write_count, 1 + usize::from(staged_question));
+            assert_eq!(
+                write_count,
+                1 + usize::from(staged_question || writer_readback)
+            );
             if submission == Submission::Reader {
                 assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
             }
@@ -7592,6 +7628,7 @@ fn check_reopened_replacement(
     let steps = Rc::new(Cell::new(0));
     let model = PageFirstModel {
         case: "cold reopened replacement".into(),
+        writer_readback: false,
         reading_progress: None,
         inner: SubmissionModel {
             reference: None,

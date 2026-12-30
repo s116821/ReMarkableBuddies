@@ -368,6 +368,7 @@ pub(crate) enum ResidentReply<'a> {
     #[cfg(feature = "installed-resident-output")]
     Retained {
         text: super::resident_output::ResidentOutputText<'a>,
+        draft: Option<&'a str>,
         root: crate::storage::Uuid,
     },
     #[cfg(feature = "installed-resident-output")]
@@ -594,7 +595,7 @@ impl DisplayedReaderPrefix {
 #[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) struct SelectedReaderPrefix {
     reused: Option<SelectedFirstOutputTarget>,
-    first_answer_editor: Option<Box<dyn super::resident_output::ResidentRenderer>>,
+    first_editor: Option<Box<dyn super::resident_output::ResidentRenderer>>,
     // A heading is not a question or a baseline for an early typed Submit.
     pub(in crate::workflow) question: Option<String>,
     typed: String,
@@ -612,9 +613,13 @@ impl SelectedReaderPrefix {
     }
 
     fn use_first_editor(&self, tail: &str) -> bool {
-        self.first_answer_editor
+        self.first_editor
             .as_ref()
             .is_some_and(|e| e.editor_tail_fits(tail) == Some(true))
+    }
+
+    pub(in crate::workflow) fn writer_editor_fits(&self, exchange: &str) -> bool {
+        self.question.is_none() && self.editor_tail_fits(exchange, true) == Some(true)
     }
 
     pub(in crate::workflow) fn saved_question(
@@ -3592,6 +3597,19 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn output_editor_available(
+        &self,
+        backend: &dyn super::resident_output::ResidentOutputBackend,
+    ) -> bool {
+        self.opened_output.as_ref().is_some_and(|page| {
+            self.installed_output_selected()
+                && page.association.receipt().source.evidence_procedure
+                    == super::resident_output::development::UNIFIED_BINDING_PROCEDURE
+                && backend.supports_reader_insertion(&page.placement.runtime)
+        })
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn opened_association(
         &self,
     ) -> Option<&crate::conversation::HistoricalPageAssociation> {
@@ -4292,7 +4310,20 @@ impl ResidentSourceOwner {
                         admitted_progress(end, || self.progress(health))
                     })?;
             }
-            (staged.output, Some(staged.typed), None)
+            // A complete Writer exchange goes directly below the saved heading.
+            // Keep the heading's watch and publication claim for the edit.
+            let note = match text {
+                ResidentOutputText::WriterSourceDraft(full)
+                    if draft.is_some() && staged.writer_editor_fits(full) =>
+                {
+                    if let Some(editor) = staged.first_editor {
+                        staged.output.renderer = editor;
+                    }
+                    Some(full)
+                }
+                _ => None,
+            };
+            (staged.output, Some(staged.typed), note)
         } else if let Some(staged) = prefix.take() {
             let tail = match text {
                 ResidentOutputText::Reader {
@@ -4313,7 +4344,7 @@ impl ResidentSourceOwner {
             let use_editor = first_answer && staged.use_first_editor(tail);
             let mut output = staged.output;
             if use_editor {
-                output.renderer = staged.first_answer_editor.context("Reader editor absent")?;
+                output.renderer = staged.first_editor.context("Reader editor absent")?;
             }
             let mut progress = || admitted_progress(end, || self.progress(health));
             if let Some(claim) = staged.reused {
@@ -4407,10 +4438,10 @@ impl ResidentSourceOwner {
                 ReplySavePhase::Inactive
             },
         };
-        let expected = if after_heading {
-            output.renderer.render_after_heading(text, &mut lease)?
-        } else if let Some(tail) = tail {
+        let expected = if let Some(tail) = tail {
             output.renderer.render_reader_tail(tail, &mut lease)?
+        } else if after_heading {
+            output.renderer.render_after_heading(text, &mut lease)?
         } else {
             output.renderer.render_output(text, &mut lease)?
         }
@@ -4421,7 +4452,7 @@ impl ResidentSourceOwner {
         }
         let render_session = runtime_session(&lease.runtime);
         let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
-        let new_question = staged_question.is_some()
+        let new_prefix = (opening_heading || staged_question.is_some())
             && reuse_claim.is_none()
             && backend.supports_reader_insertion(&lease.runtime);
         drop(lease);
@@ -4431,9 +4462,9 @@ impl ResidentSourceOwner {
             None => expected,
         };
         // A reused page already has its two-sided editor boundary. For a
-        // first question, keep the same save watch and require an empty suffix.
-        let first_answer_editor = if new_question {
-            super::resident_output::development::first_question_editor(
+        // first heading or question keep its watch and require an empty suffix.
+        let first_editor = if new_prefix {
+            super::resident_output::development::first_page_editor(
                 receipt,
                 target.page(),
                 &expected,
@@ -4448,7 +4479,7 @@ impl ResidentSourceOwner {
             );
             *prefix = Some(SelectedReaderPrefix {
                 reused: reuse_claim,
-                first_answer_editor,
+                first_editor,
                 question: staged_question.map(str::to_owned),
                 typed: expected,
                 output,
@@ -4553,6 +4584,11 @@ impl ResidentSourceOwner {
         let reply = reply.into();
         #[cfg(feature = "installed-resident-output")]
         let failure_notice = matches!(&reply, ResidentReply::FailureNotice { .. });
+        #[cfg(feature = "installed-resident-output")]
+        let writer_draft = match &reply {
+            ResidentReply::Retained { draft, .. } => *draft,
+            _ => None,
+        };
         let (text, retained_root): (_, Option<crate::storage::Uuid>) = match reply {
             ResidentReply::Text(text) => (text, None),
             #[cfg(feature = "installed-resident-output")]
@@ -4564,7 +4600,7 @@ impl ResidentSourceOwner {
                 (ResidentOutputText::Plain(body), Some(root))
             }
             #[cfg(feature = "installed-resident-output")]
-            ResidentReply::Retained { text, root } => {
+            ResidentReply::Retained { text, root, .. } => {
                 ensure!(
                     already_open && !text.is_empty(),
                     "A retained result needs an open page"
@@ -4633,12 +4669,7 @@ impl ResidentSourceOwner {
         };
         let mut verified_binding = None;
         #[cfg(feature = "installed-resident-output")]
-        let editor_available = self.opened_output.as_ref().is_some_and(|page| {
-            self.installed_output_selected()
-                && page.association.receipt().source.evidence_procedure
-                    == super::resident_output::development::UNIFIED_BINDING_PROCEDURE
-                && backend.supports_reader_insertion(&page.placement.runtime)
-        });
+        let editor_available = self.output_editor_available(backend);
         #[cfg(feature = "installed-resident-output")]
         let editor_question = self
             .opened_output
@@ -4647,6 +4678,19 @@ impl ResidentSourceOwner {
             .is_some_and(|shown| shown.editor_question);
         #[cfg(feature = "installed-resident-output")]
         let mut edit = match (&self.opened_output, output) {
+            (Some(page), ResidentOutputText::WriterSourceDraft(_))
+                if editor_available && append =>
+            {
+                let prefix = page
+                    .prefix
+                    .as_ref()
+                    .filter(|p| p.heading_only())
+                    .context("Writer needs the original heading")?;
+                writer_draft
+                    .map(|full| prefix.answer_edit(page.placement.target.page(), full))
+                    .transpose()?
+                    .flatten()
+            }
             (Some(page), ResidentOutputText::ReaderQuestion { .. })
                 if editor_available && append =>
             {
@@ -4697,7 +4741,7 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let using_editor = false;
         #[cfg(feature = "installed-resident-output")]
-        let mut question_needs_editor = false;
+        let mut needs_editor = false;
         let PlacedOutput {
             target,
             runtime,
@@ -4735,10 +4779,19 @@ impl ResidentSourceOwner {
                 if !using_editor
                     && !backend.supports_bound_reader_text(binding.receipt(), output, new_page)?
                 {
-                    if retained_root.is_some() {
-                        return Ok(Outcome::Unavailable);
+                    if retained_root.is_none() {
+                        return Err(super::resident_output::ReaderTextUnavailable.into());
                     }
-                    return Err(super::resident_output::ReaderTextUnavailable.into());
+                    #[cfg(not(feature = "installed-resident-output"))]
+                    return Ok(Outcome::Unavailable);
+                    #[cfg(feature = "installed-resident-output")]
+                    {
+                        // A reopened note must fit beside the actual saved history.
+                        if writer_draft.is_none() || !editor_available || append || new_page {
+                            return Ok(Outcome::Unavailable);
+                        }
+                        needs_editor = true;
+                    }
                 }
             } else if !using_editor && !backend.supports_page_text(output, new_page)? {
                 #[cfg(not(feature = "installed-resident-output"))]
@@ -4749,7 +4802,7 @@ impl ResidentSourceOwner {
                         return Ok(Outcome::Unavailable);
                     }
                     // The reused scene below decides whether direct input fits.
-                    question_needs_editor = true;
+                    needs_editor = true;
                 }
             }
             placement
@@ -4985,13 +5038,22 @@ impl ResidentSourceOwner {
             if showing_question && editor_available {
                 edit =
                     DisplayedReaderPrefix::question_edit(target.page(), &heading, history, output);
+            } else if let Some(full) =
+                writer_draft.filter(|s| editor_available && reader_edit_fits(&heading, s, history))
+            {
+                edit = Some(remarkable_open_sdk::native_adapter::TextInsertion {
+                    page: target.page(),
+                    before: heading.clone(),
+                    text: full.to_owned(),
+                    after: history.to_owned(),
+                });
             }
             StockCursor::AfterHeading(heading.chars().count())
         } else {
             StockCursor::Body
         };
         #[cfg(feature = "installed-resident-output")]
-        if question_needs_editor && edit.is_none() {
+        if needs_editor && edit.is_none() {
             return Ok(Outcome::Unavailable);
         }
         #[cfg(feature = "installed-resident-output")]
@@ -5192,16 +5254,20 @@ impl DevelopmentTargetLease<'_> {
                     }
             });
         let reply = matches!(self.reply_save, ReplySavePhase::Typing)
-            && matches!(self.cursor, StockCursor::AfterOwnedPrefix)
-            && self
-                .owner
-                .opened_output
-                .as_ref()
-                .and_then(|page| page.prefix.as_ref())
-                .is_some_and(|shown| {
-                    shown.question.is_some()
-                        || (insertion.before == shown.typed && insertion.after.is_empty())
-                });
+            && self.owner.opened_output.as_ref().is_some_and(|page| {
+                match (self.cursor, &page.prefix) {
+                    (StockCursor::AfterOwnedPrefix, Some(shown)) => {
+                        shown.question.is_some()
+                            || (insertion.before == shown.typed && insertion.after.is_empty())
+                    }
+                    (StockCursor::AfterHeading(_), None) => {
+                        !page.initial_display
+                            && insertion.before
+                                == format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
+                    }
+                    _ => false,
+                }
+            });
         ensure!(
             !self.selected_target && (question || reply),
             "Local Reader insertion needs a bound question or reply"
@@ -8189,6 +8255,14 @@ pub(crate) mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     impl ResidentRenderer for RecordedFirstAnswer {
+        fn editor_tail_fits(&self, text: &str) -> Option<bool> {
+            // Model the insertion point after the first saved heading. The
+            // unsent edit is saved together with the complete Writer note.
+            let heading = "ReMarkableBuddies\n\n";
+            (self.writer_edit.is_some() && self.scene.borrow().concat() == heading)
+                .then(|| super::reader_edit_fits(heading, text, ""))
+        }
+
         fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
             self.output.render(text, lease)?;
             ensure!(!self.lose_ack, "fixture lost first output acknowledgment");
@@ -8218,6 +8292,12 @@ pub(crate) mod tests {
         ) -> Result<Option<String>> {
             self.render(text, lease)?;
             lease.after_text_release(Ok(()))?;
+            if let Some(edit) = self.writer_edit.filter(|_| text.starts_with("Q: ")) {
+                assert_eq!(self.editor_tail_fits(text), Some(true));
+                assert!(text.chars().count() > 512 && !text.is_ascii());
+                self.scene
+                    .replace(vec![format!("ReMarkableBuddies\n{edit}\n{text}")]);
+            }
             Ok(Some(text.to_owned()))
         }
     }
