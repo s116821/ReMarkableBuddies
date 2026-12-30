@@ -218,35 +218,49 @@ fn local_source_only(words: &[&str], only: usize) -> bool {
     (only.saturating_sub(4)..words.len().min(only + 7)).any(local_source)
 }
 
+fn request_words(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+// A question about offline mode isn't an instruction to work offline.
+// A search in one sentence must never override an opt-out in another.
+fn requests_offline(clause: &str) -> bool {
+    let words = request_words(clause);
+    words.iter().enumerate().any(|(i, word)| {
+        if *word != "offline" {
+            return false;
+        }
+        if words.get(i + 1) != Some(&"mode") {
+            return true;
+        }
+        match &words[..i] {
+            [.., "about" | "explain" | "describe"]
+            | [.., "what" | "how", "is" | "does"]
+            | [.., "search" | "web" | "online", "for"] => false,
+            _ => !matches!(
+                &words[i + 2..],
+                ["instructions" | "documentation" | "guide", ..]
+            ),
+        }
+    })
+}
+
 fn declines_web(request: &str) -> bool {
     let normalized = request.to_ascii_lowercase().replace(['’', '\''], "");
-    let words: Vec<_> = normalized
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words = request_words(&normalized);
+    if words.contains(&"offline")
+        && normalized
+            .split(['.', '!', '?', ';', ':', ',', '\n'])
+            .any(requests_offline)
+    {
+        return true;
+    }
     // A conservative veto for common explicit instructions. A permitted
     // request still leaves the decision to the model, including free-form
     // directions in the current message.
     words.iter().enumerate().any(|(i, word)| match *word {
-        // "How does offline mode work?" asks about a feature. Keep the veto
-        // for "answer offline", "use offline mode" and ambiguous requests.
-        "offline" => {
-            let question = matches!(
-                &words[..i],
-                [.., "about" | "explain" | "describe"] | [.., "what" | "how", "is" | "does"]
-            );
-            // Allow a short modifier such as "the latest reMarkable"
-            // between "search the web for" and the requested material.
-            let lookup = matches!(
-                &words[i + 1..],
-                ["mode", "instructions" | "documentation" | "guide", ..]
-            ) && words[..i]
-                .windows(2)
-                .rev()
-                .take(4)
-                .any(|w| matches!(w, ["web" | "online" | "search", "for"]));
-            !(lookup || question && words.get(i + 1) == Some(&"mode"))
-        }
         "only" => local_source_only(&words, i),
         "web" | "internet" => words.get(i + 1) == Some(&"off"),
         "no" | "not" | "dont" | "without" | "never" | "avoid" | "skip" | "disable" | "off"
@@ -1280,7 +1294,8 @@ mod guarded_tests {
             "Answer offline.",
             "Stay in offline mode, please.",
             "For this answer, please opt for offline mode.",
-            "Search the web for maps. Use offline mode instead.",
+            "Search for maps. Use offline mode. Guide me through the steps.",
+            "Search for maps but stay in offline mode.",
             "Offline mode. Instructions follow.",
             "Use offline mode. Guide me through the steps.",
             "How does offline mode work? Answer offline.",
