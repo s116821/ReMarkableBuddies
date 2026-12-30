@@ -376,7 +376,7 @@ impl Selected {
                 binding,
                 &self.token,
                 generated,
-                &saved.visit,
+                saved,
                 saved
                     .content_revision
                     .as_deref()

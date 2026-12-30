@@ -3,7 +3,9 @@
 use super::*;
 use crate::conversation::{
     selected_reader_output::Pending,
-    selected_reviewed_save::{native_answer_visit, WriterDisplay, INSTALLED_SAVED_DRAFT},
+    selected_reviewed_save::{
+        native_answer_visit, WriterDisplay, INSTALLED_SAVED_DRAFT, REOPENED_READER_DRAFT,
+    },
     SelectedAdmission, SelectedBindingCandidate,
 };
 
@@ -262,6 +264,14 @@ impl StockTypedBaseline {
             };
             let mut saved = live.clone();
             saved.content_revision = Some(hint.completion);
+            // Only a typed Reader visit with a local boundary can cross a
+            // restart. Never promote the raw observation or file-only fallback.
+            if !require_boundary
+                && !matches!(display, Some(WriterDisplay::Draft(_)))
+                && live.evidence_procedure == INSTALLED_SAVED_DRAFT
+            {
+                saved.evidence_procedure = REOPENED_READER_DRAFT.into();
+            }
             if let Some(binding) = reader.reopened_native_display(&saved, order, display)? {
                 let mut page = native_text::read(scene)?;
                 let revision = binding.binding_revision();
@@ -272,6 +282,9 @@ impl StockTypedBaseline {
                     && fingerprint(reader, &saved, revision, root, &page, display)?
                         == hint.fingerprint
                 {
+                    if saved.session == binding.receipt().source.session {
+                        saved.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+                    }
                     let armed = match display {
                         Some(WriterDisplay::Draft(id)) => {
                             Self::saved_selected_writer(saved, revision, root, page, id)?

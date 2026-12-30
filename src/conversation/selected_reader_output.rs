@@ -18,7 +18,7 @@ pub(crate) fn reader_scene_operation(
         settlement::STOCK_REUSED_PREWRITE => {
             crate::writer::stage(user.record_id, "stock-reused-reader-scene")
         }
-        settlement::INSTALLED_REUSED_PREWRITE => {
+        settlement::INSTALLED_REUSED_PREWRITE | settlement::INSTALLED_REOPENED_PREWRITE => {
             crate::writer::stage(user.record_id, "installed-reused-reader-scene")
         }
         _ => first_reader_scene_operation(opening),
@@ -88,7 +88,8 @@ impl SelectedAdmission {
                         user,
                         target.source(),
                     ))?,
-                    settlement::INSTALLED_REUSED_PREWRITE => Ledger::fingerprint(&(
+                    settlement::INSTALLED_REUSED_PREWRITE
+                    | settlement::INSTALLED_REOPENED_PREWRITE => Ledger::fingerprint(&(
                         "selected-installed-reused-reader-scene-v1",
                         root,
                         user,

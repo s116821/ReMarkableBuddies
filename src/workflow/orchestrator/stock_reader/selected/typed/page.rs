@@ -129,7 +129,7 @@ impl<'a> Question<'a> {
             )?
         };
         let proof = prewrite(
-            &scope.binding,
+            scope,
             target.opened,
             baseline
                 .as_deref()
@@ -225,7 +225,7 @@ impl<'a> Question<'a> {
                         &scope.binding,
                         token,
                         generated,
-                        &target.opened.visit,
+                        scope.submitted.visit(),
                         &self.revision,
                         None,
                     ));
@@ -237,12 +237,7 @@ impl<'a> Question<'a> {
         let current = native
             .map(|identity| native_observation(identity, target, &self.revision))
             .transpose()?;
-        let proof = prewrite(
-            &scope.binding,
-            target.opened,
-            &self.revision,
-            current.as_ref(),
-        )?;
+        let proof = prewrite(scope, target.opened, &self.revision, current.as_ref())?;
         ensure!(
             target
                 .notebook
@@ -462,12 +457,7 @@ impl<'a> Question<'a> {
         let target = self.target;
         confirm_stock(target.notebook, target.opened, input)?;
         let current = native_observation(identity, target, &self.revision)?;
-        SelectedFirstOutputTarget::for_reused_native(
-            &scope.binding,
-            target.opened,
-            &self.revision,
-            &current,
-        )
+        prewrite(scope, target.opened, &self.revision, Some(&current))
     }
 
     fn write_confirmed_tail(
@@ -597,7 +587,7 @@ fn arm_notice(
     scope: &SharedStockReader,
     token: &SelectionToken,
     (revision, message): (Uuid, &str),
-    saved: SourceObservation,
+    mut saved: SourceObservation,
     page: native_text::NativeText,
 ) -> Result<Option<StockTypedBaseline>> {
     let current = bound_page(&scope.reader, token, scope.user().conversation, &saved)?;
@@ -605,6 +595,10 @@ fn arm_notice(
         current.binding_revision() == scope.binding.binding_revision(),
         "Conversation binding changed during notice"
     );
+    if saved.session != current.receipt().source.session {
+        saved.evidence_procedure =
+            crate::conversation::selected_reviewed_save::REOPENED_READER_DRAFT.into();
+    }
     let armed = StockTypedBaseline::saved_selected_notice(
         saved,
         current.binding_revision(),
@@ -682,16 +676,20 @@ pub(super) fn pin_writer_output<'a>(
 }
 
 fn prewrite(
-    binding: &SelectedBindingCandidate,
+    scope: &SharedStockReader,
     opened: &Selection,
     revision: &str,
     native: Option<&SourceObservation>,
 ) -> Result<SelectedFirstOutputTarget> {
     match native {
-        Some(observation) => {
-            SelectedFirstOutputTarget::for_reused_native(binding, opened, revision, observation)
-        }
-        None => SelectedFirstOutputTarget::for_reused_stock(binding, opened, revision),
+        Some(observation) => SelectedFirstOutputTarget::for_typed_editor(
+            &scope.binding,
+            opened,
+            revision,
+            observation,
+            &scope.submitted.visit().session,
+        ),
+        None => SelectedFirstOutputTarget::for_reused_stock(&scope.binding, opened, revision),
     }
 }
 

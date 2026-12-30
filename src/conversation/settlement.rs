@@ -48,6 +48,7 @@ pub(crate) const INSTALLED_FIRST_READER_READBACK: &str =
 // transcript while the input line already contains the user's next draft.
 pub(crate) const INSTALLED_FIRST_COMPOSER_READBACK: &str = "installed-first-composer-readback-v1";
 pub(crate) const INSTALLED_REUSED_PREWRITE: &str = "installed-reused-prewrite-v1";
+pub(crate) const INSTALLED_REOPENED_PREWRITE: &str = "installed-reopened-prewrite-v1";
 pub(crate) const INSTALLED_REUSED_READBACK: &str = "installed-reused-exact-readback-v1";
 // Ordinary installed output can share a file save with a subsequent edit.
 // This does not authorize settling a selected first-write transaction.
@@ -59,16 +60,36 @@ pub(crate) const STOCK_SUBMITTED_READBACK: &str = "rm2-3.29-stock-submitted-scen
 pub(crate) const STOCK_REUSED_PREWRITE: &str = "rm2-3.29-stock-reused-prewrite-v1";
 pub(crate) const STOCK_REUSED_READBACK: &str = "rm2-3.29-stock-reused-exact-readback-v1";
 
+// Native editor identity is boot UUID, process ID and process start ticks.
+// Session shape alone never authorizes an edit.
+pub(crate) fn installed_editor_session(session: &str) -> bool {
+    let mut parts = session.split(':');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(boot), Some(pid), Some(ticks), None)
+            if Uuid::parse_str(boot).is_ok_and(|id| !id.is_nil())
+                && pid.parse::<u32>().is_ok_and(|id| id != 0)
+                && ticks.parse::<u64>().is_ok_and(|start| start != 0)
+    )
+}
+
 pub(crate) fn matches_reader_output_source(
     binding: &BindingReceipt,
     source: &SourceObservation,
 ) -> bool {
-    if source.evidence_procedure == INSTALLED_REUSED_PREWRITE {
+    let reopened = source.evidence_procedure == INSTALLED_REOPENED_PREWRITE;
+    if reopened || source.evidence_procedure == INSTALLED_REUSED_PREWRITE {
+        let same_session = source.session == binding.source.session;
+        let valid_session = if reopened {
+            !same_session && installed_editor_session(&source.session)
+        } else {
+            same_session
+        };
         return binding.acquisition.is_inserted()
             && binding.evidence_origin == "installed-native-guarded-v1"
             && source.document == binding.observed_document
             && source.page == binding.observed_page
-            && source.session == binding.source.session
+            && valid_session
             && !source.visit.is_empty()
             && source.capability_revision == binding.source.capability_revision
             && crate::storage::valid_digest(&source.capability_revision)
@@ -121,9 +142,9 @@ pub(super) fn matches_installed_first_readback(
 ) -> bool {
     if matches!(
         source.evidence_procedure.as_str(),
-        INSTALLED_REUSED_PREWRITE | STOCK_REUSED_PREWRITE
+        INSTALLED_REUSED_PREWRITE | INSTALLED_REOPENED_PREWRITE | STOCK_REUSED_PREWRITE
     ) {
-        let procedure_matches = if source.evidence_procedure == INSTALLED_REUSED_PREWRITE {
+        let procedure_matches = if source.evidence_procedure != STOCK_REUSED_PREWRITE {
             saved.evidence_procedure == INSTALLED_REUSED_READBACK
         } else {
             matches!(

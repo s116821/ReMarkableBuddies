@@ -78,10 +78,10 @@ enabled, **Type below · Return to send** can appear beside the title when
 the input is empty and there’s room. Type on the line below the title.
 The hint can disappear as soon as you tap the field or start typing.
 
-**If Return leaves your draft in place**, check its length and punctuation.
-The preview can repeat up to 508 characters of your question on the page.
-Try a shorter message or replace curly quotes with straight ones, then press
-Return again. Buddy keeps the original draft for you to edit.
+**If Return leaves your draft in place**, try shortening the message. The
+editor accepts math symbols and curly quotes. A question can use up to
+4,096 UTF-8 bytes if the exchange fits on the page. The older keyboard
+fallback can echo only 508 characters. Buddy keeps the draft for editing.
 
 **Correct a misreading.** If Buddy reads the divisor as 8, send “I wrote
 24 divided by 6” as a new message. The original exchange stays below it.
