@@ -115,9 +115,7 @@ impl<'a> Question<'a> {
                 keyboard.clone(),
             )?;
             output.cursor = StockCursor::AfterHeading(history_heading_steps(&scope.previous)?);
-            let prefix =
-                unified_stock_reader_text(false, content, |text| output.check_text(text).is_ok());
-            output.check_text(&prefix)?;
+            let prefix = crate::workflow::resident_output::format_question(question);
             (output, prefix, target.revision())
         } else {
             StockWrite::prepare_result(
@@ -155,6 +153,7 @@ impl<'a> Question<'a> {
             output.cursor = cursor;
             token
         } else {
+            output.check_text(&prefix)?;
             let (pin, token) = claim_question(scope, &proof)?;
             confirm_stock(target.notebook, target.opened, input)?;
             output.write(workflow, target, input, &prefix, baseline.as_deref())?;
@@ -268,6 +267,21 @@ impl<'a> Question<'a> {
                         claim_generation(scope, &proof, token, generated)
                     })?;
             (pin, Some(pending), tail)
+        } else if matches!(self.output.cursor, StockCursor::EditorOnly) {
+            ensure!(
+                generated.user == *scope.user(),
+                "Shared Reader answer belongs to another submission"
+            );
+            let tail = format_answer_after_question(
+                crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+            );
+            let edit = self.feedback_edit(scope, &tail)?;
+            let pin = self
+                .output
+                .insert_shared(workflow, target, input, &proof, edit, || {
+                    pin_stock_feedback(&scope.policy, &scope.reader, token)
+                })?;
+            (pin, None, tail)
         } else {
             let claimed = claim_answer(scope, &proof, token, generated, |text| {
                 self.output.supports_text(text)
@@ -356,14 +370,14 @@ impl<'a> Question<'a> {
             self.wait_for_tail(scope, workflow, input, &full, identity)?
         } else {
             let _pin = pin_writer_output(scope, token, draft)?;
-            self.confirm_tail(scope, input, identity)?;
+            let proof = self.confirm_tail(scope, input, identity)?;
             if self.output.check_text(&full).is_err() {
                 let notice =
                     format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE);
-                self.write_confirmed_tail(scope, workflow, input, &notice, identity)?;
+                self.write_confirmed_tail(scope, workflow, input, &notice, identity, &proof)?;
                 return Ok(None);
             }
-            self.write_confirmed_tail(scope, workflow, input, &full, identity)?
+            self.write_confirmed_tail(scope, workflow, input, &full, identity, &proof)?
         };
         Ok(Some(StockTypedBaseline::remember_shared_writer(
             &scope.reader,
@@ -387,13 +401,16 @@ impl<'a> Question<'a> {
         let mut interrupted = None;
         let message = reply.message;
         let result = save_notice(scope, &reply.selection, (revision, message), |tail| {
-            if let Err(error) = self.confirm_tail(scope, input, identity) {
-                // Only this pre-write interruption is eligible. A failed send
-                // or an uncertain editor save can never offer a second edit.
-                interrupted = Some(self.revision);
-                return Err(error);
-            }
-            self.write_confirmed_tail(scope, workflow, input, tail, identity)
+            let proof = match self.confirm_tail(scope, input, identity) {
+                Ok(proof) => proof,
+                Err(error) => {
+                    // Only this pre-write interruption is eligible. A failed send
+                    // or an uncertain editor save can never offer a second edit.
+                    interrupted = Some(self.revision);
+                    return Err(error);
+                }
+            };
+            self.write_confirmed_tail(scope, workflow, input, tail, identity, &proof)
         });
         let Some(scene) = interrupted else {
             return result;
@@ -431,8 +448,8 @@ impl<'a> Question<'a> {
         identity: &RuntimeIdentity,
     ) -> Result<Option<StockTypedBaseline>> {
         save_notice(scope, token, (revision, message), |tail| {
-            self.confirm_tail(scope, input, identity)?;
-            self.write_confirmed_tail(scope, workflow, input, tail, identity)
+            let proof = self.confirm_tail(scope, input, identity)?;
+            self.write_confirmed_tail(scope, workflow, input, tail, identity, &proof)
         })
     }
 
@@ -460,11 +477,29 @@ impl<'a> Question<'a> {
         input: &mut RequestInput,
         tail: &str,
         identity: &RuntimeIdentity,
+        proof: &SelectedFirstOutputTarget,
     ) -> Result<(SourceObservation, native_text::NativeText)> {
         let target = self.target;
-        self.output
-            .write(workflow, target, input, tail, Some(&self.revision))?;
+        if matches!(self.output.cursor, StockCursor::EditorOnly) {
+            let edit = self.feedback_edit(scope, tail)?;
+            // The caller holds the selected feedback or Writer publication pin.
+            self.output
+                .insert_shared(workflow, target, input, proof, edit, || Ok(()))?;
+        } else {
+            self.output
+                .write(workflow, target, input, tail, Some(&self.revision))?;
+        }
         self.wait_for_tail(scope, workflow, input, tail, identity)
+    }
+
+    fn feedback_edit(&self, scope: &SharedStockReader, tail: &str) -> Result<TextInsertion> {
+        editor_insertion(
+            &scope.previous,
+            self.target.opened,
+            &self.prefix,
+            tail.to_owned(),
+        )?
+        .context("Shared feedback does not fit the verified editor boundary")
     }
 
     fn wait_for_tail(

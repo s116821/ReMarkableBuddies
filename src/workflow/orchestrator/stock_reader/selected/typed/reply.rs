@@ -882,6 +882,13 @@ impl SharedStockReader {
             .saved_draft(&saved)?
             .context("Missing next draft")?;
         assert_eq!(draft, "double that");
+        let math = crate::workflow::resident_output::format_question("24 ÷ 6");
+        let (edit, cursor) = page::editor_question(&next.page, opened, &math)?
+            .context("Missing Shared math question")?;
+        assert!(matches!(cursor, StockCursor::EditorOnly));
+        assert_eq!(edit.before, heading);
+        assert_eq!(edit.text, math);
+        assert_eq!(edit.after, format!("{prefix}{tail}"));
         // The next edit must keep the first exchange intact even if a
         // keyboard notice follows and the editor left the caret elsewhere.
         let followup = crate::workflow::resident_output::format_question(&draft);

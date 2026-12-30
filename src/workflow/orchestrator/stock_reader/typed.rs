@@ -144,6 +144,16 @@ impl StockTypedBaseline {
         Some((before, after.to_owned()))
     }
 
+    pub(in crate::workflow) fn editor_question_fits(&self, question: &str) -> bool {
+        self.history_boundary().is_ok_and(|(before, history)| {
+            crate::workflow::resident_source::reader_edit_fits(
+                &before,
+                &format_question(question),
+                &history,
+            )
+        })
+    }
+
     pub(super) fn history_boundary(&self) -> Result<(String, String)> {
         history_heading_steps(&self.page)?;
         let text = self.page.text();
@@ -850,7 +860,7 @@ struct StockTypedPage<'a> {
     state: PageState,
     exchange: Uuid,
     output: Option<StockWrite>,
-    native_answer: Option<(Uuid, TextInsertion)>,
+    native_reply: Option<(Uuid, TextInsertion)>,
     prefix: String,
     readback: TypedReadback,
     question: Option<native_text::NativeText>,
@@ -1053,7 +1063,7 @@ impl<'a> StockTypedPage<'a> {
             state,
             exchange,
             output: None,
-            native_answer: None,
+            native_reply: None,
             prefix: String::new(),
             readback: TypedReadback::None,
             question: None,
@@ -1229,13 +1239,12 @@ impl<'a> StockTypedPage<'a> {
                     self.notebook.scene_path(&selected)?,
                     keyboard.clone(),
                 )?;
-                output.check_text(&insertion.text)?;
                 // The editor confirms text, not the caret. A later keyboard
                 // reply must start after the exact question we verify below.
                 output.cursor = keyboard_after_question(&insertion);
                 output
             }
-            (_, EditAction::PresentAnswer) => {
+            (_, EditAction::PresentAnswer | EditAction::PresentFeedback) => {
                 self.output.take().context("Saved typed question absent")?
             }
             _ => anyhow::bail!("Unexpected native typed edit"),
@@ -1455,7 +1464,12 @@ impl<'a> StockTypedPage<'a> {
 }
 
 pub(super) fn keyboard_after_question(insertion: &TextInsertion) -> StockCursor {
-    StockCursor::AfterHeading(insertion.before.chars().count() + insertion.text.chars().count())
+    // Right-arrow counts cannot reliably position within Unicode text.
+    if insertion.text.is_ascii() && insertion.text.len() <= KEYBOARD_MAX_CHARACTERS {
+        StockCursor::AfterHeading(insertion.before.chars().count() + insertion.text.len())
+    } else {
+        StockCursor::EditorOnly
+    }
 }
 
 pub(super) fn typed_insertion(
@@ -1466,9 +1480,7 @@ pub(super) fn typed_insertion(
     text: String,
 ) -> Option<TextInsertion> {
     let before = format!("{header}\n\n{prefix}");
-    if (prefix.is_empty() && text.chars().count() > KEYBOARD_MAX_CHARACTERS)
-        || !crate::workflow::resident_source::reader_edit_fits(&before, &text, history)
-    {
+    if !crate::workflow::resident_source::reader_edit_fits(&before, &text, history) {
         return None;
     }
     Some(TextInsertion {
@@ -1650,9 +1662,9 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
 
     fn prepare_typed_reply(&mut self, action: EditAction, text: &str) -> bool {
         let tail = format_answer_after_question(text);
-        self.native_answer = match (action, &self.visit) {
+        self.native_reply = match (action, &self.visit) {
             (
-                EditAction::PresentAnswer,
+                EditAction::PresentAnswer | EditAction::PresentFeedback,
                 TypedVisit::Native {
                     edit_target: Some((conversation, page)),
                     ..
@@ -1670,7 +1682,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             }
             _ => None,
         };
-        self.native_answer.is_some()
+        self.native_reply.is_some()
             || self
                 .output
                 .as_ref()
@@ -1685,22 +1697,33 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
     fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
         let mut started = false;
         let native = match (&self.visit, edit.action) {
+            (_, EditAction::PresentAnswer) => self.native_reply.take(),
+            (_, EditAction::PresentFeedback) if self.native_reply.is_some() => {
+                self.native_reply.take()
+            }
+            // A provider failure or saved-answer notice can arrive without
+            // preparing a generated reply. Use its actual, validated delta.
             (
                 TypedVisit::Native {
                     edit_target: Some((conversation, page)),
                     ..
                 },
-                EditAction::PresentUser,
+                EditAction::PresentUser | EditAction::PresentFeedback,
             ) => {
                 let text = match Self::delta(&self.state, self.exchange, edit) {
                     Ok(text) => text,
                     Err(_) => return TypedPageEdit::Immediate(Effect::Refused),
                 };
                 let content = &self.state.content;
-                typed_insertion(*page, &content.header, &content.unrelated, "", text)
-                    .map(|edit| (*conversation, edit))
+                typed_insertion(
+                    *page,
+                    &content.header,
+                    &content.unrelated,
+                    &self.prefix,
+                    text,
+                )
+                .map(|edit| (*conversation, edit))
             }
-            (_, EditAction::PresentAnswer) => self.native_answer.take(),
             _ => None,
         };
         if let Some((conversation, insertion)) = native {

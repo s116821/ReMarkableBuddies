@@ -1249,6 +1249,7 @@ mod guarded_tests {
         }
         for request in [
             "Turn off web search",
+            "don’t look online",
             "Do not look this up",
             "Use only the supplied material",
             "Answer using this page only",
