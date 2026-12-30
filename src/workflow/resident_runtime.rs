@@ -1309,6 +1309,16 @@ pub(super) fn boot_ms() -> Result<u64> {
 #[cfg(test)]
 pub(crate) mod tests;
 
+/// The page creation receipt is durable even if the next read is interrupted.
+#[derive(Debug)]
+pub(crate) struct SelectionAfterInsert;
+
+impl std::fmt::Display for SelectionAfterInsert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("observing selection after insertion")
+    }
+}
+
 impl ResidentRuntime {
     /// Closed journaled insertion dispatcher. A separately admitted output
     /// backend is required by the caller; no general connection closure escapes.

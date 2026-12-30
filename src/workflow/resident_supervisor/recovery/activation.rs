@@ -880,10 +880,10 @@ impl Session {
         health: &mut ServiceHealth,
         input: &mut RequestInput,
         conversation: crate::storage::Uuid,
-        operation: OperationId,
+        operations: (OperationId, Option<OperationId>),
         insertion: remarkable_open_sdk::native_adapter::InsertAfter,
         deadline: Instant,
-    ) -> std::result::Result<Reply, RequestFailure> {
+    ) -> std::result::Result<(Reply, Option<Reply>), RequestFailure> {
         let identity = self.runtime.identity().clone();
         let mut guard = SourceAdmission {
             pending: &self.pending,
@@ -891,9 +891,13 @@ impl Session {
             health,
             input,
         };
-        let result =
-            self.runtime
-                .insert_admitted(conversation, operation, insertion, deadline, &mut guard);
+        let result = self.runtime.insert_and_observe(
+            conversation,
+            operations,
+            insertion,
+            deadline,
+            &mut guard,
+        );
         self.pending
             .exit
             .finish_request(resident_request::finish(&mut self.runtime, result))

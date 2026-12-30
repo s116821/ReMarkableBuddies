@@ -130,6 +130,48 @@ impl ResidentRuntime {
         )?;
         Ok((observed, Some(pixels)))
     }
+    /// The final insertion check also admits the immediate selection read.
+    /// Nothing can borrow the connection or act on the receipt in between.
+    pub(crate) fn insert_and_observe(
+        &mut self,
+        conversation: crate::storage::Uuid,
+        (operation, observe): (OperationId, Option<OperationId>),
+        insertion: remarkable_open_sdk::native_adapter::InsertAfter,
+        end: Instant,
+        admission: &mut dyn ReadOnlyAdmission,
+    ) -> Result<(Reply, Option<Reply>)> {
+        ensure!(
+            observe != Some(operation),
+            "insertion and read IDs must differ"
+        );
+        let receipt = {
+            let _timing = crate::measurement::Span::new("resident.insert_after");
+            self.insert_admitted(
+                conversation,
+                operation,
+                insertion,
+                end.min(Instant::now() + Duration::from_secs(30)),
+                admission,
+            )?
+        };
+        // The journal validates the document, target and entire resulting
+        // order against the original request before returning this receipt.
+        let (Some(read), Reply::InsertionObserved { .. }) = (observe, &receipt) else {
+            return Ok((receipt, None));
+        };
+        let _timing = crate::measurement::Span::new("resident.selection_after_insert");
+        let selected = self
+            .dispatch_read_only(
+                read,
+                ReadOnlyRequest::Observe,
+                end.min(Instant::now() + Duration::from_secs(10)),
+                admission,
+                false,
+            )
+            .context(SelectionAfterInsert)?;
+        Ok((receipt, Some(selected)))
+    }
+
     /// Development capture has a separate bounded reconnect. Charge the actual
     /// request its own ten seconds only after fresh pre-dispatch admission, still
     /// capped by the caller's original setup/overall deadline.

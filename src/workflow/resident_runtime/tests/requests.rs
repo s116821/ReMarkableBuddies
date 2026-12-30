@@ -526,8 +526,11 @@ impl ReadOnlyAdmission for ReadOnlyProbe {
         }
         Ok(())
     }
-    fn before_api(&mut self, _: Instant) -> Result<()> {
+    fn before_api(&mut self, deadline: Instant) -> Result<()> {
         self.prepared = true;
+        if self.fail == "interrupt-selection" {
+            return request::input_checkpoint(deadline, &mut || Ok(InputProgress::Canceled));
+        }
         if self.fail == "entry-expiry" {
             return Err(crate::workflow::resident_request::DeadlineExpired(
                 "entry retention expired",
@@ -547,6 +550,93 @@ impl ReadOnlyAdmission for ReadOnlyProbe {
     ) -> Result<()> {
         self.closing.push((invoked, result.is_ok()));
         Ok(())
+    }
+}
+
+#[test]
+fn immediate_selection_keeps_the_insertion_receipt_and_checks_the_reply() {
+    for fault in ["none", "interrupt-selection", "reply-policy", "refused"] {
+        let fixture = Fixture::new();
+        let page = PageKey {
+            document: nonce(),
+            page: nonce(),
+        };
+        fixture.declare_source(
+            StoreUuid::from_bytes(*page.document.as_bytes()),
+            StoreUuid::from_bytes(*page.page.as_bytes()),
+        );
+        let mode = if fault == "refused" {
+            "reconnect-source-handoff-current-rejected"
+        } else {
+            "reconnect-source-handoff-writer-insert"
+        };
+        let mut runtime = fixture.start(mode, Duration::from_secs(5)).unwrap();
+        let mut guard = ReadOnlyProbe {
+            boundaries: 0,
+            pulses: 0,
+            inflate: 1,
+            fail: fault,
+            prepared: false,
+            received: false,
+            closing: vec![],
+        };
+        let effect = OperationId(nonce());
+        let target = nonce();
+        let result = runtime.insert_and_observe(
+            StoreUuid::new_v4(),
+            (effect, Some(OperationId(nonce()))),
+            InsertAfter {
+                source: ReaderFacts::new(page, vec![page.page]).unwrap(),
+                target,
+            },
+            end(),
+            &mut guard,
+        );
+        let journal = resident_client::attempts(&runtime.store).unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].request.frame().operation, effect);
+        if fault == "refused" {
+            assert!(matches!(result.unwrap(), (Reply::Rejected(_), None)));
+            assert!(!guard.prepared);
+            assert_eq!(guard.boundaries, 4);
+        } else {
+            let selected = PageKey {
+                document: page.document,
+                page: target,
+            };
+            let order = vec![page.page, target];
+            assert_eq!(
+                journal[0].reply,
+                Some(Reply::InsertionObserved {
+                    target: selected,
+                    after_order: order.clone(),
+                })
+            );
+            if fault == "none" {
+                assert_eq!(
+                    result.unwrap().1,
+                    Some(Reply::Observed(ReaderFacts::new(selected, order).unwrap()))
+                );
+            } else {
+                let failure = request::finish(&mut runtime, result).unwrap_err();
+                assert!(failure.error.is::<SelectionAfterInsert>());
+                assert_eq!(
+                    failure.kind,
+                    if fault == "interrupt-selection" {
+                        FailureKind::Canceled
+                    } else {
+                        FailureKind::Integrity
+                    }
+                );
+            }
+            // Both checks on each side of the effect stay. Only a completed
+            // Observe has its own closing check.
+            assert_eq!(
+                guard.boundaries,
+                if fault == "interrupt-selection" { 4 } else { 5 }
+            );
+        }
+        assert!(runtime.shutdown(end()).reaped);
     }
 }
 #[test]
