@@ -1188,8 +1188,12 @@ impl Pending {
         health: &mut ServiceHealth,
     ) -> Result<(GroupObservation, Option<GroupObservation>)> {
         self.exit.check(health)?;
-        for artifact in &self.installation.artifacts {
-            artifact.current()?;
+        if identity.is_some() {
+            live_pins_current(&self.installation.artifacts)?;
+        } else {
+            for artifact in &self.installation.artifacts {
+                artifact.current()?;
+            }
         }
         self.lease.current()?;
         let owner = self.lease.record().group();
