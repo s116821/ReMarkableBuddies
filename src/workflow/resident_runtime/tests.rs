@@ -288,6 +288,7 @@ fn real_child_consumes_exact_admission_connects_once_and_is_reaped() {
     let reply = runtime
         .with_connection_checks(
             deadline,
+            false,
             &mut |step| {
                 steps.push(step);
                 Ok(())

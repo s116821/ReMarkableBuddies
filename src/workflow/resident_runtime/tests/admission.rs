@@ -94,7 +94,11 @@ impl ReadOnlyAdmission for Admission {
 fn editor_exchange_refuses_changed_session_without_replaying_the_action() {
     let fixture = Fixture::new();
     let mut runtime = fixture.start("ready", Duration::from_secs(5)).unwrap();
-    for fail_at in [1, 2] {
+    // A refused reconnect must leave the original socket for the next edit.
+    // That edit has three checks here: before, one progress call, and after.
+    for (reconnect, fail_at, expected_actions) in
+        [(true, 1, 0), (false, 1, 0), (false, 2, 1), (false, 3, 1)]
+    {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut admission = Admission {
             polls: 1,
@@ -105,6 +109,7 @@ fn editor_exchange_refuses_changed_session_without_replaying_the_action() {
         let mut actions = 0;
         let result = runtime.with_connection_checks(
             deadline,
+            reconnect,
             &mut |step| {
                 ensure!(
                     matches!(step, ConnectionCheck::Session),
@@ -115,14 +120,14 @@ fn editor_exchange_refuses_changed_session_without_replaying_the_action() {
                 Ok(())
             },
             ConnectionCheck::Session,
-            |_, _| {
+            |_, progress| {
                 actions += 1;
-                Ok(())
+                progress()
             },
         );
         assert_eq!(result.unwrap_err().to_string(), "editor session changed");
         assert_eq!(admission.commands, 2 * fail_at);
-        assert_eq!(actions, fail_at - 1);
+        assert_eq!(actions, expected_actions);
     }
     let report = runtime.shutdown(Instant::now() + Duration::from_secs(1));
     assert!(report.reaped && report.error.is_none(), "{report:?}");

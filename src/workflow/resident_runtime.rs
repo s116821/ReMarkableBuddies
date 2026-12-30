@@ -458,6 +458,7 @@ impl ResidentRuntime {
     ) -> Result<T> {
         self.with_connection_checks(
             deadline,
+            false,
             &mut |_| progress(),
             ConnectionCheck::Session,
             action,
@@ -467,10 +468,17 @@ impl ResidentRuntime {
     pub(super) fn with_connection_checks<T>(
         &mut self,
         deadline: Instant,
+        reconnect: bool,
         progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
         during: ConnectionCheck,
         action: impl FnOnce(&mut ResidentConnection, &mut dyn FnMut() -> Result<()>) -> Result<T>,
     ) -> Result<T> {
+        // Reconnecting retires the current socket. On an existing connection
+        // the broker (if present) and the action already check before use.
+        if reconnect {
+            progress(ConnectionCheck::Session)?;
+            self.reconnect_with_checks(deadline, progress)?;
+        }
         self.observe_companion(deadline, progress)?;
         let Self {
             child,
