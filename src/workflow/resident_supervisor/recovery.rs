@@ -10,7 +10,7 @@ use serde::Deserialize;
 use service::vendor::CompanionIdentity;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::CString,
     fs::{self, File, Metadata},
     io::{Read, Seek},
@@ -342,9 +342,12 @@ impl Pinned {
         })
     }
     pub(super) fn current(&self) -> Result<()> {
+        self.current_with(trusted_file)
+    }
+    fn current_with(&self, reopen: impl FnOnce(&Path) -> Result<File>) -> Result<()> {
         ensure!(
             metadata_equal(&self.metadata, &self.file.metadata()?)
-                && metadata_equal(&self.metadata, &trusted_file(&self.path)?.metadata()?),
+                && metadata_equal(&self.metadata, &reopen(&self.path)?.metadata()?),
             "recovery artifact changed"
         );
         Ok(())
@@ -374,16 +377,75 @@ impl Pinned {
     }
 }
 
+fn trusted_directory(directory: &File) -> Result<super::Identity> {
+    let meta = directory.metadata()?;
+    ensure!(
+        meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o22 == 0,
+        "untrusted recovery artifact parent"
+    );
+    Ok(super::Identity::of(&meta))
+}
+
+// Each live pulse opens its own directory tree. A retained handle alone cannot
+// tell us whether the name still denotes that directory after checking a sibling.
+#[derive(Default)]
+struct PulseParents<'a>(BTreeMap<&'a Path, (File, super::Identity)>);
+
+impl<'a> PulseParents<'a> {
+    fn open(pins: &'a [Pinned]) -> Result<Self> {
+        let mut paths = BTreeSet::new();
+        for pin in pins {
+            validate_absolute(&pin.path)?;
+            paths.extend(pin.path.ancestors().skip(1));
+        }
+        let mut parents = Self::default();
+        // Path ordering places each prefix before its descendants.
+        for path in paths {
+            let directory = parents.reopen(path, true)?;
+            let identity = trusted_directory(&directory)?;
+            parents.0.insert(path, (directory, identity));
+        }
+        Ok(parents)
+    }
+
+    fn reopen(&self, path: &Path, directory: bool) -> Result<File> {
+        if path == Path::new("/") && directory {
+            return Ok(File::open("/")?);
+        }
+        let parent = path.parent().context("missing artifact parent")?;
+        let (handle, _) = self.0.get(parent).context("unknown artifact parent")?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid artifact name")?;
+        Ok(open_at(handle, name, directory, false)?)
+    }
+
+    fn confirm(&self) -> Result<()> {
+        for (path, (_, original)) in self.0.iter().rev() {
+            ensure!(
+                trusted_directory(&self.reopen(path, true)?)? == *original,
+                "recovery artifact parent changed"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn live_pins_current(pins: &[Pinned]) -> Result<()> {
+    let parents = PulseParents::open(pins)?;
+    for pin in pins {
+        pin.current_with(|path| parents.reopen(path, false))?;
+    }
+    parents.confirm()
+}
+
 pub(super) fn trusted_file(path: &Path) -> Result<File> {
     validate_absolute(path)?;
     let mut directory = File::open("/")?;
     let components: Vec<_> = path.components().skip(1).collect();
     for (index, component) in components.iter().enumerate() {
-        let meta = directory.metadata()?;
-        ensure!(
-            meta.uid() == 0 && meta.mode() & 0o22 == 0,
-            "untrusted recovery artifact parent"
-        );
+        trusted_directory(&directory)?;
         let Component::Normal(name) = component else {
             bail!("invalid artifact path")
         };
