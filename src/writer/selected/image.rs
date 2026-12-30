@@ -522,7 +522,8 @@ fn run_input<E: LLMEngine>(
     );
     if let Some(memory) = memory {
         memory.require_selected_writer(writer)?;
-        ensure!(fields.request.len() <= 2048, "Writer memory query bound");
+        let limit = crate::memory::query_limit(!matches!(origin, Origin::Standard(_)));
+        ensure!(fields.request.len() <= limit, "Writer memory query bound");
     }
     let _owner = Owner::acquire(writer.writer_store()).context("selected Writer busy")?;
     let check = || preferences.notebook_progress(writer, &selection.accepted);
@@ -593,7 +594,14 @@ fn run_input<E: LLMEngine>(
         .map(|provider| {
             let mut query = crate::memory::Query::new(fields.request.clone(), now());
             query.document = Some(document_id);
-            let view = provider.query_selected_notebook(&query, 2)?;
+            let view = match &origin {
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                Origin::Editor { .. } => provider.query_selected_composer(
+                    &query,
+                    crate::memory::selected::notebook_budget(2)?,
+                )?,
+                Origin::Standard(_) => provider.query_selected_notebook(&query, 2)?,
+            };
             ensure!(
                 view.selected(),
                 "selected Writer image requires sealed memory"

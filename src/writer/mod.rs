@@ -1226,7 +1226,13 @@ fn run_owned_source<E: LLMEngine>(
             ledger.regional_source_proof(region, &mut progress)?;
         }
         let context = if let Some(provider) = memory {
-            match subject_memory::context(provider, &text, source.document.document, now()) {
+            match subject_memory::context(
+                provider,
+                &text,
+                source.document.document,
+                now(),
+                matches!(accepted, WriterUser::Composer(_)),
+            ) {
                 Ok(context) => context,
                 Err(failure) => {
                     memory_failure = Some(failure);
