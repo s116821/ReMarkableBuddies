@@ -4531,7 +4531,7 @@ impl ResidentSourceOwner {
                     let armed = StockTypedBaseline::remember_shared_writer(
                         reader,
                         observation,
-                        binding.binding_revision(),
+                        binding,
                         draft.root.revision_id,
                         page,
                         draft.turn.revision_id,

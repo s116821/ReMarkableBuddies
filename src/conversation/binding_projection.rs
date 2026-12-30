@@ -95,13 +95,12 @@ impl SelectedAdmission {
     ) -> Result<Option<SelectedBindingCandidate>> {
         use super::selected_reviewed_save::{
             matches_latest_native_answer, native_answer_visit, reviewed_draft, WriterDisplay,
-            INSTALLED_SAVED_DRAFT, REOPENED_READER_DRAFT,
+            INSTALLED_SAVED_DRAFT,
         };
 
         Ledger::validate_observation(live)?;
-        let verified_reader = live.evidence_procedure == REOPENED_READER_DRAFT
-            && !matches!(display, Some(WriterDisplay::Draft(_)));
-        if (!verified_reader && live.evidence_procedure != INSTALLED_SAVED_DRAFT)
+        let reopened = WriterDisplay::reopened_procedure(display);
+        if (live.evidence_procedure != reopened && live.evidence_procedure != INSTALLED_SAVED_DRAFT)
             || !live
                 .content_revision
                 .as_deref()

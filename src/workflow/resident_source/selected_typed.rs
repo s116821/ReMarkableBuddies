@@ -36,6 +36,27 @@ impl SelectedFirstOutputTarget {
         )
     }
 
+    // New input owns this visit. A binding from an earlier session still
+    // identifies the page, but cannot stand in for the current Submit.
+    pub(crate) fn for_editor_submit<const SAVE: bool>(
+        binding: &SelectedBindingCandidate,
+        opened: &Selection,
+        revision: &str,
+        native: &SourceObservation,
+        submitted: &crate::conversation::selected_reviewed_save::SelectedSubmission<SAVE>,
+    ) -> Result<Self> {
+        let visit = submitted.visit();
+        ensure!(
+            submitted.binding().revision_id == binding.binding_revision()
+                && submitted.user().conversation == binding.receipt().conversation
+                && visit.document == native.document
+                && visit.page == native.page
+                && visit.visit == native.visit,
+            "Selected editor differs from the submitted visit"
+        );
+        Self::for_typed_editor(binding, opened, revision, native, &visit.session)
+    }
+
     pub(in crate::workflow) fn for_typed_editor(
         binding: &SelectedBindingCandidate,
         opened: &Selection,

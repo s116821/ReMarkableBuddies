@@ -377,7 +377,7 @@ impl<'a> Question<'a> {
         Ok(Some(StockTypedBaseline::remember_shared_writer(
             &scope.reader,
             saved,
-            scope.binding.binding_revision(),
+            &scope.binding,
             draft.root.revision_id,
             page,
             draft.turn.revision_id,
@@ -682,12 +682,12 @@ fn prewrite(
     native: Option<&SourceObservation>,
 ) -> Result<SelectedFirstOutputTarget> {
     match native {
-        Some(observation) => SelectedFirstOutputTarget::for_typed_editor(
+        Some(observation) => SelectedFirstOutputTarget::for_editor_submit(
             &scope.binding,
             opened,
             revision,
             observation,
-            &scope.submitted.visit().session,
+            &scope.submitted,
         ),
         None => SelectedFirstOutputTarget::for_reused_stock(&scope.binding, opened, revision),
     }

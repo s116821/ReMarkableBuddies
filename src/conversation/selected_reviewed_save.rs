@@ -30,7 +30,10 @@ impl ReviewedDraft {
                 .text
                 .as_deref()
                 .is_some_and(crate::writer::is_reviewed_save_command)
-            && observation.evidence_procedure == INSTALLED_SAVED_DRAFT;
+            && matches!(
+                observation.evidence_procedure.as_str(),
+                INSTALLED_SAVED_DRAFT | REOPENED_WRITER_DRAFT
+            );
         self.turn.revision_id == revision
             && self.request.is_some()
             && (last == &self.written || after_save)
@@ -761,6 +764,13 @@ pub(crate) enum WriterDisplay {
 }
 
 impl WriterDisplay {
+    pub(crate) fn reopened_procedure(display: Option<Self>) -> &'static str {
+        match display {
+            Some(Self::Draft(_)) => REOPENED_WRITER_DRAFT,
+            _ => REOPENED_READER_DRAFT,
+        }
+    }
+
     pub(crate) fn draft(self) -> Option<Uuid> {
         match self {
             Self::Draft(revision) => Some(revision),
@@ -1101,21 +1111,29 @@ fn commit<const SAVE: bool>(
         "selected composer submission identity or text differs"
     );
     let matching_procedure = if native {
-        // Only a new Reader turn can cross the editor that created this page.
-        // A live successor is pinned to its pending question above. An immediate
-        // follow-up must match the exact completed readback below.
-        let reader = !SAVE
-            && matches!(
+        // Only a verified full note can reopen Writer. A Reader answer or
+        // notice cannot supply a reviewed draft, even with the right revision.
+        let matches_display = match observation.evidence_procedure.as_str() {
+            REOPENED_WRITER_DRAFT => matches!(
                 submission,
-                Submission::Native
-                    | Submission::NativeBlank
-                    | Submission::DisplayedWriter(WriterDisplay::Notice(_))
-            );
+                Submission::DisplayedWriter(WriterDisplay::Draft(_))
+            ),
+            REOPENED_READER_DRAFT => {
+                !SAVE
+                    && matches!(
+                        submission,
+                        Submission::Native
+                            | Submission::NativeBlank
+                            | Submission::DisplayedWriter(WriterDisplay::Notice(_))
+                    )
+            }
+            _ => true,
+        };
         let continuing = matches!(submission, Submission::NativeSuccessor(_))
-            || (reader
+            || (!SAVE
                 && matches!(submission, Submission::Native)
                 && observation.evidence_procedure == settlement::INSTALLED_REUSED_READBACK);
-        (reader || observation.evidence_procedure != REOPENED_READER_DRAFT)
+        matches_display
             && (native_answer_visit(receipt, observation)
                 || (continuing
                     && receipt.evidence_origin == "installed-native-guarded-v1"
@@ -1506,6 +1524,7 @@ pub(crate) const INSTALLED_SAVED_DRAFT: &str = "installed-saved-draft-v1";
 // Transient only. The editor may carry this observation out of the cache
 // lookup only after it verifies the original transcript and local revisions.
 pub(crate) const REOPENED_READER_DRAFT: &str = "installed-reopened-reader-draft-v1";
+pub(crate) const REOPENED_WRITER_DRAFT: &str = "installed-reopened-writer-draft-v1";
 
 pub(crate) fn native_answer_visit(
     binding: &BindingReceipt,
@@ -1514,8 +1533,10 @@ pub(crate) fn native_answer_visit(
     binding.evidence_origin == "installed-native-guarded-v1"
         && observation.capability_revision == binding.source.capability_revision
         && (observation.session == binding.source.session
-            || (observation.evidence_procedure == REOPENED_READER_DRAFT
-                && settlement::installed_editor_session(&observation.session)))
+            || (matches!(
+                observation.evidence_procedure.as_str(),
+                REOPENED_READER_DRAFT | REOPENED_WRITER_DRAFT
+            ) && settlement::installed_editor_session(&observation.session)))
         && (matches!(
             observation.evidence_procedure.as_str(),
             settlement::INSTALLED_FIRST_READER_READBACK
@@ -1523,7 +1544,7 @@ pub(crate) fn native_answer_visit(
                 | settlement::INSTALLED_REUSED_READBACK
         ) || (matches!(
             observation.evidence_procedure.as_str(),
-            INSTALLED_SAVED_DRAFT | REOPENED_READER_DRAFT
+            INSTALLED_SAVED_DRAFT | REOPENED_READER_DRAFT | REOPENED_WRITER_DRAFT
         ) && binding.acquisition.is_inserted()
             && observation.order_revision.is_none()))
 }

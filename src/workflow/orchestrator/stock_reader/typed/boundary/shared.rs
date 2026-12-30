@@ -4,7 +4,7 @@ use super::*;
 use crate::conversation::{
     selected_reader_output::Pending,
     selected_reviewed_save::{
-        native_answer_visit, WriterDisplay, INSTALLED_SAVED_DRAFT, REOPENED_READER_DRAFT,
+        native_answer_visit, WriterDisplay, INSTALLED_SAVED_DRAFT, REOPENED_WRITER_DRAFT,
     },
     SelectedAdmission, SelectedBindingCandidate,
 };
@@ -123,12 +123,18 @@ impl Pending {
 impl StockTypedBaseline {
     pub(in crate::workflow) fn remember_shared_writer(
         reader: &SelectedAdmission,
-        saved: SourceObservation,
-        binding: Uuid,
+        mut saved: SourceObservation,
+        binding: &SelectedBindingCandidate,
         root: Uuid,
         page: native_text::NativeText,
         draft: Uuid,
     ) -> Result<Self> {
+        // A revision or Save receipt can be the next confirmed edit in
+        // the new session. Keep its input attached to the full Writer note.
+        if saved.session != binding.receipt().source.session {
+            saved.evidence_procedure = REOPENED_WRITER_DRAFT.into();
+        }
+        let binding = binding.binding_revision();
         let armed = Self::saved_selected_writer(saved, binding, root, page, draft)?;
         reader.remember_shared_input(
             armed.observation(),
@@ -264,13 +270,10 @@ impl StockTypedBaseline {
             };
             let mut saved = live.clone();
             saved.content_revision = Some(hint.completion);
-            // Only a typed Reader visit with a local boundary can cross a
-            // restart. Never promote the raw observation or file-only fallback.
-            if !require_boundary
-                && !matches!(display, Some(WriterDisplay::Draft(_)))
-                && live.evidence_procedure == INSTALLED_SAVED_DRAFT
-            {
-                saved.evidence_procedure = REOPENED_READER_DRAFT.into();
+            // Only a typed visit with a local boundary can cross a restart.
+            // Never promote the raw observation or file-only fallback.
+            if !require_boundary && live.evidence_procedure == INSTALLED_SAVED_DRAFT {
+                saved.evidence_procedure = WriterDisplay::reopened_procedure(display).into();
             }
             if let Some(binding) = reader.reopened_native_display(&saved, order, display)? {
                 let mut page = native_text::read(scene)?;

@@ -46,7 +46,13 @@ impl SharedEditor<'_> {
         // The clear must leave precisely the history that was armed, on
         // the same conversation page immediately after the original source.
         confirm_stock(self.notebook, &opened, input)?;
-        SelectedFirstOutputTarget::for_reused_native(&binding, &opened, &digest(&scene), &cleared)?;
+        SelectedFirstOutputTarget::for_editor_submit(
+            &binding,
+            &opened,
+            &digest(&scene),
+            &cleared,
+            &submitted,
+        )?;
         let target = StockOutputTarget {
             notebook: self.notebook,
             opened: &opened,
@@ -101,7 +107,7 @@ impl SharedEditor<'_> {
             StockTypedBaseline::remember_shared_writer(
                 &reader,
                 saved,
-                next.binding_revision(),
+                &next,
                 next.root_revision(),
                 page,
                 revision,
