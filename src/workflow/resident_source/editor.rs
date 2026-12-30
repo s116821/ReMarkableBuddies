@@ -895,7 +895,7 @@ impl ResidentSourceOwner {
         // generated turn and its original capture. No Save permission.
         let armed = StockTypedBaseline::remember_shared_question(
             reader,
-            saved,
+            saved.clone(),
             &page.binding,
             scene,
             generated,
