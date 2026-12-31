@@ -219,8 +219,8 @@ impl Geometry {
                 }
             }
             crossings.sort_unstable();
-            for pair in crossings.chunks_exact(2) {
-                row[pair[0].0..pair[1].1].fill(true);
+            for [left, right] in crossings.as_chunks::<2>().0 {
+                row[left.0..right.1].fill(true);
             }
         }
     }
