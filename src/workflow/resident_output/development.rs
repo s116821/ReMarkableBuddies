@@ -2721,39 +2721,37 @@ impl ResidentRenderer for Renderer {
         let prepare = !matches!(cursor, StockCursor::AfterOwnedPrefix);
         #[cfg(not(feature = "installed-resident-output"))]
         let prepare = true;
-        if prepare {
-            lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
+        let prepare = prepare.then_some(|pulse: &mut dyn FnMut() -> Result<()>| {
+            pulse()?;
+            self.pin.current()?;
+            #[cfg(feature = "installed-resident-output")]
+            if let StockCursor::AfterHeading(steps) = cursor {
+                return self
+                    .keyboard
+                    .try_borrow_mut()?
+                    .move_after_stock_heading(steps, pulse);
+            }
+            if let Some(scene) = &self.first_notebook {
+                let current = NativeOutputBackend::blank_notebook_revision(
+                    Path::new(NATIVE_ROOT),
+                    &scene.target,
+                    (0, 0),
+                    true,
+                )?;
+                ensure!(
+                    scene.revision == UNWRITTEN_SCENE || current == scene.revision,
+                    "first notebook scene changed before typing"
+                );
                 pulse()?;
-                self.pin.current()?;
-                #[cfg(feature = "installed-resident-output")]
-                if let StockCursor::AfterHeading(steps) = cursor {
-                    return self
-                        .keyboard
-                        .try_borrow_mut()?
-                        .move_after_stock_heading(steps, pulse);
-                }
-                if let Some(scene) = &self.first_notebook {
-                    let current = NativeOutputBackend::blank_notebook_revision(
-                        Path::new(NATIVE_ROOT),
-                        &scene.target,
-                        (0, 0),
-                        true,
-                    )?;
-                    ensure!(
-                        scene.revision == UNWRITTEN_SCENE || current == scene.revision,
-                        "first notebook scene changed before typing"
-                    );
-                    pulse()?;
-                }
-                let primary = self.keyboard.borrow_mut().key_cmd_body();
-                let release = self.keyboard.borrow_mut().release_all();
-                primary?;
-                release?;
-                pulse()
-            })?;
-        }
+            }
+            let primary = self.keyboard.borrow_mut().key_cmd_body();
+            let release = self.keyboard.borrow_mut().release_all();
+            primary?;
+            release?;
+            pulse()
+        });
         let mut released = false;
-        let closing = lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
+        let closing = lease.keyboard_input(prepare, |pulse: &mut dyn FnMut() -> Result<()>| {
             let installed = matches!(self.pin.as_ref(), OutputPin::Installed(_));
             let result = (|| -> Result<()> {
                 for (ch, start) in text_characters_with_start(&text, installed) {

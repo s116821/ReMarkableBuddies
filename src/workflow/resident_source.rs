@@ -4482,6 +4482,7 @@ impl ResidentSourceOwner {
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
             selected_target: true,
+            opening_heading: false,
             cursor: StockCursor::Body,
             reply_save: if blank_heading || first_answer {
                 ReplySavePhase::Typing
@@ -5166,6 +5167,8 @@ impl ResidentSourceOwner {
             Ok(())
         };
         let mut lease = DevelopmentTargetLease {
+            #[cfg(feature = "installed-resident-output")]
+            opening_heading: showing_title && initial_display && self.installed_output_selected(),
             owner: self,
             health,
             target,
@@ -5310,6 +5313,8 @@ pub struct DevelopmentTargetLease<'a> {
     before_input: Option<&'a mut dyn FnMut() -> Result<()>>,
     observe_after_first_claim: bool,
     selected_target: bool,
+    #[cfg(feature = "installed-resident-output")]
+    opening_heading: bool,
     #[cfg(feature = "installed-resident-output")]
     pub(in crate::workflow) cursor: StockCursor,
     reply_save: ReplySavePhase,
@@ -5477,6 +5482,30 @@ impl DevelopmentTargetLease<'_> {
             }
         }
         Ok(())
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(in crate::workflow) fn keyboard_input(
+        &mut self,
+        prepare: Option<impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>>,
+        enter: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(prepare) = prepare {
+            // On a verified blank Local page the body shortcut and fixed title
+            // are one input sequence. No caret movement through existing text.
+            #[cfg(feature = "installed-resident-output")]
+            if self.opening_heading {
+                return self.step(|pulse| {
+                    prepare(pulse)?;
+                    enter(pulse)
+                });
+            }
+            self.step(prepare)?;
+        }
+        self.step(enter)
     }
 
     /// At most512 semantic lower effects in ONE original90s operation; a failed
@@ -7830,7 +7859,13 @@ pub(crate) mod tests {
     #[cfg(feature = "installed-resident-output")]
     impl ResidentRenderer for RecordedOutput {
         fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
-            lease.step(|pulse| {
+            // Model the body shortcut as well as the characters for the
+            // first Local title, including a partial title on input failure.
+            let prepare = (!lease.selected_target
+                && lease.owner.opened_page_is_new()
+                && matches!(text, "ReMarkableBuddies\n\n" | "ReMarkable"))
+            .then_some(|pulse: &mut dyn FnMut() -> Result<()>| pulse());
+            lease.keyboard_input(prepare, |pulse| {
                 pulse()?;
                 self.text.borrow_mut().push(text.to_owned());
                 if let Some(pages) = &self.pages {
