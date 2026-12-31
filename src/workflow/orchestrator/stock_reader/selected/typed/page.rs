@@ -5,8 +5,8 @@ use crate::workflow::orchestrator::stock_reader::typed::{
 };
 use crate::{
     conversation::{
-        selected_reader_output::reader_scene_operation, SelectedDomainProjection,
-        SelectedReaderAcknowledgment, SelectedWriterAcknowledgment,
+        selected_reader_output::reader_scene_operation, selected_reviewed_save::WriterDisplay,
+        SelectedDomainProjection, SelectedReaderAcknowledgment, SelectedWriterAcknowledgment,
     },
     storage::selection::SelectedEffectPin,
     workflow::resident_source::SelectedFirstOutputTarget,
@@ -365,7 +365,9 @@ impl<'a> Question<'a> {
     ) -> Result<Option<StockTypedBaseline>> {
         let editor = crate::workflow::resident_source::editor::matches_preview(identity)
             .then_some((&scope.previous, self.target.opened, self.prefix.as_str()));
-        let (full, edit) = writer_tail(draft, about, editor)?;
+        let (tail, edit, display) = writer_tail(draft, about, editor, |text| {
+            self.output.check_text(text).is_ok()
+        })?;
         let (saved, page) = if let Some(edit) = edit {
             let proof = self.confirm_tail(scope, input, identity)?;
             let _pin =
@@ -373,25 +375,19 @@ impl<'a> Question<'a> {
                     .insert_shared(workflow, self.target, input, &proof, edit, || {
                         pin_writer_output(scope, token, draft)
                     })?;
-            self.wait_for_tail(scope, workflow, input, &full, identity)?
+            self.wait_for_tail(scope, workflow, input, &tail, identity)?
         } else {
             let _pin = pin_writer_output(scope, token, draft)?;
             let proof = self.confirm_tail(scope, input, identity)?;
-            if self.output.check_text(&full).is_err() {
-                let notice =
-                    format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE);
-                self.write_confirmed_tail(scope, workflow, input, &notice, identity, &proof)?;
-                return Ok(None);
-            }
-            self.write_confirmed_tail(scope, workflow, input, &full, identity, &proof)?
+            self.write_confirmed_tail(scope, workflow, input, &tail, identity, &proof)?
         };
-        Ok(Some(StockTypedBaseline::remember_shared_writer(
+        Ok(Some(StockTypedBaseline::remember_shared_writer_result(
             &scope.reader,
             saved,
             &scope.binding,
             draft.root.revision_id,
             page,
-            draft.turn.revision_id,
+            display,
         )?))
     }
 
@@ -771,20 +767,30 @@ pub(super) fn writer_tail(
     draft: &SelectedWriterAcknowledgment,
     about: Option<&str>,
     editor: Option<(&native_text::NativeText, &Selection, &str)>,
-) -> Result<(String, Option<TextInsertion>)> {
+    can_type: impl FnOnce(&str) -> bool,
+) -> Result<(String, Option<TextInsertion>, WriterDisplay)> {
     let markdown = draft
         .written
         .text
         .as_deref()
         .context("Missing Writer draft")?;
     let full = format_answer_after_question(&writer_draft_text(markdown, about)?);
-    let edit = match editor {
+    let insertion = |text: &str| match editor {
         Some((previous, opened, prefix)) => {
-            editor_insertion(previous, opened, prefix, full.clone())?
+            editor_insertion(previous, opened, prefix, text.to_owned())
         }
-        None => None,
+        None => Ok(None),
     };
-    Ok((full, edit))
+    let edit = insertion(&full)?;
+    let revision = draft.turn.revision_id;
+    if edit.is_some() || can_type(&full) {
+        return Ok((full, edit, WriterDisplay::Draft(revision)));
+    }
+    // Only the short notice will be visible. Keep Return available without
+    // granting a reviewed Save for the full Markdown in the conversation.
+    let notice = format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE);
+    let edit = insertion(&notice)?;
+    Ok((notice, edit, WriterDisplay::saved_writer_notice(revision)))
 }
 
 fn editor_insertion(

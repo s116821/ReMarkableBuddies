@@ -137,7 +137,7 @@ pub(in crate::workflow) fn draft_display(
     message: Option<&str>,
 ) -> Result<(String, String)> {
     let mut body = crate::conversation_layout::writer_draft_text(markdown, about)?;
-    let mut fallback = String::from("Full draft saved in Buddy history.\n");
+    let mut fallback = format!("{}\n", crate::conversation_feedback::SAVED_DRAFT_NOTICE);
     if let Some(message) = message {
         body.push_str("\n\n");
         body.push_str(message);

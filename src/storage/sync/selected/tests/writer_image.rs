@@ -1243,6 +1243,7 @@ fn installed_selected_native_writer_draft_can_be_saved_and_followed_up() -> Resu
     check_installed_selected_writer_first_draft(&[
         FirstDraft::NativeSave,
         FirstDraft::Circled,
+        FirstDraft::CircledOversized,
         FirstDraft::CircledFailure,
         FirstDraft::DirectSave,
         FirstDraft::DirectSaveFailure,
@@ -1255,6 +1256,7 @@ enum FirstDraft {
     Oversized,
     NativeSave,
     Circled,
+    CircledOversized,
     CircledFailure,
     DirectSave,
     DirectSaveFailure,
@@ -1274,7 +1276,8 @@ fn long_note_body() -> String {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<()> {
     use crate::conversation::{
-        target::geometry::Geometry, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+        selected_reviewed_save::WriterDisplay, target::geometry::Geometry, Ledger, Mode, Outcome,
+        Record, Role, SelectedDomainProjection,
     };
     use crate::workflow::resident_source::tests::{
         bound_writer_fixture_in_session, BoundFixtureSession,
@@ -1409,6 +1412,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
 
     for case in cases {
         let oversized = matches!(case, FirstDraft::Oversized);
+        let oversized_second = matches!(case, FirstDraft::CircledOversized);
         let native_save = matches!(case, FirstDraft::NativeSave);
         let direct_save = matches!(case, FirstDraft::DirectSave | FirstDraft::DirectSaveFailure);
         let failed_second = matches!(
@@ -1417,14 +1421,15 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         );
         let fails = |i: usize| failed_second && i == 1;
         let requests: &[&str] = match case {
-            FirstDraft::Circled | FirstDraft::CircledFailure => &CIRCLED,
+            FirstDraft::Circled | FirstDraft::CircledFailure | FirstDraft::CircledOversized => {
+                &CIRCLED
+            }
             FirstDraft::DirectSave | FirstDraft::DirectSaveFailure => &DIRECT_SAVE,
             _ => &[REQUEST],
         };
         let reuse = requests.len() > 1;
         let request_scope = |i| {
-            let circled = matches!(case, FirstDraft::Circled | FirstDraft::CircledFailure)
-                || (direct_save && i == 0);
+            let circled = reuse && (!direct_save || i == 0);
             (circled, if circled { "About: arithmetic\n\n" } else { "" })
         };
         let markdown = if oversized {
@@ -1462,10 +1467,16 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         let mut session = BoundFixtureSession::default();
         let mut pages = vec![source];
         // A reused page accepts the same long note above the prior exchange.
-        let second = format!("# Draft\n\n**{}**", long_note_body());
+        let second = if oversized_second {
+            // A valid Writer note whose plain body alone exceeds the SDK's single edit.
+            format!("# Draft\n\n**{}**", "x = 7. ".repeat(2400).trim_end())
+        } else {
+            format!("# Draft\n\n**{}**", long_note_body())
+        };
         let mut expected = FIRST_PAGE_HEADING.to_owned();
         for (i, &request) in requests.iter().enumerate() {
             let (circled, about) = request_scope(i);
+            let saved_only = oversized_second && i == 1;
             let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
             let (policy, token) = ReaderPreferences::from_binding(
                 store.clone(),
@@ -1478,7 +1489,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
             let first_answer = crate::workflow::FirstAnswerFixture {
                 writes: writes.clone(),
                 saved: Some(saved.clone()),
-                notice: fails(i).then(|| notice.clone()),
+                notice: (fails(i) || saved_only).then(|| notice.clone()),
                 early_draft: native_save.then_some(UNSENT_WRITER_REVISION),
                 depart_during_question: false,
                 progress_events: None,
@@ -1555,7 +1566,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
             let mut body = if fails(i) {
                 let message = crate::conversation_feedback::draft_failure_message();
                 format!("Q: {request}\n\nA: {message}\n")
-            } else if oversized {
+            } else if oversized || saved_only {
                 "Full draft saved in Buddy history.\n".to_owned()
             } else if native_save || i > 0 {
                 format!("Q: {request}\n\nA: Draft\n\n{about}{}\n", long_note_body())
@@ -1675,23 +1686,33 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 assert_eq!(draft.text.as_deref(), Some(stored.as_str()));
             }
         }
-        if failed_second {
-            let failed = projection.current_reference(Namespace::Conversation, turns[5].id)?;
+        if failed_second || oversized_second {
+            let latest = projection.current_reference(Namespace::Conversation, turns[5].id)?;
             let previous = projection.current_reference(Namespace::Conversation, turns[2].id)?;
             let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
-            check_shared_writer_failure_return(
+            let display = if oversized_second {
+                WriterDisplay::saved_writer_notice(latest.revision_id)
+            } else {
+                WriterDisplay::Notice(latest.revision_id)
+            };
+            check_shared_writer_notice_return(
                 &reader,
                 path,
                 group_binding,
                 &binding.receipt,
                 (
-                    failed.revision_id,
-                    Some((previous.revision_id, turns[3].id)),
+                    display,
+                    Some(ReusedWriterNotice {
+                        previous: previous.revision_id,
+                        request: turns[3],
+                        revision: latest.revision_id,
+                        draft: oversized_second.then_some(turns[5]),
+                    }),
                 ),
                 notice
                     .borrow()
                     .as_ref()
-                    .context("Writer failure did not arm Submit")?,
+                    .context("Writer notice did not arm Submit")?,
                 &expected,
             )?;
         } else if native_save {
@@ -1842,12 +1863,23 @@ fn writer_followup(conversation: Uuid, now: u64, text: &str) -> crate::conversat
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn check_shared_writer_failure_return(
+struct ReusedWriterNotice<'a> {
+    previous: Uuid,
+    request: &'a crate::conversation::Turn,
+    revision: Uuid,
+    draft: Option<&'a crate::conversation::Turn>,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_shared_writer_notice_return(
     reader: &SelectedAdmission,
     path: PathBuf,
     group_binding: Binding,
     receipt: &crate::conversation::BindingReceipt,
-    (revision, reused_page): (Uuid, Option<(Uuid, Uuid)>),
+    (display, reused_page): (
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+        Option<ReusedWriterNotice<'_>>,
+    ),
     (immediate, armed): &(crate::conversation::SourceObservation, Uuid),
     saved: &str,
 ) -> Result<()> {
@@ -1857,8 +1889,16 @@ fn check_shared_writer_failure_return(
         },
         SelectedBindingInspection,
     };
-    const QUESTION: &str = "What do my notes say about x?";
     const SAVE: &str = "save that note";
+    let WriterDisplay::Notice(revision) = display else {
+        anyhow::bail!("expected a Writer notice")
+    };
+    let refine = reused_page.as_ref().and_then(|page| page.draft);
+    let message = if refine.is_some() {
+        UNSENT_WRITER_REVISION
+    } else {
+        "What do my notes say about x?"
+    };
     assert_eq!(*armed, revision);
     assert_eq!(immediate.evidence_procedure, INSTALLED_SAVED_DRAFT);
     let (policy, token) = ReaderPreferences::from_editor_binding(
@@ -1876,14 +1916,14 @@ fn check_shared_writer_failure_return(
         receipt.observed_page,
     )?
     else {
-        anyhow::bail!("Writer failure lost the conversation binding");
+        anyhow::bail!("Writer notice lost the conversation binding");
     };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis()
         .try_into()?;
     let user = |text| writer_followup(receipt.conversation, now, text);
-    if let Some((older, _)) = reused_page {
+    if let Some(page) = &reused_page {
         // Even on the original visit, a notice cannot authorize the older draft.
         assert!(submit_native_save(
             reader,
@@ -1892,7 +1932,7 @@ fn check_shared_writer_failure_return(
             immediate,
             user(SAVE),
             SAVE,
-            older,
+            page.previous,
         )
         .is_err());
     }
@@ -1903,22 +1943,38 @@ fn check_shared_writer_failure_return(
         saved
             .strip_prefix(FIRST_PAGE_HEADING)
             .context("Writer heading absent")?,
-        QUESTION,
+        message,
     )?;
     assert_eq!(reopened, revision);
-    let question = user(QUESTION);
+    let stale = if let Some(page) = reused_page.as_ref().filter(|page| page.draft.is_some()) {
+        // Reopening preserves the unsent message without granting Save for the hidden draft.
+        assert!(submit_native_save(
+            reader,
+            &policy,
+            &binding,
+            &returned,
+            user(SAVE),
+            SAVE,
+            page.revision,
+        )
+        .is_err());
+        page.revision
+    } else {
+        Uuid::new_v4()
+    };
+    let question = user(message);
     assert!(submit_native_after_writer(
         reader,
         &policy,
         &binding,
         &returned,
         question.clone(),
-        QUESTION,
-        WriterDisplay::Notice(Uuid::new_v4()),
+        message,
+        WriterDisplay::Notice(stale),
     )
     .is_err());
     // Exercise the live input line as well as a draft recovered after reopening.
-    let input = if reused_page.is_some() {
+    let input = if reused_page.is_some() && refine.is_none() {
         immediate
     } else {
         &returned
@@ -1929,22 +1985,30 @@ fn check_shared_writer_failure_return(
         &binding,
         input,
         question,
-        QUESTION,
+        message,
         WriterDisplay::Notice(reopened),
     )?;
-    assert_eq!(submitted.user().text.as_deref(), Some(QUESTION));
-    assert!(submitted.draft().is_none());
+    assert_eq!(submitted.user().text.as_deref(), Some(message));
+    assert_eq!(submitted.draft().map(|draft| &draft.written), refine);
     let request = submitted.context(reader, &policy, &binding)?;
     assert_eq!(request.context.request(), submitted.user());
-    if let Some((_, source_turn)) = reused_page {
+    if let Some(page) = reused_page {
         let [capture] = request.source.resident_captures.as_slice() else {
-            anyhow::bail!("expected the failed page request's original capture");
+            anyhow::bail!("expected the Writer request's original capture");
         };
-        assert_eq!(capture.turn, source_turn);
+        assert_eq!(capture.turn, page.request.id);
         assert_eq!(capture.before.page, receipt.source.page);
         assert!(!request.images.attachments.is_empty());
+        if let Some(draft) = submitted.draft() {
+            assert!(draft.can_refine);
+            assert_eq!(draft.turn.revision_id, page.revision);
+            assert_eq!(draft.request, page.request.text);
+            assert_eq!(draft.written.sources, [draft.source.record_id]);
+            assert!(page.request.sources.contains(&draft.source.record_id));
+            assert!(request.context.history().contains(&draft.written));
+        }
     } else {
-        // The whole-notebook failure has no page capture to attach.
+        // The whole-notebook fixture has no page capture to attach.
         assert!(request.source.resident_captures.is_empty());
         assert!(request.images.attachments.is_empty());
     }

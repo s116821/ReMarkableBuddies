@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     conversation::{
         notebook::{NotebookFailure, NotebookStage, NotebookStageKind, NotebookStageOutcome},
+        selected_reviewed_save::WriterDisplay,
         Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
     },
     workflow::{
@@ -27,6 +28,7 @@ struct NotebookModel<'a> {
     opened: &'a dyn Fn(Uuid) -> Result<()>,
     calls: &'a Cell<usize>,
     failure: Option<NotebookStageKind>,
+    markdown: &'a str,
     route: Value,
     payload: Value,
     images: usize,
@@ -95,7 +97,7 @@ impl LLMEngine for NotebookModel<'_> {
                 let reply = if self.failure == Some(NotebookStageKind::Reduce) {
                     INVALID
                 } else {
-                    DRAFT
+                    self.markdown
                 };
                 Ok(reply.into())
             }
@@ -106,14 +108,18 @@ impl LLMEngine for NotebookModel<'_> {
 
 #[test]
 fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<()> {
-    for (prompt, complete, failure) in [
-        (REQUEST, true, None),
-        (REQUEST, false, None),
-        (SAVE, true, None),
-        (SEPARATE, true, None),
-        (SAVE, true, Some(NotebookStageKind::Map)),
-        (SEPARATE, true, Some(NotebookStageKind::Reduce)),
+    // Valid notebook Markdown can exceed the editor's 16 KiB insertion limit.
+    let large = format!("{DRAFT}\n\n{}", "x".repeat(16_384));
+    for (prompt, complete, failure, markdown) in [
+        (REQUEST, true, None, DRAFT),
+        (REQUEST, true, None, large.as_str()),
+        (REQUEST, false, None, DRAFT),
+        (SAVE, true, None, DRAFT),
+        (SEPARATE, true, None, DRAFT),
+        (SAVE, true, Some(NotebookStageKind::Map), DRAFT),
+        (SEPARATE, true, Some(NotebookStageKind::Reduce), DRAFT),
     ] {
+        let oversized = markdown == large;
         let export = prompt != REQUEST;
         let route = if export {
             json!({"intent":"writer-export-whole-notebook","request":prompt,"separate_note":prompt == SEPARATE})
@@ -178,7 +184,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         let output = FirstAnswerFixture {
             writes: writes.clone(),
             saved: Some(saved.clone()),
-            notice: failure.map(|_| notice.clone()),
+            notice: (failure.is_some() || oversized).then(|| notice.clone()),
             early_draft: None,
             depart_during_question: false,
             progress_events: None,
@@ -216,6 +222,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                     opened: &opened,
                     calls: &calls,
                     failure,
+                    markdown,
                     route,
                     payload: Value::Null,
                     images: 0,
@@ -248,7 +255,11 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             assert_eq!(calls.get(), 1);
             String::from("I couldn't read the entire notebook. No note was made.")
         };
-        let expected = format!("{FIRST_PAGE_HEADING}Q: {prompt}\n\nA: {answer}\n");
+        let expected = if oversized {
+            format!("{FIRST_PAGE_HEADING}Full draft saved in Buddy history.\n")
+        } else {
+            format!("{FIRST_PAGE_HEADING}Q: {prompt}\n\nA: {answer}\n")
+        };
         assert_eq!(writes.borrow().concat(), expected);
         assert_eq!(saved.borrow().concat(), expected);
         let paths = store.paths.clone();
@@ -302,12 +313,12 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                 .take()
                 .context("notebook failure did not arm input")?;
             let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
-            check_shared_writer_failure_return(
+            check_shared_writer_notice_return(
                 &reader,
                 path,
                 group_binding,
                 &binding.receipt,
-                (head.revision_id, None),
+                (WriterDisplay::Notice(head.revision_id), None),
                 &armed,
                 &expected,
             )?;
@@ -320,7 +331,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         assert_eq!(draft.mode, Mode::Writer);
         assert_eq!(draft.role, Role::Assistant);
         assert_eq!(draft.outcome, Outcome::Generated);
-        assert_eq!(draft.text.as_deref(), Some(DRAFT));
+        assert_eq!(draft.text.as_deref(), Some(markdown));
         let [id] = draft.sources.as_slice() else {
             anyhow::bail!("expected a single notebook source")
         };
@@ -340,6 +351,22 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                 .collect::<Vec<_>>(),
             [(Some(1), "First example"), (Some(3), "Last example")]
         );
+        if oversized {
+            let armed = notice
+                .take()
+                .context("saved notebook notice did not arm input")?;
+            let head = projection.current_reference(Namespace::Conversation, draft.id)?;
+            let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
+            check_shared_writer_notice_return(
+                &reader,
+                path,
+                group_binding,
+                &binding.receipt,
+                (WriterDisplay::saved_writer_notice(head.revision_id), None),
+                &armed,
+                &expected,
+            )?;
+        }
     }
     Ok(())
 }

@@ -227,7 +227,11 @@ impl SharedStockReader {
         ),
         model: &mut impl LLMEngine,
         revise: bool,
-    ) -> Result<(crate::conversation::SelectedWriterAcknowledgment, String)> {
+    ) -> Result<(
+        crate::conversation::SelectedWriterAcknowledgment,
+        String,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+    )> {
         let (scope, request, token) =
             Self::claimed_editor_question(reader, policy, binding, submitted, proof)?;
         assert!(matches!(
@@ -293,14 +297,24 @@ impl SharedStockReader {
             .as_deref()
             .context("Missing Writer question")?;
         let prefix = crate::workflow::resident_output::format_question(question);
-        let (tail, edit) =
-            page::writer_tail(&acknowledgment, None, Some((&cleared, opened, &prefix)))?;
-        let edit = edit.context("Writer draft did not fit the editor")?;
+        let (tail, edit, display) = page::writer_tail(
+            &acknowledgment,
+            None,
+            Some((&cleared, opened, &prefix)),
+            |text| text.chars().count() <= KEYBOARD_MAX_CHARACTERS && Keyboard::rm2_maps_text(text),
+        )?;
+        let edit = edit.context("Writer reply did not fit the editor")?;
         assert_eq!(edit.page, opened.facts.page());
         assert_eq!(edit.before, format!("{title}\n\n{prefix}"));
         assert_eq!(edit.after, *history);
         assert_eq!(edit.text, tail);
-        if !revise {
+        if note == TypedNote::Marked {
+            assert_eq!(
+                tail,
+                format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE)
+            );
+            assert!(display.draft().is_none());
+        } else if !revise {
             assert!(tail.chars().count() > KEYBOARD_MAX_CHARACTERS);
             assert!(tail.contains("24 ÷ 6 = 4"));
         }
@@ -309,18 +323,21 @@ impl SharedStockReader {
         let mut observed = scope.submitted.visit().clone();
         let saved_revision = digest(&saved);
         observed.content_revision = Some(saved_revision.clone());
-        let armed = StockTypedBaseline::remember_shared_writer(
+        let armed = StockTypedBaseline::remember_shared_writer_result(
             reader,
             observed,
             &scope.binding,
             acknowledgment.root.revision_id,
             native_text::read(&saved)?,
-            acknowledgment.turn.revision_id,
+            display,
         )?;
         drop(pin);
+        let armed_display = armed
+            .writer_display
+            .context("Writer reply lost its input")?;
         assert_eq!(
-            armed.writer_display.and_then(|display| display.draft()),
-            Some(acknowledgment.turn.revision_id)
+            armed_display.draft(),
+            (note != TypedNote::Marked).then_some(acknowledgment.turn.revision_id)
         );
         crate::workflow::resident_source::editor::check_typed_listener(
             &previous,
@@ -332,6 +349,6 @@ impl SharedStockReader {
             assert!(stale.publication.is_none());
         }
         history.insert_str(0, &format!("{prefix}{tail}"));
-        Ok((*acknowledgment, saved_revision))
+        Ok((*acknowledgment, saved_revision, armed_display))
     }
 }

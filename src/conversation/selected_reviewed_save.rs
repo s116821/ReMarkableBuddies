@@ -381,7 +381,8 @@ impl SelectedSubmission<false> {
                         first,
                         None,
                     )
-                    .is_some();
+                    .is_some()
+                        || notebook_chat_origin(projection, binding, head.actor_id, first);
                 }
                 first.mode == Mode::Reader
                     && matches!(
@@ -782,7 +783,7 @@ pub(crate) fn submit_native_save(
 }
 
 /// A notice can continue the visit but never supplies a draft to Save.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriterDisplay {
     Draft(Uuid),
     Notice(Uuid),
@@ -790,6 +791,13 @@ pub(crate) enum WriterDisplay {
 }
 
 impl WriterDisplay {
+    pub(crate) fn saved_writer_notice(generated_revision: Uuid) -> Self {
+        Self::Notice(crate::writer::stage(
+            generated_revision,
+            "saved-writer-notice",
+        ))
+    }
+
     pub(crate) fn reopened_procedure(display: Option<Self>) -> &'static str {
         match display {
             Some(Self::Draft(_)) => REOPENED_WRITER_DRAFT,
@@ -1349,6 +1357,7 @@ fn commit<const SAVE: bool>(
                 followup_source = FollowupSource::Notice(question.id);
             }
             let mut writer_failure = false;
+            let mut saved_writer = None;
             if let Submission::DisplayedWriter(display) = submission {
                 let mut turns = records.iter().rev().filter_map(|record| match record {
                     Record::Turn(turn) => Some(turn),
@@ -1370,6 +1379,8 @@ fn commit<const SAVE: bool>(
                                 ),
                             "Notice requires a confirmed input boundary"
                         );
+                        saved_writer =
+                            generated_writer_notice(&p, receipt, store.actor_id, last, revision)?;
                         let writer_source = writer_failure_notice(
                             &p,
                             &records,
@@ -1380,7 +1391,7 @@ fn commit<const SAVE: bool>(
                         );
                         let saved_source =
                             saved_answer_source(&p, receipt, store.actor_id, last, previous);
-                        if writer_source.is_none() {
+                        if writer_source.is_none() && saved_writer.is_none() {
                             let selection_notice = handwritten_notice
                                 .is_some_and(|(_, notice, _)| notice.id == last.id);
                             let composer = last.role == Role::User
@@ -1408,7 +1419,20 @@ fn commit<const SAVE: bool>(
                         }
                         // Typed replies inherit the existing source, including
                         // a capture that needed a typed clarification.
-                        if let Some(source) = writer_source {
+                        if let Some(saved) = &saved_writer {
+                            followup_source = match p.exact_reference(&saved.source)? {
+                                Record::ArchivedNormalizedSource(_) => {
+                                    FollowupSource::NotebookNotice
+                                }
+                                _ => writer_request_capture(
+                                    &p,
+                                    receipt,
+                                    store.actor_id,
+                                    last.exchange,
+                                )
+                                .map_or(FollowupSource::Conversation, FollowupSource::Question),
+                            };
+                        } else if let Some(source) = writer_source {
                             writer_failure = true;
                             followup_source = source;
                         } else if let Some(source @ FollowupSource::Question(_)) = saved_source {
@@ -1426,7 +1450,11 @@ fn commit<const SAVE: bool>(
                     WriterDisplay::Blank => bail!("Expected a displayed Writer turn"),
                 }
             }
-            if writer_failure {
+            if let Some(saved) = saved_writer {
+                Some(saved).filter(|saved| {
+                    saved.can_refine && !crate::writer::is_reviewed_save_command(text)
+                })
+            } else if writer_failure {
                 None
             } else if retain_draft {
                 // A saved Reader answer can stand above the retained Writer
@@ -1646,6 +1674,96 @@ pub(super) fn saved_answer_source(
     .then_some(FollowupSource::Question(question.id))
 }
 
+/// A short saved-history notice points to one exact local draft. It can carry
+/// a refinement source to a new Submit without claiming the draft was read.
+pub(super) fn generated_writer_notice(
+    projection: &SelectedDomainProjection,
+    binding: &BindingReceipt,
+    actor: Uuid,
+    latest: &Turn,
+    revision: Uuid,
+) -> Result<Option<ReviewedDraft>> {
+    if latest.role != Role::Assistant
+        || latest.mode != Mode::Writer
+        || latest.outcome != Outcome::Generated
+        || latest.conversation != binding.conversation
+        || latest.completion.is_some()
+        || latest.text.as_deref().is_none_or(str::is_empty)
+        || latest.id != crate::writer::stage(latest.exchange, "draft")
+        || !projection
+            .head(Namespace::Conversation, latest.id)
+            .is_some_and(|(head, _)| {
+                head.actor_id == actor
+                    && WriterDisplay::saved_writer_notice(head.revision_id)
+                        == WriterDisplay::Notice(revision)
+            })
+    {
+        return Ok(None);
+    }
+    Ok(
+        reviewed_draft(projection, latest, binding.observed_document)?
+            .filter(|draft| draft.request.is_some()),
+    )
+}
+
+fn writer_request_capture(
+    projection: &SelectedDomainProjection,
+    binding: &BindingReceipt,
+    actor: Uuid,
+    exchange: Uuid,
+) -> Option<Uuid> {
+    let (head, Some(Record::Turn(user))) = projection.head(
+        Namespace::Conversation,
+        crate::writer::stage(exchange, "user"),
+    )?
+    else {
+        return None;
+    };
+    if head.actor_id != actor
+        || user.role != Role::User
+        || user.mode != Mode::Writer
+        || user.outcome != Outcome::Interpreted
+        || user.conversation != binding.conversation
+        || user.exchange != exchange
+    {
+        return None;
+    }
+    let mut captures = user.sources.iter().filter(|id| {
+        matches!(projection.head(Namespace::Source, **id),
+            Some((head, Some(Record::ResidentCapture(capture))))
+                if head.actor_id == actor && capture.turn == user.id
+                    && capture.conversation == user.conversation
+                    && capture.before.document == binding.source.document
+                    && capture.before.page == binding.source.page)
+    });
+    captures.next()?;
+    captures.next().is_none().then_some(user.id)
+}
+
+fn notebook_chat_origin(
+    projection: &SelectedDomainProjection,
+    binding: &BindingReceipt,
+    actor: Uuid,
+    first: &Turn,
+) -> bool {
+    let [source] = first.sources.as_slice() else {
+        return false;
+    };
+    first.id == crate::writer::stage(first.exchange, "user")
+        && first.outcome == Outcome::Interpreted
+        && projection
+            .head(Namespace::Conversation, first.id)
+            .is_some_and(|(head, _)| head.actor_id == actor)
+        && matches!(
+            projection.head(Namespace::Source, *source),
+            Some((head, Some(Record::ArchivedNormalizedSource(archive))))
+                if head.actor_id == actor && archive.turn == first.id
+                    && archive.conversation == first.conversation
+                    && archive.document == binding.source.document
+                    && archive.selection == TextScope::SuppliedNotebook
+        )
+}
+
 /// A failed handwritten Writer request can delimit a Reader composer, but
 /// cannot supply a reviewed draft or confer authority to repeat the request.
 pub(super) fn writer_failure_notice(
@@ -1698,19 +1816,8 @@ pub(super) fn writer_failure_notice(
         {
             return None;
         }
-        let mut captures = user.sources.iter().filter(|id| {
-            matches!(projection.head(Namespace::Source, **id),
-                Some((head, Some(Record::ResidentCapture(capture))))
-                    if head.actor_id == actor && capture.turn == user.id
-                        && capture.conversation == user.conversation
-                        && capture.before.document == binding.source.document
-                        && capture.before.page == binding.source.page)
-        });
-        captures.next()?;
-        return captures
-            .next()
-            .is_none()
-            .then_some(FollowupSource::Question(user.id));
+        return writer_request_capture(projection, binding, actor, user.exchange)
+            .map(FollowupSource::Question);
     }
 
     // The selected projection already checked the stage → plan → archive
