@@ -447,7 +447,6 @@ impl<M: LLMEngine> Orchestrator<M> {
         {
             use crate::workflow::resident_output::{
                 format_answer_after_question, format_exchange, ResidentOutputOutcome,
-                ResidentOutputText,
             };
 
             let shown = self
@@ -472,11 +471,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 self.workflow.render_resident_answer(
                     &self.ledger,
                     conversation,
-                    if reader {
-                        ResidentReply::FailureNotice { body, root }
-                    } else {
-                        ResidentOutputText::Plain(body).into()
-                    },
+                    ResidentReply::FailureNotice { body, root },
                     Some(binding),
                     &mut || {
                         self.ledger.store().with_current_heads(

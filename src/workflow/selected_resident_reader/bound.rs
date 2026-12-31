@@ -959,8 +959,16 @@ impl Opened {
             &mut canceled,
             &progress,
         )?;
+        use crate::writer::{Failure, Status};
+        let failed = matches!(
+            (report.report.status, report.report.failure),
+            (
+                Status::Failed,
+                Some(Failure::Provider | Failure::InvalidOutput)
+            )
+        );
         ensure!(
-            matches!(report.report.status, crate::writer::Status::Generated),
+            failed || report.report.status == Status::Generated,
             "selected Writer ended without a generated draft"
         );
         let Some(page) = first else {
@@ -980,11 +988,34 @@ impl Opened {
                 && draft.conversation == page.binding.receipt().conversation
                 && draft.exchange == operation
                 && draft.mode == crate::conversation::Mode::Writer
-                && draft.role == crate::conversation::Role::Assistant
-                && draft.outcome == crate::conversation::Outcome::Generated,
-            "published Writer draft differs from the opened conversation"
+                && draft.role == crate::conversation::Role::Assistant,
+            "published Writer result differs from the opened conversation"
         );
         let workflow = runtime.into_inner();
+        if failed {
+            ensure!(
+                draft.outcome == crate::conversation::Outcome::Failed
+                    && draft.text.is_none()
+                    && report.report.draft.is_none(),
+                "expected a failed Writer result without a draft"
+            );
+            return show_writer_failure(
+                workflow,
+                policy,
+                reader,
+                page,
+                publication.token,
+                operation,
+                (
+                    &request,
+                    crate::conversation_feedback::draft_failure_message(),
+                ),
+            );
+        }
+        ensure!(
+            draft.outcome == crate::conversation::Outcome::Generated,
+            "expected a generated Writer draft"
+        );
         let (token, message) = if let Some(choice) = export {
             workflow.check_request_progress()?;
             let owner = workflow
@@ -1032,6 +1063,33 @@ pub(in crate::workflow) struct DisplayDraft<'a> {
     pub revision: Uuid,
 }
 
+fn show_writer_failure(
+    workflow: &mut Workflow,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    page: FirstAnswerPage,
+    token: SelectionToken,
+    exchange: Uuid,
+    (request, message): (&str, &str),
+) -> Result<()> {
+    workflow.check_request_progress()?;
+    let full = crate::workflow::resident_output::format_exchange(request, message);
+    let notice = if writer_text_fits(&page, &full)? {
+        full
+    } else {
+        format!("A: {message}\n")
+    };
+    render_writer(
+        workflow,
+        policy,
+        reader,
+        page,
+        token,
+        exchange,
+        (&notice, None),
+    )
+}
+
 fn present_writer(
     workflow: &mut Workflow,
     policy: &ReaderPreferences,
@@ -1041,7 +1099,7 @@ fn present_writer(
     (request, about, message): (&str, Option<&str>, Option<&str>),
     published: DisplayDraft<'_>,
 ) -> Result<()> {
-    use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
+    use crate::workflow::resident_output::format_exchange;
 
     let markdown = published
         .written
@@ -1050,7 +1108,18 @@ fn present_writer(
         .context("published Writer draft has no text")?;
     let (draft, fallback) = selected_save::draft_display(markdown, about, message)?;
     let full = format_exchange(request, draft);
-    let fits = if let Some(previous) = &page.reused {
+    let exchange = published.written.exchange;
+    let output = if writer_text_fits(&page, &full)? {
+        (full.as_str(), Some(published))
+    } else {
+        (fallback.as_str(), None)
+    };
+    render_writer(workflow, policy, reader, page, token, exchange, output)
+}
+
+fn writer_text_fits(page: &FirstAnswerPage, full: &str) -> Result<bool> {
+    use crate::workflow::resident_output::ResidentOutputText;
+    if let Some(previous) = &page.reused {
         // Reopened pages use one guarded editor insertion. Keyboard mappings
         // do not constrain the draft, but the SDK validates the entire span.
         let history = previous
@@ -1058,29 +1127,22 @@ fn present_writer(
             .watch
             .prior_transcript()
             .context("missing Writer transcript on the reopened page")?;
-        !full.contains('\0')
+        Ok(!full.contains('\0')
             && full.len() <= 16_384
-            && history.len() + full.len() <= crate::workflow::resident_source::EDIT_BYTES
+            && history.len() + full.len() <= crate::workflow::resident_source::EDIT_BYTES)
     } else if page.prefix.as_ref().is_some_and(|shown| {
         shown
-            .heading_edit(ResidentOutputText::WriterSourceDraft(&full))
+            .heading_edit(ResidentOutputText::WriterSourceDraft(full))
             .is_some()
     }) {
-        true
+        Ok(true)
     } else {
         page.backend.supports_bound_reader_text(
             page.binding.receipt(),
-            ResidentOutputText::WriterSourceDraft(&full),
+            ResidentOutputText::WriterSourceDraft(full),
             page.prefix.is_none(),
-        )?
-    };
-    let exchange = published.written.exchange;
-    let output = if fits {
-        (full.as_str(), Some(published))
-    } else {
-        (fallback.as_str(), None)
-    };
-    render_writer(workflow, policy, reader, page, token, exchange, output)
+        )
+    }
 }
 
 fn render_writer(

@@ -94,23 +94,20 @@ impl Request {
         let (saved, raster) = match inputs {
             Ok(inputs) => inputs,
             Err(error) => {
-                if workflow.check_request_progress().is_ok() {
-                    let selection = token.clone();
-                    let notice = crate::workflow::resident_output::format_exchange(
+                let selection = token.clone();
+                if let Err(failure) = show_writer_failure(
+                    workflow,
+                    policy,
+                    reader,
+                    page,
+                    selection,
+                    operation,
+                    (
                         &self.request,
                         "I couldn't read the entire notebook. No note was made.",
-                    );
-                    if let Err(failure) = render_writer(
-                        workflow,
-                        policy,
-                        reader,
-                        page,
-                        selection,
-                        operation,
-                        (&notice, None),
-                    ) {
-                        log::debug!("Cannot show notebook notice: {failure:#}");
-                    }
+                    ),
+                ) {
+                    log::debug!("Cannot show notebook notice: {failure:#}");
                 }
                 return Err(error);
             }
@@ -170,7 +167,7 @@ impl Request {
             ValidatedNotebook::from_bytes(&bytes, &crate::storage::digest(&bytes))
         })?;
         drop(raster);
-        let draft = selected::run_acquired(
+        let draft = match selected::run_acquired(
             reader,
             policy,
             token,
@@ -179,7 +176,23 @@ impl Request {
             frozen,
             engine,
             &mut progress,
-        )?;
+        )? {
+            selected::AcquiredOutcome::Draft(draft) => *draft,
+            selected::AcquiredOutcome::Failed(token) => {
+                return show_writer_failure(
+                    workflow,
+                    policy,
+                    reader,
+                    page,
+                    token,
+                    operation,
+                    (
+                        &self.request,
+                        crate::conversation_feedback::draft_failure_message(),
+                    ),
+                );
+            }
+        };
         ensure!(
             draft.written.exchange == operation
                 && draft.written.conversation == receipt.conversation,

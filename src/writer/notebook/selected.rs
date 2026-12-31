@@ -229,6 +229,7 @@ struct StageRunner<'a, E> {
     canceled: &'a mut dyn FnMut() -> bool,
     progress: &'a mut dyn FnMut(bool) -> Result<()>,
     report: &'a mut Report,
+    failed_token: &'a mut Option<SelectionToken>,
 }
 
 fn stop(canceled: bool, deadline: Instant) -> Option<Failure> {
@@ -260,6 +261,7 @@ impl<E: LLMEngine> StageRunner<'_, E> {
             canceled,
             progress: check_source,
             report,
+            failed_token,
         } = self;
         if let Some(failure) = stop(canceled(), *request_deadline) {
             report.status = Status::Canceled;
@@ -418,6 +420,13 @@ impl<E: LLMEngine> StageRunner<'_, E> {
                 if generated {
                     Ok(Some(cursor))
                 } else {
+                    if command_timeout.is_none()
+                        && invoked
+                        && status == Status::Failed
+                        && matches!(failure, Some(Failure::Provider | Failure::Output))
+                    {
+                        **failed_token = Some(cursor.token().clone());
+                    }
                     report.status = status;
                     report.failure = failure;
                     Ok(None)
@@ -450,7 +459,7 @@ fn run_prepared(
     engine: &mut impl LLMEngine,
     original: Original,
     canceled: &mut dyn FnMut() -> bool,
-) -> (Report, Option<AcquiredDraft>) {
+) -> (Report, Option<AcquiredDraft>, Option<SelectionToken>) {
     let Invocation {
         writer,
         preferences,
@@ -464,6 +473,7 @@ fn run_prepared(
     } = invocation;
     let mut report = command::generation_report(request, Status::Refused, None);
     let mut draft = None;
+    let mut failed_token = None;
     let result = (|| -> Result<()> {
         let Some(_owner) = crate::writer::Owner::acquire(writer.writer_store()) else {
             report.failure = Some(Failure::Busy);
@@ -569,6 +579,7 @@ fn run_prepared(
             canceled,
             progress,
             report: &mut report,
+            failed_token: &mut failed_token,
         };
         let Some(cursor) = runner::run_sequence(
             cursor,
@@ -636,7 +647,7 @@ fn run_prepared(
         });
         report.remote_cost_unknown |= report.local_invocations > 0;
     }
-    (report, draft)
+    (report, draft, failed_token)
 }
 
 fn historical_preparation(writer: &SelectedAdmission, input: &Input) -> Result<bool> {
@@ -762,6 +773,12 @@ fn historical_preparation(writer: &SelectedAdmission, input: &Input) -> Result<b
     Ok(true)
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) enum AcquiredOutcome {
+    Draft(Box<AcquiredDraft>),
+    Failed(SelectionToken),
+}
+
 /// Continue an already opened Shared conversation. This is an in-memory
 /// acquisition under the Reader's policy, never a saved command or retry.
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -775,7 +792,7 @@ pub(crate) fn run_acquired(
     frozen: ValidatedNotebook,
     engine: &mut impl LLMEngine,
     progress: &mut dyn FnMut(bool) -> Result<()>,
-) -> Result<AcquiredDraft> {
+) -> Result<AcquiredOutcome> {
     request.preflight()?;
     policy.require_unfenced_document()?;
     let preferences = policy.writer_preferences();
@@ -801,7 +818,7 @@ pub(crate) fn run_acquired(
         .enabled
         .then(|| crate::memory::configured(writer.writer_store().clone(), &config.memory))
         .transpose()?;
-    let (report, draft) = run_prepared(
+    let (report, draft, failed_token) = run_prepared(
         Invocation {
             writer,
             preferences,
@@ -817,13 +834,19 @@ pub(crate) fn run_acquired(
         original,
         &mut || false,
     );
+    if let Some(token) = failed_token {
+        return Ok(AcquiredOutcome::Failed(token));
+    }
     ensure!(
         report.status == Status::Generated,
         "Shared notebook draft unresolved ({:?}, {:?})",
         report.status,
         report.failure
     );
-    draft.context("Shared notebook draft was not freshly published")
+    draft
+        .map(Box::new)
+        .map(AcquiredOutcome::Draft)
+        .context("Shared notebook draft was not freshly published")
 }
 
 pub(crate) fn run(config_path: Option<PathBuf>, input: Input) -> Report {

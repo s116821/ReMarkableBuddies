@@ -1244,6 +1244,7 @@ fn installed_selected_native_writer_draft_can_be_saved_and_followed_up() -> Resu
         FirstDraft::NativeSave,
         FirstDraft::Circled,
         FirstDraft::DirectSave,
+        FirstDraft::DirectSaveFailure,
     ])
 }
 
@@ -1254,6 +1255,7 @@ enum FirstDraft {
     NativeSave,
     Circled,
     DirectSave,
+    DirectSaveFailure,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1299,6 +1301,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         prior_writes: usize,
         circled: Option<&'a str>,
         direct_save: bool,
+        fail_draft: bool,
         regional_instruction: bool,
         images: Vec<String>,
         source: Vec<u8>,
@@ -1392,6 +1395,9 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 (2, circled) => {
                     assert!(self.images.is_empty());
                     assert_eq!(self.regional_instruction, circled.is_some());
+                    if self.fail_draft {
+                        anyhow::bail!("private provider diagnostic");
+                    }
                     self.markdown.into()
                 }
                 _ => panic!("unexpected Writer provider request"),
@@ -1402,10 +1408,11 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
     for case in cases {
         let oversized = matches!(case, FirstDraft::Oversized);
         let native_save = matches!(case, FirstDraft::NativeSave);
-        let direct_save = matches!(case, FirstDraft::DirectSave);
+        let direct_save = matches!(case, FirstDraft::DirectSave | FirstDraft::DirectSaveFailure);
+        let fails = |i: usize| matches!(case, FirstDraft::DirectSaveFailure) && i == 1;
         let requests: &[&str] = match case {
             FirstDraft::Circled => &CIRCLED,
-            FirstDraft::DirectSave => &DIRECT_SAVE,
+            FirstDraft::DirectSave | FirstDraft::DirectSaveFailure => &DIRECT_SAVE,
             _ => &[REQUEST],
         };
         let reuse = requests.len() > 1;
@@ -1485,6 +1492,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 prior_writes: i + 1,
                 circled: circled.then_some(request),
                 direct_save,
+                fail_draft: fails(i),
                 regional_instruction: false,
                 images: Vec::new(),
                 source: Vec::new(),
@@ -1536,14 +1544,17 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 )?;
             }
             assert_eq!(calls.get(), 3);
-            let mut body = if oversized {
+            let mut body = if fails(i) {
+                let message = crate::conversation_feedback::draft_failure_message();
+                format!("Q: {request}\n\nA: {message}\n")
+            } else if oversized {
                 "Full draft saved in Buddy history.\n".to_owned()
             } else if native_save || i > 0 {
                 format!("Q: {request}\n\nA: Draft\n\n{about}{}\n", long_note_body())
             } else {
                 format!("Q: {request}\n\nA: Draft\n\n{about}x = 7\n")
             };
-            if direct_save {
+            if direct_save && !fails(i) {
                 body.push_str("\nDraft saved. The configured note destination is unavailable.\n");
             }
             assert_eq!(writes.borrow().len(), i + 2);
@@ -1648,8 +1659,13 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
             assert_eq!(draft.mode, Mode::Writer);
             assert_eq!(draft.exchange, user.exchange);
             assert_eq!(draft.id, writer::stage(user.exchange, "draft"));
-            assert_eq!(draft.outcome, Outcome::Generated);
-            assert_eq!(draft.text.as_deref(), Some(stored.as_str()));
+            if fails(i) {
+                assert_eq!(draft.outcome, Outcome::Failed);
+                assert!(draft.text.is_none());
+            } else {
+                assert_eq!(draft.outcome, Outcome::Generated);
+                assert_eq!(draft.text.as_deref(), Some(stored.as_str()));
+            }
         }
         if native_save {
             let first_save = saved.borrow().concat();
