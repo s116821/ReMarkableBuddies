@@ -1,4 +1,4 @@
-//! Explicit stock saves share the selected draft and existing destination stages.
+//! Explicit Shared saves use the same draft, destination and recovery stages.
 use super::*;
 use crate::{
     conversation::{
@@ -31,9 +31,52 @@ pub(super) fn stock_note(
     (notebook, save): (&Notebook, Save<'_>),
     open_destination: impl FnOnce() -> crate::note_export::Result<ConfiguredDestination>,
 ) -> (SelectionToken, &'static str) {
+    generated(
+        (ledger, reader, policy),
+        binding,
+        token,
+        draft,
+        (save.regional, save.choice),
+        &|| notebook.check_writer_source(save.capture),
+        open_destination,
+    )
+}
+
+pub(in crate::workflow) fn resident_note(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    token: SelectionToken,
+    draft: &SelectedWriterAcknowledgment,
+    regional: bool,
+    choice: NoteExport,
+) -> (SelectionToken, &'static str) {
+    let ledger = Ledger::new(reader.writer_store().clone());
+    // Native Writer retains the exact capture in the selected document. The
+    // journal pins that revision, so there is no stock source file to reread.
+    generated(
+        (&ledger, reader, policy),
+        binding,
+        token,
+        draft,
+        (regional, choice),
+        &|| Ok(()),
+        || destination(&ledger, policy),
+    )
+}
+
+fn generated(
+    (ledger, reader, policy): (&Ledger, &SelectedAdmission, &ReaderPreferences),
+    binding: &SelectedBindingCandidate,
+    token: SelectionToken,
+    draft: &SelectedWriterAcknowledgment,
+    (regional, choice): (bool, NoteExport),
+    check_source: &(dyn Fn() -> Result<()> + Sync),
+    open_destination: impl FnOnce() -> crate::note_export::Result<ConfiguredDestination>,
+) -> (SelectionToken, &'static str) {
     let operation = draft.written.exchange;
     let source = &binding.receipt().source;
-    let scope = match (save.regional, save.choice) {
+    let scope = match (regional, choice) {
         (true, choice) => SelectedNoteScope::Region {
             separate: matches!(choice, NoteExport::Separate),
         },
@@ -58,9 +101,25 @@ pub(super) fn stock_note(
                 (scope, crate::writer::stage(operation, "save-note-effect")),
             )
         },
-        &|| notebook.check_writer_source(save.capture),
+        check_source,
         open_destination,
     )
+}
+
+pub(in crate::workflow) fn draft_display(
+    markdown: &str,
+    about: Option<&str>,
+    message: Option<&str>,
+) -> Result<(String, String)> {
+    let mut body = crate::conversation_layout::writer_draft_text(markdown, about)?;
+    let mut fallback = String::from("Full draft saved in Buddy history.\n");
+    if let Some(message) = message {
+        body.push_str("\n\n");
+        body.push_str(message);
+        fallback.push_str(message);
+        fallback.push('\n');
+    }
+    Ok((body, fallback))
 }
 
 pub(super) fn reviewed(
@@ -101,15 +160,7 @@ fn configured<'a>(
     if !policy.config().admits_writer(true) {
         return (token, DISABLED);
     }
-    let destination = match open_destination() {
-        Ok(destination) => destination,
-        Err(_) => {
-            return (
-                token,
-                "Draft saved. The configured note destination is unavailable.",
-            )
-        }
-    };
+    // Establish the exact draft and its note association before opening credentials.
     let journal = match prepare() {
         Ok(journal) => journal,
         Err(error) => {
@@ -122,6 +173,15 @@ fn configured<'a>(
                     UNVERIFIED
                 },
             );
+        }
+    };
+    let destination = match open_destination() {
+        Ok(destination) => destination,
+        Err(_) => {
+            return (
+                token,
+                "Draft saved. The configured note destination is unavailable.",
+            )
         }
     };
     let message = match send(ledger, &destination, &journal, check_source) {

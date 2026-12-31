@@ -60,6 +60,7 @@ pub(crate) use rm1_inputs::prepare_rm1_inputs;
 pub(crate) mod research;
 pub(in crate::workflow) mod revisit;
 mod selected;
+pub(in crate::workflow) use selected::save as selected_save;
 mod submission;
 mod typed;
 mod writer;

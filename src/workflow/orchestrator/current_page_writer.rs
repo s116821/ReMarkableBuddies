@@ -14,13 +14,13 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(super) enum NoteExport {
+pub(in crate::workflow) enum NoteExport {
     Update,
     Separate,
 }
 
 impl NoteExport {
-    pub(super) fn from_separate(separate: bool) -> Self {
+    pub(in crate::workflow) fn from_separate(separate: bool) -> Self {
         if separate {
             Self::Separate
         } else {

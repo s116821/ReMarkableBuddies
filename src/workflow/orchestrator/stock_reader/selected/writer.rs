@@ -230,14 +230,7 @@ pub(super) fn draft(
         .text
         .as_deref()
         .context("selected stock Writer draft text missing")?;
-    let mut body = crate::conversation_layout::writer_draft_text(markdown, about.as_deref())?;
-    let mut fallback = String::from("Full draft saved in Buddy history.\n");
-    if let Some(message) = message {
-        body.push_str("\n\n");
-        body.push_str(message);
-        fallback.push_str(message);
-        fallback.push('\n');
-    }
+    let (body, fallback) = super::save::draft_display(markdown, about.as_deref(), message)?;
     if let Err(error) = present(
         workflow,
         reader,
