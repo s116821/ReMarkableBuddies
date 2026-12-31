@@ -4491,7 +4491,7 @@ impl ResidentSourceOwner {
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
             selected_target: true,
-            opening_heading: false,
+            opening_heading,
             cursor: StockCursor::Body,
             reply_save: if blank_heading || first_answer {
                 ReplySavePhase::Typing
@@ -5503,8 +5503,8 @@ impl DevelopmentTargetLease<'_> {
         enter: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         if let Some(prepare) = prepare {
-            // On a verified blank Local page the body shortcut and fixed title
-            // are one input sequence. No caret movement through existing text.
+            // On a verified blank page the body shortcut and fixed title are
+            // one input sequence. Shared keeps its selection pinned across both.
             #[cfg(feature = "installed-resident-output")]
             if self.opening_heading {
                 return self.step(|pulse| {
@@ -7872,10 +7872,8 @@ pub(crate) mod tests {
     #[cfg(feature = "installed-resident-output")]
     impl ResidentRenderer for RecordedOutput {
         fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
-            // Model the body shortcut as well as the characters for the
-            // first Local title, including a partial title on input failure.
-            let prepare = (!lease.selected_target
-                && lease.owner.opened_page_is_new()
+            // Model the shortcut independently of how the lease groups the keys.
+            let prepare = ((lease.selected_target || lease.owner.opened_page_is_new())
                 && matches!(text, "ReMarkableBuddies\n\n" | "ReMarkable"))
             .then_some(|pulse: &mut dyn FnMut() -> Result<()>| pulse());
             lease.keyboard_input(prepare, |pulse| {
@@ -8333,6 +8331,10 @@ pub(crate) mod tests {
             {
                 // Model the saved recognition heading independently of the reply.
                 self.output.render(&typed, lease)?;
+                assert_eq!(
+                    lease.steps, 1,
+                    "Shared shortcut and title must stay together"
+                );
                 self.scene.borrow_mut().push(typed.clone());
             } else if matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
                 if let Some(switch) = self.depart.take() {
@@ -8358,6 +8360,9 @@ pub(crate) mod tests {
                 }
             } else {
                 self.render(&typed, lease)?;
+                if matches!(text, ResidentOutputText::Plain("")) {
+                    assert_eq!(lease.steps, 2, "Blank Start checks each input separately");
+                }
                 lease.after_text_release(Ok(()))?;
                 if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
                     let saved = if after_heading {
