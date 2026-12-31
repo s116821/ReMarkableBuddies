@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Request {
     pub request: String,
+    pub export: Option<NoteExport>,
     pub guidance: Option<String>,
     pub handwriting: Option<ConfirmedContext>,
 }
@@ -137,22 +138,35 @@ impl Request {
             let handwriting =
                 policy.capture_handwriting(reader, token, &originals.target_hashes)?;
             let context = handwriting.as_ref().map(|capture| &capture.context);
+            let mut waiting = false;
             let normalized = originals.normalize(
                 model,
                 self.guidance.as_deref(),
                 context,
                 &mut ModelStage::for_notebook(engine, deadline),
                 &mut |phase| {
+                    if phase == Progress::AfterResponse {
+                        policy.finish_model_wait();
+                        waiting = false;
+                    }
                     let boundary =
                         matches!(phase, Progress::BeforeDispatch | Progress::AfterResponse);
                     progress(boundary)?;
                     if boundary {
                         verify_context(context)?;
                     }
+                    if phase == Progress::BeforeDispatch {
+                        policy.start_model_wait()?;
+                        waiting = true;
+                    }
                     Ok(())
                 },
-            )?;
-            let bytes = serde_json::to_vec(&normalized)?;
+            );
+            // A refused or interrupted model call has no AfterResponse event.
+            if waiting {
+                policy.finish_model_wait();
+            }
+            let bytes = serde_json::to_vec(&normalized?)?;
             ValidatedNotebook::from_bytes(&bytes, &crate::storage::digest(&bytes))
         })?;
         drop(raster);
@@ -171,17 +185,27 @@ impl Request {
                 && draft.written.conversation == receipt.conversation,
             "Shared notebook draft differs from this request"
         );
+        let (output_token, message) = if let Some(choice) = self.export {
+            progress(true)?;
+            let (token, message) =
+                selected_save::resident_notebook(reader, policy, binding, &draft, choice, &|| {
+                    recheck_shared_originals(&facts, &saved, deadline, &mut || Ok(()))
+                });
+            (token, Some(message))
+        } else {
+            (draft.token, None)
+        };
         present_writer(
             workflow,
             policy,
             reader,
             page,
-            draft.token,
-            (&self.request, None, None),
+            output_token,
+            (&self.request, None, message),
             DisplayDraft {
                 written: &draft.written,
-                root: draft.root,
-                revision: draft.turn,
+                root: draft.root.revision_id,
+                revision: draft.turn.revision_id,
             },
         )
     }

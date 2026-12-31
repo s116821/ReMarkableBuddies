@@ -4,7 +4,7 @@ use super::{
     *,
 };
 use crate::conversation::{
-    DocumentOwnership, IntentRecordRef, IntentSelectionEvidence, SelectedAdmission,
+    pending, DocumentOwnership, IntentRecordRef, IntentSelectionEvidence, SelectedAdmission,
     SelectedDomainProjection,
 };
 use crate::storage::selection::{
@@ -85,8 +85,8 @@ pub(crate) struct SelectedNotebookStage {
 )]
 pub(crate) struct AcquiredDraft {
     pub token: SelectionToken,
-    pub root: Uuid,
-    pub turn: Uuid,
+    pub root: IntentRecordRef,
+    pub turn: IntentRecordRef,
     pub written: Turn,
 }
 
@@ -414,8 +414,8 @@ impl SelectedNotebookCursor {
             )
             .as_bytes(),
         );
-        let root_revision = root.revision_id;
-        let turn_revision = draft.revision_id;
+        let root_ref = pending::pin(&root)?;
+        let turn_ref = pending::pin(&draft)?;
         let Record::Turn(written) = Ledger::decode(&draft)? else {
             bail!("selected notebook draft absent");
         };
@@ -428,8 +428,8 @@ impl SelectedNotebookCursor {
         )?;
         Ok((!publication.replayed).then_some(AcquiredDraft {
             token: publication.token,
-            root: root_revision,
-            turn: turn_revision,
+            root: root_ref,
+            turn: turn_ref,
             written,
         }))
     }

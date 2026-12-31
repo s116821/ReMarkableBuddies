@@ -749,14 +749,29 @@ impl Opened {
             )));
         }
         let (intent, guidance) = parse_source_submission(&reply, true).map_err(unreadable)?;
+        let notebook = |request: String, export, guidance, handwriting| {
+            self.admit_writer(policy, &request)?;
+            Ok(Intent::Notebook(Box::new(notebook::Request {
+                request,
+                export,
+                guidance,
+                handwriting,
+            })))
+        };
         let (request, outline, export) = match intent {
             SourceIntent::WriterWholeNotebook { request } => {
-                self.admit_writer(policy, &request)?;
-                return Ok(Intent::Notebook(Box::new(notebook::Request {
+                return notebook(request, None, guidance, handwriting);
+            }
+            SourceIntent::WriterExportWholeNotebook {
+                request,
+                separate_note,
+            } => {
+                return notebook(
                     request,
+                    Some(NoteExport::from_separate(separate_note)),
                     guidance,
                     handwriting,
-                })));
+                );
             }
             SourceIntent::WriterCurrentPage { request } => (request, None, None),
             SourceIntent::WriterCircled { request, target } if targets => {

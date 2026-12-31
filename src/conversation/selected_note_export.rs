@@ -11,6 +11,7 @@ use crate::{
         },
         sync::selected::{NotebookPhase, ReaderPreferences, RequestPreferences},
     },
+    writer::notebook::selected::AcquiredDraft,
 };
 pub(crate) use reviewed::ReviewedRegionUnclear;
 use std::{sync::Mutex, time::Instant};
@@ -157,6 +158,7 @@ fn selected_region_association(
 #[derive(Clone, Copy)]
 enum ExportPurpose<'a> {
     Generated(&'a SelectedWriterAcknowledgment, SelectedNoteScope, Uuid),
+    Notebook(&'a AcquiredDraft, Uuid),
     Reviewed(&'a SelectedReviewedSave),
 }
 
@@ -178,6 +180,22 @@ impl<'a> SelectedNoteExport<'a> {
         )
     }
 
+    pub(crate) fn from_notebook(
+        reader: &'a SelectedAdmission,
+        policy: &'a ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        draft: &AcquiredDraft,
+        correlation: Uuid,
+    ) -> Result<Self> {
+        Self::prepare(
+            reader,
+            policy,
+            binding,
+            draft.token.clone(),
+            ExportPurpose::Notebook(draft, correlation),
+        )
+    }
+
     fn prepare(
         reader: &'a SelectedAdmission,
         policy: &'a ReaderPreferences,
@@ -187,6 +205,7 @@ impl<'a> SelectedNoteExport<'a> {
     ) -> Result<Self> {
         let (root, turn, draft) = match purpose {
             ExportPurpose::Generated(ack, _, _) => (&ack.root, &ack.turn, &ack.written),
+            ExportPurpose::Notebook(saved, _) => (&saved.root, &saved.turn, &saved.written),
             ExportPurpose::Reviewed(submitted) => {
                 let draft = submitted.draft().context("Shared note draft absent")?;
                 (submitted.root(), &draft.turn, &draft.written)
@@ -237,6 +256,22 @@ impl<'a> SelectedNoteExport<'a> {
                 let mut pins = vec![root.clone(), binding_ref.clone(), turn.clone(), source_ref.clone()];
                 let (scope, effect) = match purpose {
                     ExportPurpose::Generated(_, scope, effect) => (Some(scope), effect),
+                    ExportPurpose::Notebook(_, correlation) => {
+                        let Record::ArchivedNormalizedSource(archive) = source_record else {
+                            bail!("selected notebook archive absent");
+                        };
+                        ensure!(
+                            archive.document == document
+                                && matches!(archive.selection, TextScope::SuppliedNotebook),
+                            "selected whole-notebook source changed"
+                        );
+                        let effect = crate::writer::stage(draft.exchange, "save-note-effect");
+                        let (note, plan) = reviewed_archived_note(
+                            &p, &mut selected, reads, draft, archive, effect, Some(correlation),
+                        )?;
+                        pins.push(plan);
+                        return Ok((note, pins));
+                    }
                     ExportPurpose::Reviewed(submitted) => {
                         let reviewed = submitted.draft().context("Shared reviewed note absent")?;
                         let user = submitted.user();
@@ -253,7 +288,7 @@ impl<'a> SelectedNoteExport<'a> {
                         pins.push(submitted.user_ref().clone());
                         let effect = crate::writer::stage(user.exchange, "save-note-effect");
                         if let Record::ArchivedNormalizedSource(archive) = source_record {
-                            let (note, plan) = reviewed_archived_note(&p, &mut selected, reads, draft, archive, effect)?;
+                            let (note, plan) = reviewed_archived_note(&p, &mut selected, reads, draft, archive, effect, None)?;
                             pins.push(plan);
                             return Ok((note, pins));
                         }
@@ -304,7 +339,7 @@ impl<'a> SelectedNoteExport<'a> {
                             let owner = selected_region_association(&p, conversation, installed, historical);
                             let id = match purpose {
                                 ExportPurpose::Reviewed(_) => owner.context(ReviewedRegionUnclear)?,
-                                ExportPurpose::Generated(..) => owner?,
+                                _ => owner?,
                             }.unwrap_or(installed.id);
                             (id, InstalledRegion::correlation(id))
                         };

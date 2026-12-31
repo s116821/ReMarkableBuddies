@@ -14,12 +14,15 @@ use std::{
 };
 
 const REQUEST: &str = "Make a note from this whole notebook.";
+const SAVE: &str = "Save a note from this whole notebook.";
+const SEPARATE: &str = "Save a separate note from this whole notebook.";
 const DRAFT: &str = "# Study note\n\nThe first and last examples agree.";
 
 struct NotebookModel<'a> {
     observed: PathBuf,
     opened: &'a dyn Fn(Uuid) -> Result<()>,
     calls: &'a Cell<usize>,
+    route: Value,
     payload: Value,
     images: usize,
 }
@@ -58,7 +61,7 @@ impl LLMEngine for NotebookModel<'_> {
         match call {
             0 => {
                 (self.opened)(std::fs::read_to_string(&self.observed)?.parse()?)?;
-                Ok(json!({"intent":"writer-whole-notebook","request":REQUEST}).to_string())
+                Ok(self.route.to_string())
             }
             1 => {
                 assert_eq!(input["protocol"], "writer-notebook-page-evidence-v1");
@@ -70,7 +73,7 @@ impl LLMEngine for NotebookModel<'_> {
                 ]}).to_string())
             }
             2 => {
-                assert_eq!(input["request"], REQUEST);
+                assert_eq!(input["request"], self.route["request"]);
                 let parts = &input["chunk"]["authoritative"];
                 assert_eq!(parts[0]["text"], "First example");
                 assert_eq!(parts[1]["text"], "Last example");
@@ -90,7 +93,18 @@ impl LLMEngine for NotebookModel<'_> {
 
 #[test]
 fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<()> {
-    for complete in [true, false] {
+    for (prompt, complete) in [
+        (REQUEST, true),
+        (REQUEST, false),
+        (SAVE, true),
+        (SEPARATE, true),
+    ] {
+        let export = prompt != REQUEST;
+        let route = if export {
+            json!({"intent":"writer-export-whole-notebook","request":prompt,"separate_note":prompt == SEPARATE})
+        } else {
+            json!({"intent":"writer-whole-notebook","request":prompt})
+        };
         let SharedReaderFixture {
             store,
             document,
@@ -99,7 +113,14 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             group_binding,
             storage,
             ..
-        } = shared_reader_fixture_with_writer(true)?;
+        } = if export {
+            shared_reader_fixture_with_settings(
+                json!({"reader_enabled":true,"writer_enabled":true,"export_destination":"capacities"}),
+                false,
+            )?
+        } else {
+            shared_reader_fixture_with_writer(true)?
+        };
         let [first, last] = [Uuid::new_v4(), Uuid::new_v4()];
         let root = storage.0.join("xochitl");
         let scenes = root.join(document.to_string());
@@ -129,6 +150,13 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             group_binding,
             |_| panic!("unexpected transport"),
         )?;
+        if export {
+            assert_eq!(
+                policy.config().export_destination(),
+                crate::config::product::ExportDestination::Capacities
+            );
+            assert!(policy.config().capacities_export.is_none());
+        }
         let writes = Rc::new(RefCell::new(Vec::new()));
         let saved = Rc::new(RefCell::new(Vec::new()));
         let output = FirstAnswerFixture {
@@ -142,11 +170,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         let target = Cell::new(None);
         let calls = Cell::new(0);
         let opened = |buddy| {
-            let expected = format!(
-                "{FIRST_PAGE_HEADING}Q: {REQUEST}\n\nA: I couldn't read the entire notebook. No note was made.\n"
-            );
-            assert_eq!(writes.borrow().concat(), expected);
-            assert_eq!(saved.borrow().concat(), expected);
+            assert_eq!(writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
             target.set(Some(buddy));
             // The editor has inserted Buddy in the middle. Only the originals have saved ink.
             let rows: Vec<_> = [first, buddy, last]
@@ -175,19 +199,21 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                     observed,
                     opened: &opened,
                     calls: &calls,
+                    route,
                     payload: Value::Null,
                     images: 0,
                 },
             )
         });
-        if complete {
+        let answer = if complete {
             result?;
             assert_eq!(calls.get(), 4);
-            let expected = format!(
-                "{FIRST_PAGE_HEADING}Q: {REQUEST}\n\nA: Study note\n\nThe first and last examples agree.\n"
-            );
-            assert_eq!(writes.borrow().concat(), expected);
-            assert_eq!(saved.borrow().concat(), expected);
+            let mut body = String::from("Study note\n\nThe first and last examples agree.");
+            if export {
+                // This status is reached only after preparing the selected notebook journal.
+                body.push_str("\n\nDraft saved. The configured note destination is unavailable.");
+            }
+            body
         } else {
             let error = result.expect_err("partial notebook produced a draft");
             assert!(
@@ -195,8 +221,11 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                 "{error:#}"
             );
             assert_eq!(calls.get(), 1);
-            assert_eq!(writes.borrow().as_slice(), [FIRST_PAGE_HEADING]);
-        }
+            String::from("I couldn't read the entire notebook. No note was made.")
+        };
+        let expected = format!("{FIRST_PAGE_HEADING}Q: {prompt}\n\nA: {answer}\n");
+        assert_eq!(writes.borrow().concat(), expected);
+        assert_eq!(saved.borrow().concat(), expected);
         let paths = store.paths.clone();
         drop(store);
         let reopened = Store::open(paths)?;
@@ -228,7 +257,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             anyhow::bail!("expected one Writer exchange")
         };
         assert_eq!(request.role, Role::User);
-        assert_eq!(request.text.as_deref(), Some(REQUEST));
+        assert_eq!(request.text.as_deref(), Some(prompt));
         assert_eq!(draft.exchange, request.exchange);
         assert_eq!(draft.mode, Mode::Writer);
         assert_eq!(draft.role, Role::Assistant);

@@ -220,6 +220,8 @@ fn original(
 struct StageRunner<'a, E> {
     writer: &'a SelectedAdmission,
     preferences: &'a RequestPreferences,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    reader_policy: Option<&'a crate::storage::sync::selected::ReaderPreferences>,
     memory: Option<(&'a dyn Provider, &'a QueryResult, &'a SelectionToken)>,
     deadline: Instant,
     command_timeout: Option<Duration>,
@@ -249,6 +251,8 @@ impl<E: LLMEngine> StageRunner<'_, E> {
         let Self {
             writer,
             preferences,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            reader_policy,
             memory,
             deadline: request_deadline,
             command_timeout,
@@ -350,6 +354,10 @@ impl<E: LLMEngine> StageRunner<'_, E> {
                                     "selected notebook adapter cannot finish within the original deadline"
                                 );
                             }
+                            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                            if let Some(policy) = reader_policy {
+                                policy.start_model_wait()?;
+                            }
                             invoked = true;
                             report.local_invocations += 1;
                             submit()
@@ -367,6 +375,10 @@ impl<E: LLMEngine> StageRunner<'_, E> {
                         .0
                         .execute_with_deadline(&mut || progress(false), &mut handoff, deadline)
                 };
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                if let Some(policy) = reader_policy.filter(|_| invoked) {
+                    policy.finish_model_wait();
+                }
                 let _ = progress(true);
                 Some(if invoked {
                     response
@@ -424,6 +436,8 @@ impl<E: LLMEngine> StageRunner<'_, E> {
 struct Invocation<'a> {
     writer: &'a SelectedAdmission,
     preferences: &'a RequestPreferences,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    reader_policy: Option<&'a crate::storage::sync::selected::ReaderPreferences>,
     memory: Option<&'a dyn Provider>,
     request: &'a Request,
     selected: &'a NotebookSelection<'a>,
@@ -440,6 +454,8 @@ fn run_prepared(
     let Invocation {
         writer,
         preferences,
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        reader_policy,
         memory,
         request,
         selected,
@@ -543,6 +559,8 @@ fn run_prepared(
         let mut runner = StageRunner {
             writer,
             preferences,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            reader_policy,
             memory,
             deadline,
             command_timeout: (!matches!(request, Request::GenerateAcquiredNotebook { .. }))
@@ -790,6 +808,8 @@ pub(crate) fn run_acquired(
             memory: memory.as_deref(),
             request,
             selected: &selected,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            reader_policy: Some(policy),
             deadline: policy.deadline(),
             progress,
         },
@@ -886,6 +906,11 @@ pub(crate) fn run(config_path: Option<PathBuf>, input: Input) -> Report {
                             memory: memory.as_deref(),
                             request: &input.notebook,
                             selected: &input.selection(),
+                            #[cfg(all(
+                                target_os = "linux",
+                                feature = "installed-resident-output"
+                            ))]
+                            reader_policy: None,
                             deadline: started + Duration::from_secs(600),
                             progress: &mut |_| Ok(()),
                         },
@@ -953,6 +978,8 @@ pub(crate) fn run_fixture_canceled(
             memory,
             request: &input.notebook,
             selected: &selected,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            reader_policy: None,
             deadline: started + Duration::from_secs(600),
             progress: &mut |_| Ok(()),
         },

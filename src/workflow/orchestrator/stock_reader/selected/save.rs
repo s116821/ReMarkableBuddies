@@ -42,6 +42,31 @@ pub(super) fn stock_note(
     )
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(in crate::workflow) fn resident_notebook(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    draft: &crate::writer::notebook::selected::AcquiredDraft,
+    choice: NoteExport,
+    check_source: &(dyn Fn() -> Result<()> + Sync),
+) -> (SelectionToken, &'static str) {
+    let ledger = Ledger::new(reader.writer_store().clone());
+    let source = &binding.receipt().source;
+    let correlation = match choice {
+        NoteExport::Update => NoteScope::Notebook.correlation(source.document, source.page),
+        NoteExport::Separate => NoteScope::Notebook.separate(draft.written.exchange),
+    };
+    configured(
+        &ledger,
+        policy,
+        draft.token.clone(),
+        || SelectedNoteExport::from_notebook(reader, policy, binding, draft, correlation),
+        check_source,
+        || destination(&ledger, policy),
+    )
+}
+
 pub(in crate::workflow) fn resident_note(
     reader: &SelectedAdmission,
     policy: &ReaderPreferences,
