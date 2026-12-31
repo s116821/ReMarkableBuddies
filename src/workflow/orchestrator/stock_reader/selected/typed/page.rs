@@ -5,13 +5,31 @@ use crate::workflow::orchestrator::stock_reader::typed::{
 };
 use crate::{
     conversation::{
-        selected_reader_output::reader_scene_operation, selected_reviewed_save::WriterDisplay,
-        SelectedDomainProjection, SelectedReaderAcknowledgment, SelectedWriterAcknowledgment,
+        notebook::{selected::AcquiredDraft, NotebookPlan},
+        selected_reader_output::reader_scene_operation,
+        selected_reviewed_save::WriterDisplay,
+        IntentRecordRef, SelectedDomainProjection, SelectedReaderAcknowledgment,
+        SelectedWriterAcknowledgment,
     },
     storage::selection::SelectedEffectPin,
     workflow::resident_source::SelectedFirstOutputTarget,
 };
 use remarkable_open_sdk::native_adapter::{Reply, RuntimeIdentity, TextInsertion};
+
+#[derive(Clone, Copy)]
+pub(super) enum WriterOutput<'a> {
+    Inline(&'a SelectedWriterAcknowledgment),
+    Notebook(&'a AcquiredDraft),
+}
+
+impl<'a> WriterOutput<'a> {
+    fn parts(self) -> (&'a Turn, &'a IntentRecordRef, &'a IntentRecordRef) {
+        match self {
+            Self::Inline(draft) => (&draft.written, &draft.root, &draft.turn),
+            Self::Notebook(draft) => (&draft.written, &draft.root, &draft.turn),
+        }
+    }
+}
 
 pub(super) struct Question<'a> {
     target: &'a StockOutputTarget<'a>,
@@ -360,7 +378,7 @@ impl<'a> Question<'a> {
         workflow: &mut Workflow,
         input: &mut RequestInput,
         token: &SelectionToken,
-        (draft, about): (&SelectedWriterAcknowledgment, Option<&str>),
+        (draft, about): (WriterOutput<'_>, Option<&str>),
         identity: &RuntimeIdentity,
     ) -> Result<Option<StockTypedBaseline>> {
         let editor = crate::workflow::resident_source::editor::matches_preview(identity)
@@ -385,7 +403,7 @@ impl<'a> Question<'a> {
             &scope.reader,
             saved,
             &scope.binding,
-            draft.root.revision_id,
+            draft.parts().1.revision_id,
             page,
             display,
         )?))
@@ -653,14 +671,30 @@ pub(super) fn arm_unconfirmed(
 pub(super) fn pin_writer_output<'a>(
     scope: &'a SharedStockReader,
     token: &SelectionToken,
-    draft: &SelectedWriterAcknowledgment,
+    draft: WriterOutput<'_>,
 ) -> Result<SelectedEffectPin<'a>> {
     let user = scope.user();
-    let written = &draft.written;
+    let (written, root, turn) = draft.parts();
     let binding = scope.binding.receipt();
     let binding_id = Ledger::binding_id(binding.observed_document, binding.observed_page);
-    let finish = crate::writer::stage(user.exchange, "finish");
-    let operation = crate::writer::stage(draft.turn.revision_id, "selected-typed-writer-output");
+    let finish = match draft {
+        WriterOutput::Inline(draft) => {
+            let operation = crate::writer::stage(user.exchange, "finish");
+            ensure!(
+                draft.receipt.acknowledgment.operation == operation,
+                "Shared Writer output receipt changed"
+            );
+            operation
+        }
+        WriterOutput::Notebook(draft) => {
+            ensure!(
+                &draft.token == token,
+                "Shared notebook output token changed"
+            );
+            NotebookPlan::finalization(NotebookPlan::identity(user.exchange))
+        }
+    };
+    let operation = crate::writer::stage(turn.revision_id, "selected-typed-writer-output");
     ensure!(
         scope.policy.config().admits_writer(false)
             && written.id == crate::writer::stage(user.exchange, "draft")
@@ -668,8 +702,7 @@ pub(super) fn pin_writer_output<'a>(
             && written.exchange == user.exchange
             && written.mode == Mode::Writer
             && written.role == Role::Assistant
-            && written.outcome == Outcome::Generated
-            && draft.receipt.acknowledgment.operation == finish,
+            && written.outcome == Outcome::Generated,
         "Shared Writer draft differs from the submitted question"
     );
     let mut reads = scope.policy.reads(ReaderPhase::Result)?;
@@ -683,9 +716,9 @@ pub(super) fn pin_writer_output<'a>(
         ensure!(
             snapshot.transaction.operation == finish
                 && projection.current_reference(Namespace::Conversation, user.conversation)?
-                    == draft.root
-                && projection.current_reference(Namespace::Conversation, written.id)? == draft.turn
-                && matches!(projection.exact_reference(&draft.turn)?, Record::Turn(turn) if turn == written)
+                    == *root
+                && projection.current_reference(Namespace::Conversation, written.id)? == *turn
+                && matches!(projection.exact_reference(turn)?, Record::Turn(current) if current == written)
                 && projection
                     .current_reference(Namespace::Conversation, binding_id)?
                     .revision_id
@@ -764,16 +797,13 @@ pub(super) fn claim_question<'a>(
 }
 
 pub(super) fn writer_tail(
-    draft: &SelectedWriterAcknowledgment,
+    draft: WriterOutput<'_>,
     about: Option<&str>,
     editor: Option<(&native_text::NativeText, &Selection, &str)>,
     can_type: impl FnOnce(&str) -> bool,
 ) -> Result<(String, Option<TextInsertion>, WriterDisplay)> {
-    let markdown = draft
-        .written
-        .text
-        .as_deref()
-        .context("Missing Writer draft")?;
+    let (written, _, turn) = draft.parts();
+    let markdown = written.text.as_deref().context("Missing Writer draft")?;
     let full = format_answer_after_question(&writer_draft_text(markdown, about)?);
     let insertion = |text: &str| match editor {
         Some((previous, opened, prefix)) => {
@@ -782,7 +812,7 @@ pub(super) fn writer_tail(
         None => Ok(None),
     };
     let edit = insertion(&full)?;
-    let revision = draft.turn.revision_id;
+    let revision = turn.revision_id;
     if edit.is_some() || can_type(&full) {
         return Ok((full, edit, WriterDisplay::Draft(revision)));
     }

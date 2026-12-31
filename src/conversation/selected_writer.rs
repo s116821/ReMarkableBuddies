@@ -354,7 +354,7 @@ fn validate_document(
     );
     Ok(())
 }
-fn add_receipt(
+pub(super) fn add_receipt(
     records: &mut Vec<Envelope>,
     operation: Uuid,
     actor: Uuid,

@@ -108,17 +108,7 @@ impl FrozenNotebookPayloads {
         )
     }
 
-    pub(super) fn new_with_memory_part(
-        source: &ValidatedNotebook,
-        archive: &ArchivedNormalizedSource,
-        context: PayloadContext<'_>,
-        reducer_images: crate::conversation::receiving::images::Images,
-        memory: Option<String>,
-    ) -> Result<Self> {
-        Self::freeze(source, archive, context, reducer_images, memory, None)
-    }
-
-    fn freeze(
+    pub(super) fn freeze(
         source: &ValidatedNotebook,
         archive: &ArchivedNormalizedSource,
         context: PayloadContext<'_>,

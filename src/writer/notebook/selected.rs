@@ -27,6 +27,14 @@ use crate::{
     },
     LLMEngine,
 };
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+use crate::{
+    conversation::{
+        selected_reviewed_save::{SelectedReaderRequest, SelectedSubmittedReader},
+        SelectedBindingCandidate,
+    },
+    storage::sync::selected::ReaderPreferences,
+};
 use anyhow::Context;
 use std::{
     path::PathBuf,
@@ -108,12 +116,13 @@ struct Original {
     images: crate::conversation::receiving::images::Images,
 }
 
-fn prepare_phase(request: &Request) -> NotebookPhase {
-    // The installed path has already admitted the capture and recognized the
-    // request. Keep spending that same request's result allowance.
-    match request {
-        Request::GenerateAcquiredNotebook { .. } => NotebookPhase::Publication,
-        _ => NotebookPhase::Admission,
+fn prepare_phase(head: NotebookHead<'_>) -> NotebookPhase {
+    // Both installed paths have already admitted the request. Keep spending
+    // that same request's result allowance, including on typed refinements.
+    match head {
+        NotebookHead::Command { .. } => NotebookPhase::Admission,
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        NotebookHead::Opened(_) | NotebookHead::Submitted { .. } => NotebookPhase::Publication,
     }
 }
 
@@ -147,7 +156,7 @@ fn original(
     preferences.with_notebook_phase(
         writer,
         None,
-        prepare_phase(request),
+        prepare_phase(selected.head),
         None,
         |store, reads| {
             let (mut snapshot, projection, _) = initial_snapshot(writer, store, selected, reads)?;
@@ -199,13 +208,29 @@ fn original(
                     == writer.scope().key_sha256,
                 "selected notebook document differs"
             );
-            let (history, images) = context_and_images(
-                &mut snapshot,
-                &projection,
-                request.conversation(),
-                range,
-                reads,
-            )?;
+            let (history, images) = match selected.head {
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                NotebookHead::Submitted { context, .. } => {
+                    // The editor already froze the history before this Submit.
+                    // Supply the Markdown once, separately as selected_draft.
+                    let draft = prior.as_ref().context("missing notebook draft")?;
+                    let history = context
+                        .context
+                        .history()
+                        .iter()
+                        .filter(|turn| *turn != draft)
+                        .cloned()
+                        .collect();
+                    (history, context.images.clone())
+                }
+                _ => context_and_images(
+                    &mut snapshot,
+                    &projection,
+                    request.conversation(),
+                    range,
+                    reads,
+                )?,
+            };
             Ok(Original {
                 token: snapshot.token,
                 source,
@@ -500,8 +525,17 @@ fn run_prepared(
                 provider.require_selected_writer(writer)?;
                 let mut query = crate::memory::Query::new(text.to_owned(), crate::writer::now());
                 query.document = Some(original.archive.document);
-                query.validate()?;
-                let view = provider.query_selected_notebook(&query, calls)?;
+                let view = match selected.head {
+                    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                    NotebookHead::Submitted { .. } => provider.query_selected_composer(
+                        &query,
+                        crate::memory::selected::notebook_budget(calls)?,
+                    )?,
+                    _ => {
+                        query.validate()?;
+                        provider.query_selected_notebook(&query, calls)?
+                    }
+                };
                 ensure!(view.selected(), "notebook memory must be selected");
                 Ok::<_, anyhow::Error>(view)
             })
@@ -511,7 +545,12 @@ fn run_prepared(
             .map(|view| crate::writer::selected::encode_memory(view, original.archive.document))
             .transpose()?
             .flatten();
-        let payloads = FrozenNotebookPayloads::new_with_memory_part(
+        let handwritten = match selected.head {
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            NotebookHead::Submitted { context, .. } => Some(&context.context.handwritten),
+            _ => None,
+        };
+        let payloads = FrozenNotebookPayloads::freeze(
             &original.source,
             &original.archive,
             PayloadContext {
@@ -529,11 +568,12 @@ fn run_prepared(
             },
             original.images,
             memory_part,
+            handwritten,
         )?;
         let memory = memory
             .zip(view.as_ref())
             .map(|(provider, view)| (provider, view, &original.token));
-        let phase = prepare_phase(request);
+        let phase = prepare_phase(selected.head);
         progress(false)?;
         let Some(cursor) = preferences.with_notebook_phase(
             writer,
@@ -574,7 +614,7 @@ fn run_prepared(
             reader_policy,
             memory,
             deadline,
-            command_timeout: (!matches!(request, Request::GenerateAcquiredNotebook { .. }))
+            command_timeout: matches!(selected.head, NotebookHead::Command { .. })
                 .then_some(timeout),
             engine,
             canceled,
@@ -780,53 +820,140 @@ pub(crate) enum AcquiredOutcome {
     Failed(FailedStage),
 }
 
+/// Keep the submitted exchange and its selected archive. The open notebook
+/// may have changed since the first draft, so never capture it again here.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_submitted(
+    writer: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    claimed: &SelectionToken,
+    submitted: &SelectedSubmittedReader,
+    context: &SelectedReaderRequest,
+    engine: &mut impl LLMEngine,
+    memory: Option<&dyn Provider>,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<AcquiredOutcome> {
+    let user = submitted.user();
+    let draft = submitted
+        .draft()
+        .filter(|draft| draft.notebook)
+        .context("missing submitted notebook draft")?;
+    ensure!(
+        context.context.request() == user
+            && submitted.visit().document == policy.admitted_document()?
+            && claimed.scope() == writer.scope(),
+        "notebook revision differs from the submitted question"
+    );
+    let request = Request::RefineNotebook(Box::new(command::Refine {
+        conversation: user.conversation,
+        operation: user.exchange,
+        request: user
+            .text
+            .clone()
+            .context("missing notebook revision text")?,
+        draft: draft.written.id,
+        max_model_calls: MAX_CALLS,
+        history_range: None,
+    }));
+    let selected = NotebookSelection {
+        head: NotebookHead::Submitted {
+            binding,
+            submitted,
+            claimed,
+            context,
+        },
+        prior: Some((draft.source.clone(), draft.turn.clone())),
+    };
+    progress()?;
+    run_installed(
+        writer,
+        policy,
+        &request,
+        &selected,
+        None,
+        engine,
+        memory,
+        &mut |_| progress(),
+    )
+}
+
 /// Continue an already opened Shared conversation. This is an in-memory
 /// acquisition under the Reader's policy, never a saved command or retry.
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_acquired(
     writer: &SelectedAdmission,
-    policy: &crate::storage::sync::selected::ReaderPreferences,
+    policy: &ReaderPreferences,
     token: &SelectionToken,
-    binding: &crate::conversation::SelectedBindingCandidate,
+    binding: &SelectedBindingCandidate,
     request: &Request,
     frozen: ValidatedNotebook,
     engine: &mut impl LLMEngine,
     progress: &mut dyn FnMut(bool) -> Result<()>,
 ) -> Result<AcquiredOutcome> {
-    request.preflight()?;
-    policy.require_unfenced_document()?;
-    let preferences = policy.writer_preferences();
-    let config = preferences.config();
-    ensure_selected_config(config)?;
     ensure!(
         matches!(request, Request::GenerateAcquiredNotebook { .. })
             && binding.receipt().conversation == request.conversation()
             && binding.receipt().observed_document == frozen.document().document
             && frozen.document().document == policy.admitted_document()?
             && binding.selection() == token
-            && token.scope() == writer.scope()
-            && config.admits_writer(false),
+            && token.scope() == writer.scope(),
         "invalid acquired Shared notebook request"
     );
     let selected = NotebookSelection {
         head: NotebookHead::Opened(binding),
         prior: None,
     };
-    let original = original(writer, preferences, request, &selected, Some(frozen))?;
+    let config = policy.writer_preferences().config();
     let memory = config
         .memory
         .enabled
         .then(|| crate::memory::configured(writer.writer_store().clone(), &config.memory))
         .transpose()?;
+    run_installed(
+        writer,
+        policy,
+        request,
+        &selected,
+        Some(frozen),
+        engine,
+        memory.as_deref(),
+        progress,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[allow(clippy::too_many_arguments)]
+fn run_installed(
+    writer: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    request: &Request,
+    selected: &NotebookSelection<'_>,
+    frozen: Option<ValidatedNotebook>,
+    engine: &mut impl LLMEngine,
+    memory: Option<&dyn Provider>,
+    progress: &mut dyn FnMut(bool) -> Result<()>,
+) -> Result<AcquiredOutcome> {
+    request.preflight()?;
+    policy.require_unfenced_document()?;
+    policy.require_result_time()?;
+    let preferences = policy.writer_preferences();
+    let config = preferences.config();
+    ensure_selected_config(config)?;
+    ensure!(
+        config.admits_writer(false) && config.memory.enabled == memory.is_some(),
+        "Shared notebook preferences changed"
+    );
+    let original = original(writer, preferences, request, selected, frozen)?;
     let (report, draft, failed_stage) = run_prepared(
         Invocation {
             writer,
             preferences,
-            memory: memory.as_deref(),
+            memory,
             request,
-            selected: &selected,
-            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            selected,
             reader_policy: Some(policy),
             deadline: policy.deadline(),
             progress,

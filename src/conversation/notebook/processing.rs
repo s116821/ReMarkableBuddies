@@ -75,6 +75,12 @@ impl NotebookPlan {
             format!("urn:rmb:writer-notebook-plan:v1:{operation}").as_bytes(),
         )
     }
+    pub(crate) fn finalization(plan_id: Uuid) -> Uuid {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("urn:rmb:writer-notebook-transition:v1:{plan_id}:finalize").as_bytes(),
+        )
+    }
     pub fn core_identity(&self) -> Result<String> {
         Ok(digest(&serde_json::to_vec(&serde_json::json!([
             "writer-notebook-plan-v1",
