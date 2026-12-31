@@ -23,7 +23,7 @@ use crate::{
 };
 use std::{path::Path, sync::Arc};
 
-mod save;
+pub(in crate::workflow) mod save;
 mod typed;
 pub use typed::{SharedStockReader, SharedStockSave};
 mod writer;

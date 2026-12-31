@@ -3,12 +3,18 @@ use super::*;
 use target::{RecordRef, SourceTarget, TargetState, Understanding};
 
 #[derive(PartialEq, Eq)]
+enum CapturedPage {
+    Stock(Uuid),
+    Resident(Uuid),
+}
+
+#[derive(PartialEq, Eq)]
 struct RegionalOrigin {
     target: Box<SourceTarget>,
     reference: RecordRef,
     state: IntentRecordRef,
     document: Uuid,
-    stock_page: Option<Uuid>,
+    page: Option<CapturedPage>,
 }
 
 pub(crate) struct RegionalImage {
@@ -99,21 +105,29 @@ impl SelectedAdmission {
             .context("regional geometry absent")?;
         let dimensions = origin.target.source.dimensions;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        let captured =
-            if for_export || (origin.stock_page.is_some() && geometry.components.len() == 1) {
-                Some(target::InstalledRegionCapture::from_png(
+        let captured = {
+            // A native draft keeps its existing target identity. Only an
+            // explicit Save needs a physical footprint for note association.
+            let page = match &origin.page {
+                Some(CapturedPage::Stock(page)) if for_export || geometry.components.len() == 1 => {
+                    Some(*page)
+                }
+                Some(CapturedPage::Resident(page)) if for_export => Some(*page),
+                None if for_export => bail!("regional export needs an installed capture"),
+                _ => None,
+            };
+            page.map(|page| {
+                target::InstalledRegionCapture::from_png(
                     origin.document,
-                    origin
-                        .stock_page
-                        .context("regional export needs a stock capture")?,
+                    page,
                     dimensions,
                     &original,
                     geometry.clone(),
                     progress,
-                )?)
-            } else {
-                None
-            };
+                )
+            })
+            .transpose()?
+        };
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let captured: Option<target::InstalledRegionCapture> = {
             ensure!(!for_export, "stock regional export is unavailable");
@@ -243,10 +257,17 @@ impl SelectedAdmission {
             document == source_document,
             "regional historical document differs"
         );
-        let stock_page = match &source {
+        let page = match &source {
             Record::Source(image) if image.purpose == "writer-saved-source" => {
                 stock_capture_page(&p, user, image)?;
-                Some(image.observation.page)
+                Some(CapturedPage::Stock(image.observation.page))
+            }
+            Record::ResidentCapture(capture) => {
+                ensure!(
+                    capture.turn == user.id && capture.before.document == document,
+                    "regional capture differs from the source turn"
+                );
+                Some(CapturedPage::Resident(capture.before.page))
             }
             _ => None,
         };
@@ -294,7 +315,7 @@ impl SelectedAdmission {
                 reference: reference.clone(),
                 state,
                 document,
-                stock_page,
+                page,
             },
             original,
         ))

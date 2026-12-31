@@ -2,7 +2,9 @@
 use super::super::{
     conversation_dispatch::followup_research,
     orchestrator::{
+        current_page_writer::NoteExport,
         source_recognition::{parse_source_submission, routing_with_reader_prompt, SourceIntent},
+        stock_reader::selected_save,
         AnalysisResult, BoundContext, Orchestrator,
     },
     resident_output::development::NativeOutputBackend,
@@ -158,6 +160,7 @@ struct WriterIntent {
     request: String,
     guidance: Option<String>,
     outline: Option<Candidate>,
+    export: Option<NoteExport>,
     handwriting: Option<ConfirmedContext>,
 }
 
@@ -723,9 +726,28 @@ impl Opened {
             )));
         }
         let (intent, guidance) = parse_source_submission(&reply, true).map_err(unreadable)?;
-        let (request, outline) = match intent {
-            SourceIntent::WriterCurrentPage { request } => (request, None),
-            SourceIntent::WriterCircled { request, target } if targets => (request, Some(target)),
+        let (request, outline, export) = match intent {
+            SourceIntent::WriterCurrentPage { request } => (request, None, None),
+            SourceIntent::WriterCircled { request, target } if targets => {
+                (request, Some(target), None)
+            }
+            SourceIntent::WriterExportCurrentPage {
+                request,
+                separate_note,
+            } => (
+                request,
+                None,
+                Some(NoteExport::from_separate(separate_note)),
+            ),
+            SourceIntent::WriterExportCircled {
+                request,
+                target,
+                separate_note,
+            } if targets => (
+                request,
+                Some(target),
+                Some(NoteExport::from_separate(separate_note)),
+            ),
             SourceIntent::Reader {
                 reading: Some(text),
             } => {
@@ -770,6 +792,7 @@ impl Opened {
             request,
             guidance,
             outline,
+            export,
             handwriting,
         })))
     }
@@ -845,8 +868,10 @@ impl Opened {
             request,
             guidance,
             outline,
+            export,
             handwriting,
         } = note;
+        let regional = outline.is_some();
         let about = outline.as_ref().map(Candidate::about).transpose()?;
         let (_, page) = capture.writer_page_input()?;
         let preferences = policy.writer_preferences();
@@ -872,7 +897,7 @@ impl Opened {
             model: &model_profile,
             page,
             outline,
-            for_export: false,
+            for_export: export.is_some(),
         }
         .generate(
             reader,
@@ -909,13 +934,39 @@ impl Opened {
                 && draft.outcome == crate::conversation::Outcome::Generated,
             "published Writer draft differs from the opened conversation"
         );
+        let workflow = runtime.into_inner();
+        let (token, message) = if let Some(choice) = export {
+            workflow.check_request_progress()?;
+            let owner = workflow
+                .resident_source
+                .as_mut()
+                .context("selected source owner absent")?;
+            let health = workflow
+                .service_health
+                .as_mut()
+                .context("selected service health absent")?;
+            owner.resume_after_recognition(health, policy.deadline())?;
+            owner.confirm_selected_neighbor(health, &page.target, policy.deadline())?;
+            let (token, message) = selected_save::resident_note(
+                reader,
+                policy,
+                &page.binding,
+                publication.token,
+                &acknowledgment,
+                regional,
+                choice,
+            );
+            (token, Some(message))
+        } else {
+            (publication.token, None)
+        };
         present_writer(
-            runtime.into_inner(),
+            workflow,
             policy,
             reader,
             page,
-            publication.token,
-            (&request, about.as_deref()),
+            token,
+            (&request, about.as_deref(), message),
             &acknowledgment,
         )
     }
@@ -927,7 +978,7 @@ fn present_writer(
     reader: &SelectedAdmission,
     page: FirstAnswerPage,
     token: SelectionToken,
-    (request, about): (&str, Option<&str>),
+    (request, about, message): (&str, Option<&str>, Option<&str>),
     acknowledgment: &crate::conversation::SelectedWriterAcknowledgment,
 ) -> Result<()> {
     use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
@@ -949,7 +1000,7 @@ fn present_writer(
         .text
         .as_deref()
         .context("published Writer draft has no text")?;
-    let draft = crate::conversation_layout::writer_draft_text(markdown, about)?;
+    let (draft, fallback) = selected_save::draft_display(markdown, about, message)?;
     let full = format_exchange(request, draft);
     let (source, operation) = if let Some(previous) = &page.reused {
         (
@@ -992,7 +1043,7 @@ fn present_writer(
     let (text, draft) = if fits {
         (full.as_str(), Some((reader, acknowledgment)))
     } else {
-        ("Full draft saved in Buddy history.\n", None)
+        (fallback.as_str(), None)
     };
 
     let [catalog, preference] = policy.gates();

@@ -1156,6 +1156,17 @@ fn shared_reader_fixture_with_handwriting(
     writer_enabled: bool,
     handwriting_enabled: bool,
 ) -> Result<SharedReaderFixture> {
+    shared_reader_fixture_with_settings(
+        json!({"reader_enabled":true,"writer_enabled":writer_enabled}),
+        handwriting_enabled,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn shared_reader_fixture_with_settings(
+    settings: serde_json::Value,
+    handwriting_enabled: bool,
+) -> Result<SharedReaderFixture> {
     let mut f = CorrectionFixture::new();
     crate::storage::target_generation::prepare(
         Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
@@ -1190,7 +1201,6 @@ fn shared_reader_fixture_with_handwriting(
     ));
     super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
     let path = f.storage.0.join("shared-reader.json");
-    let settings = json!({"reader_enabled":true,"writer_enabled":writer_enabled});
     let mut config = json!({
         "paths": f.a.paths, "reader":{"selection": scope},
         "product_settings":settings, "research_policy":"disabled"
@@ -1227,7 +1237,11 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_native_writer_draft_can_be_saved_and_followed_up() -> Result<()> {
-    check_installed_selected_writer_first_draft(&[FirstDraft::NativeSave, FirstDraft::Circled])
+    check_installed_selected_writer_first_draft(&[
+        FirstDraft::NativeSave,
+        FirstDraft::Circled,
+        FirstDraft::DirectSave,
+    ])
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1236,6 +1250,7 @@ enum FirstDraft {
     Oversized,
     NativeSave,
     Circled,
+    DirectSave,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1267,6 +1282,10 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         "Make a note from the circle",
         "Draft another note from the circle",
     ];
+    const DIRECT_SAVE: [&str; 2] = [
+        "Save a note from the circle",
+        "Save a separate note from this page",
+    ];
 
     struct WriterModel<'a> {
         observed: PathBuf,
@@ -1276,6 +1295,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         writes: &'a RefCell<Vec<String>>,
         prior_writes: usize,
         circled: Option<&'a str>,
+        direct_save: bool,
         regional_instruction: bool,
         images: Vec<String>,
         source: Vec<u8>,
@@ -1322,12 +1342,25 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
             Ok(match (call, self.circled) {
                 (0, Some(request)) => {
                     self.source = STANDARD.decode(self.images.last().context("missing source")?)?;
-                    json!({
-                        "intent": "writer-circled", "request": request,
-                        "target": reader_metadata_fixture(request, true)["target"]
-                    })
+                    let reading = reader_metadata_fixture(request, true);
+                    if self.direct_save {
+                        json!({
+                            "intent": "writer-export-circled", "request": request,
+                            "target": reading["target"], "separate_note": false
+                        })
+                    } else {
+                        json!({
+                            "intent": "writer-circled", "request": request,
+                            "target": reading["target"]
+                        })
+                    }
                     .to_string()
                 }
+                (0, None) if self.direct_save => json!({
+                    "intent": "writer-export-current-page", "request": DIRECT_SAVE[1],
+                    "separate_note": true
+                })
+                .to_string(),
                 (0, None) => {
                     json!({"intent": "writer-current-page", "request": REQUEST}).to_string()
                 }
@@ -1366,7 +1399,17 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
     for case in cases {
         let oversized = matches!(case, FirstDraft::Oversized);
         let native_save = matches!(case, FirstDraft::NativeSave);
-        let circled = matches!(case, FirstDraft::Circled);
+        let direct_save = matches!(case, FirstDraft::DirectSave);
+        let requests: &[&str] = match case {
+            FirstDraft::Circled => &CIRCLED,
+            FirstDraft::DirectSave => &DIRECT_SAVE,
+            _ => &[REQUEST],
+        };
+        let reuse = requests.len() > 1;
+        let request_scope = |i| {
+            let circled = matches!(case, FirstDraft::Circled) || (direct_save && i == 0);
+            (circled, if circled { "About: arithmetic\n\n" } else { "" })
+        };
         let markdown = if oversized {
             format!("# Draft\n\n**{}**", "x ".repeat(800).trim_end())
         } else if native_save {
@@ -1382,9 +1425,17 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
             scope,
             path,
             ..
-        } = shared_reader_fixture_with_handwriting(true, native_save || circled)?;
+        } = if direct_save {
+            // No grant in this fixture. Never use the ambient Mem credentials.
+            shared_reader_fixture_with_settings(
+                json!({"reader_enabled":true,"writer_enabled":true,"export_destination":"capacities"}),
+                true,
+            )?
+        } else {
+            shared_reader_fixture_with_handwriting(true, native_save || reuse)?
+        };
         let source = Uuid::new_v4();
-        let stock_target = (!native_save && !circled).then(Uuid::new_v4);
+        let stock_target = (!native_save && !reuse).then(Uuid::new_v4);
         let target = Cell::new(stock_target);
         let calls = Cell::new(0);
         let writes = Rc::new(RefCell::new(Vec::new()));
@@ -1392,12 +1443,11 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         let masks = RefCell::new(Vec::new());
         let mut session = BoundFixtureSession::default();
         let mut pages = vec![source];
-        let requests: &[&str] = if circled { &CIRCLED } else { &[REQUEST] };
-        let about = if circled { "About: arithmetic\n\n" } else { "" };
         // A reused page accepts the same long note above the prior exchange.
         let second = format!("# Draft\n\n**{}**", long_note_body());
         let mut expected = FIRST_PAGE_HEADING.to_owned();
         for (i, &request) in requests.iter().enumerate() {
+            let (circled, about) = request_scope(i);
             let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
             let (policy, token) = ReaderPreferences::from_binding(
                 store.clone(),
@@ -1416,6 +1466,13 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 progress_events: None,
             };
             calls.set(0);
+            if direct_save {
+                assert_eq!(
+                    policy.config().export_destination(),
+                    crate::config::product::ExportDestination::Capacities
+                );
+                assert!(policy.config().capacities_export.is_none());
+            }
             let model = |observed| WriterModel {
                 observed,
                 target: &target,
@@ -1424,12 +1481,13 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 writes: &writes,
                 prior_writes: i + 1,
                 circled: circled.then_some(request),
+                direct_save,
                 regional_instruction: false,
                 images: Vec::new(),
                 source: Vec::new(),
                 masks: &masks,
             };
-            if circled {
+            if reuse {
                 let before = Geometry::mask_derivations_for_test();
                 bound_writer_fixture_in_session(
                     reader,
@@ -1441,7 +1499,9 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                     &mut session,
                     model,
                 )?;
-                assert_eq!(Geometry::mask_derivations_for_test() - before, 1);
+                if circled {
+                    assert_eq!(Geometry::mask_derivations_for_test() - before, 1);
+                }
                 if i == 0 {
                     pages.push(target.get().context("missing circled draft page")?);
                 }
@@ -1473,13 +1533,16 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 )?;
             }
             assert_eq!(calls.get(), 3);
-            let body = if oversized {
+            let mut body = if oversized {
                 "Full draft saved in Buddy history.\n".to_owned()
             } else if native_save || i > 0 {
                 format!("Q: {request}\n\nA: Draft\n\n{about}{}\n", long_note_body())
             } else {
                 format!("Q: {request}\n\nA: Draft\n\n{about}x = 7\n")
             };
+            if direct_save {
+                body.push_str("\nDraft saved. The configured note destination is unavailable.\n");
+            }
             assert_eq!(writes.borrow().len(), i + 2);
             assert_eq!(writes.borrow()[i + 1], body);
             expected.insert_str(FIRST_PAGE_HEADING.len(), &body);
@@ -1514,6 +1577,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         turns.sort_by_key(|turn| turn.sequence);
         assert_eq!(turns.len(), 3 * requests.len());
         for (i, [user, normalization, draft]) in turns.as_chunks::<3>().0.iter().enumerate() {
+            let (circled, about) = request_scope(i);
             let note = if i == 0 { &markdown } else { &second };
             let stored = note.replacen("\n\n", &format!("\n\n{about}"), 1);
             assert_eq!(user.role, Role::User);
@@ -1545,6 +1609,16 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 assert_eq!(region.original, capture.original_png);
                 assert_eq!(&region.derived.sha256, masked);
                 assert_eq!(region.about, "About: arithmetic");
+                if direct_save {
+                    let installed = region
+                        .installed_region
+                        .as_ref()
+                        .context("missing export region")?;
+                    assert_eq!((installed.document, installed.page), (document, source));
+                    assert_eq!(&installed.mask_sha256, masked);
+                } else {
+                    assert!(region.installed_region.is_none());
+                }
                 let Some((_, Some(Record::SourceTarget(t)))) =
                     projection.head(Namespace::Source, region.target.record)
                 else {
