@@ -90,6 +90,17 @@ pub(crate) struct AcquiredDraft {
     pub written: Turn,
 }
 
+/// Notebook failures end at a stage. There is no generated turn to pin.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "installed-resident-output")),
+    allow(dead_code)
+)]
+pub(crate) struct FailedStage {
+    pub token: SelectionToken,
+    pub root: Uuid,
+    pub revision: Uuid,
+}
+
 pub(crate) fn initial_snapshot(
     admission: &SelectedAdmission,
     store: &Store,
@@ -367,6 +378,18 @@ impl SelectedNotebookCursor {
 
     pub(crate) fn token(&self) -> &SelectionToken {
         &self.token
+    }
+
+    pub(crate) fn into_failed_stage(self) -> Result<FailedStage> {
+        Ok(FailedStage {
+            token: self.token,
+            root: self.root.revision_id,
+            revision: self
+                .results
+                .last()
+                .context("missing failed notebook stage")?
+                .revision_id,
+        })
     }
 
     pub(crate) fn finalize(

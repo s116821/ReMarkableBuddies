@@ -11,8 +11,9 @@ use crate::{
         notebook::{
             notebook_input_digest,
             selected::{
-                context_and_images, initial_snapshot, read_selected_media, NotebookHead,
-                NotebookPublication, NotebookSelection, NotebookStart, SelectedNotebookCursor,
+                context_and_images, initial_snapshot, read_selected_media, FailedStage,
+                NotebookHead, NotebookPublication, NotebookSelection, NotebookStart,
+                SelectedNotebookCursor,
             },
             NotebookStageKind, MAP_PROMPT, REDUCE_PROMPT,
         },
@@ -229,7 +230,7 @@ struct StageRunner<'a, E> {
     canceled: &'a mut dyn FnMut() -> bool,
     progress: &'a mut dyn FnMut(bool) -> Result<()>,
     report: &'a mut Report,
-    failed_token: &'a mut Option<SelectionToken>,
+    failed_stage: &'a mut Option<FailedStage>,
 }
 
 fn stop(canceled: bool, deadline: Instant) -> Option<Failure> {
@@ -261,7 +262,7 @@ impl<E: LLMEngine> StageRunner<'_, E> {
             canceled,
             progress: check_source,
             report,
-            failed_token,
+            failed_stage,
         } = self;
         if let Some(failure) = stop(canceled(), *request_deadline) {
             report.status = Status::Canceled;
@@ -425,7 +426,7 @@ impl<E: LLMEngine> StageRunner<'_, E> {
                         && status == Status::Failed
                         && matches!(failure, Some(Failure::Provider | Failure::Output))
                     {
-                        **failed_token = Some(cursor.token().clone());
+                        **failed_stage = Some(cursor.into_failed_stage()?);
                     }
                     report.status = status;
                     report.failure = failure;
@@ -459,7 +460,7 @@ fn run_prepared(
     engine: &mut impl LLMEngine,
     original: Original,
     canceled: &mut dyn FnMut() -> bool,
-) -> (Report, Option<AcquiredDraft>, Option<SelectionToken>) {
+) -> (Report, Option<AcquiredDraft>, Option<FailedStage>) {
     let Invocation {
         writer,
         preferences,
@@ -473,7 +474,7 @@ fn run_prepared(
     } = invocation;
     let mut report = command::generation_report(request, Status::Refused, None);
     let mut draft = None;
-    let mut failed_token = None;
+    let mut failed_stage = None;
     let result = (|| -> Result<()> {
         let Some(_owner) = crate::writer::Owner::acquire(writer.writer_store()) else {
             report.failure = Some(Failure::Busy);
@@ -579,7 +580,7 @@ fn run_prepared(
             canceled,
             progress,
             report: &mut report,
-            failed_token: &mut failed_token,
+            failed_stage: &mut failed_stage,
         };
         let Some(cursor) = runner::run_sequence(
             cursor,
@@ -647,7 +648,7 @@ fn run_prepared(
         });
         report.remote_cost_unknown |= report.local_invocations > 0;
     }
-    (report, draft, failed_token)
+    (report, draft, failed_stage)
 }
 
 fn historical_preparation(writer: &SelectedAdmission, input: &Input) -> Result<bool> {
@@ -776,7 +777,7 @@ fn historical_preparation(writer: &SelectedAdmission, input: &Input) -> Result<b
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) enum AcquiredOutcome {
     Draft(Box<AcquiredDraft>),
-    Failed(SelectionToken),
+    Failed(FailedStage),
 }
 
 /// Continue an already opened Shared conversation. This is an in-memory
@@ -818,7 +819,7 @@ pub(crate) fn run_acquired(
         .enabled
         .then(|| crate::memory::configured(writer.writer_store().clone(), &config.memory))
         .transpose()?;
-    let (report, draft, failed_token) = run_prepared(
+    let (report, draft, failed_stage) = run_prepared(
         Invocation {
             writer,
             preferences,
@@ -834,8 +835,8 @@ pub(crate) fn run_acquired(
         original,
         &mut || false,
     );
-    if let Some(token) = failed_token {
-        return Ok(AcquiredOutcome::Failed(token));
+    if let Some(stage) = failed_stage {
+        return Ok(AcquiredOutcome::Failed(stage));
     }
     ensure!(
         report.status == Status::Generated,

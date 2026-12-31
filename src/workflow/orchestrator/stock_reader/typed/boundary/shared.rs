@@ -3,9 +3,7 @@
 use super::*;
 use crate::conversation::{
     selected_reader_output::Pending,
-    selected_reviewed_save::{
-        native_answer_visit, WriterDisplay, INSTALLED_SAVED_DRAFT, REOPENED_WRITER_DRAFT,
-    },
+    selected_reviewed_save::{native_answer_visit, WriterDisplay, INSTALLED_SAVED_DRAFT},
     SelectedAdmission, SelectedBindingCandidate,
 };
 use crate::storage::selection::SelectionToken;
@@ -320,19 +318,48 @@ impl StockTypedBaseline {
 
     pub(in crate::workflow) fn remember_shared_writer(
         reader: &SelectedAdmission,
-        mut saved: SourceObservation,
+        saved: SourceObservation,
         binding: &SelectedBindingCandidate,
         root: Uuid,
         page: native_text::NativeText,
         draft: Uuid,
     ) -> Result<Self> {
-        // A revision or Save receipt can be the next confirmed edit in
-        // the new session. Keep its input attached to the full Writer note.
+        Self::remember_shared_writer_result(
+            reader,
+            saved,
+            binding,
+            root,
+            page,
+            WriterDisplay::Draft(draft),
+        )
+    }
+
+    pub(in crate::workflow) fn remember_shared_writer_result(
+        reader: &SelectedAdmission,
+        mut saved: SourceObservation,
+        binding: &SelectedBindingCandidate,
+        root: Uuid,
+        page: native_text::NativeText,
+        display: WriterDisplay,
+    ) -> Result<Self> {
+        // A notice permits a new message but never identifies a draft for Save.
+        if matches!(display, WriterDisplay::Notice(_)) {
+            saved.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+            saved.order_revision = None;
+        }
         if saved.session != binding.receipt().source.session {
-            saved.evidence_procedure = REOPENED_WRITER_DRAFT.into();
+            saved.evidence_procedure = WriterDisplay::reopened_procedure(Some(display)).into();
         }
         let binding = binding.binding_revision();
-        let armed = Self::saved_selected_writer(saved, binding, root, page, draft)?;
+        let armed = match display {
+            WriterDisplay::Draft(id) => {
+                Self::saved_selected_writer(saved, binding, root, page, id)?
+            }
+            WriterDisplay::Notice(id) => {
+                Self::saved_selected_notice(saved, binding, root, page, id)?
+            }
+            WriterDisplay::Blank => anyhow::bail!("Missing Shared Writer result"),
+        };
         reader.remember_shared_input(
             armed.observation(),
             binding,
