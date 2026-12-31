@@ -5794,6 +5794,10 @@ pub(crate) mod tests {
         }
         fn pulse(&mut self, health: &mut ServiceHealth) -> Result<()> {
             health.progress()?;
+            anyhow::ensure!(
+                !self.events.borrow().contains(&"session lost"),
+                "fixture session lost"
+            );
             self.runtime.pulse()
         }
         fn delivery(

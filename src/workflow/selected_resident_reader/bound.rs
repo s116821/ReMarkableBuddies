@@ -326,8 +326,14 @@ impl Opened {
             Ok(intent) => intent,
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<super::feedback::RequestFailure>() {
-                    let page = self.take_output_page(workflow, reader, first)?;
-                    if self.first || page.is_some() {
+                    // A lost session cannot inspect or edit the page again.
+                    let canceled = failure.0 == AttemptReason::Canceled;
+                    let page = if canceled {
+                        None
+                    } else {
+                        self.take_output_page(workflow, reader, first)?
+                    };
+                    if canceled || self.first || page.is_some() {
                         let failed = self.retain_recognition_failure(
                             &policy,
                             reader,
@@ -680,13 +686,16 @@ impl Opened {
             )
         });
         policy.finish_model_wait();
-        if let Some(owner) = workflow.into_inner().resident_source.as_mut() {
+        let workflow = workflow.into_inner();
+        if let Some(owner) = workflow.resident_source.as_mut() {
             owner.clear_reader_progress();
         }
         engine.clear_content();
-        let can_report = (self.first || self.owns_reused_page(reader))
-            && submitted.get()
-            && !progress_failed.get();
+        let admitted = (self.first || self.owns_reused_page(reader)) && submitted.get();
+        if admitted && workflow.runtime_failed() {
+            return Err(super::feedback::RequestFailure(AttemptReason::Canceled).into());
+        }
+        let can_report = admitted && !progress_failed.get();
         let reply = reply.map_err(|error| {
             if can_report {
                 super::feedback::RequestFailure::after_handoff(&error).into()

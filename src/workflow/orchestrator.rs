@@ -1399,8 +1399,18 @@ impl<M: LLMEngine> Orchestrator<M> {
                     }
                     if let Err(error) = enriched {
                         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-                        if shared_interpretation {
+                        if let Some(source) = source.as_ref() {
                             self.workflow.end_next_message_wait();
+                            if self.workflow.runtime_failed() {
+                                // The captured binding outlives the foreground renderer.
+                                attempt
+                                    .selected_first_answer()?
+                                    .retain_first_request_failure(
+                                        &source.binding,
+                                        AttemptReason::Canceled,
+                                    )?;
+                                return Err(error);
+                            }
                         }
                         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                         if let Some(failure) =

@@ -15,6 +15,7 @@ use crate::{
     workflow::{
         resident_output::development::saved_reader::draft_scene,
         resident_source::editor::{EditorReply, Offer, Submitted},
+        selected_resident_reader::feedback::RequestFailure,
     },
     writer::selected::TypedNote,
 };
@@ -230,7 +231,13 @@ impl Workflow {
                     let response = {
                         let observer = RefCell::new(&mut *input);
                         let mut progress = || {
-                            workflow.check_request_progress()?;
+                            if let Err(error) = workflow.check_request_progress() {
+                                return Err(if workflow.runtime_failed() {
+                                    error.context(RequestFailure(AttemptReason::Canceled))
+                                } else {
+                                    error
+                                });
+                            }
                             // An edit alone vetoes further keys but lets the answer finish.
                             observer.borrow_mut().poll()?;
                             replacement = editor.next_submit(workflow, &scope, &token, None)?;
@@ -719,6 +726,9 @@ impl SharedStockReader {
             .as_ref()
             .map(|(provider, view)| (provider.as_ref(), view));
         let mut dispatched = false;
+        // The transport sanitizes progress errors. Keep the actual reason
+        // separately from ordinary edits, a new Submit or a stale selection.
+        let mut session_lost = false;
         let result = send_followup(
             engine,
             (payload, images),
@@ -731,7 +741,12 @@ impl SharedStockReader {
             ),
             part.as_deref(),
             &mut || {
-                progress()?;
+                progress().inspect_err(|error| {
+                    session_lost |= matches!(
+                        error.downcast_ref::<RequestFailure>(),
+                        Some(RequestFailure(AttemptReason::Canceled))
+                    );
+                })?;
                 self.policy.check_progress(&self.reader, token)
             },
             |engine, progress, web| {
@@ -745,6 +760,17 @@ impl SharedStockReader {
                 )
             },
         );
+        if composer && dispatched && session_lost {
+            self.submitted.retain_typed_failure(
+                &self.reader,
+                &self.policy,
+                &self.binding,
+                token,
+                AttemptReason::Canceled.into(),
+                joined.map(|(_, view)| view),
+            )?;
+            return Err(RequestFailure(AttemptReason::Canceled).into());
+        }
         let answer = match result {
             Ok(answer) => answer,
             Err(error) if composer => {
@@ -799,6 +825,7 @@ impl SharedStockReader {
         opened: &Selection,
         live: &SourceObservation,
         directory: &Path,
+        lose_session: bool,
     ) -> Result<()> {
         use super::super::super::tests::staged_question_scene;
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
@@ -883,15 +910,29 @@ impl SharedStockReader {
             &self.submitted.visit().session,
         )?;
         let mut model = FirstAnswer::default();
-        let Route::Answer(reply) = self.route(
+        let sent = std::cell::Cell::new(false);
+        let response = self.route(
             token,
             request,
             &mut model,
             true,
-            &mut || Ok(()),
-            &mut || Ok(()),
-        )?
-        else {
+            &mut || {
+                if lose_session && sent.get() {
+                    return Err(RequestFailure(AttemptReason::Canceled).into());
+                }
+                Ok(())
+            },
+            &mut || {
+                sent.set(true);
+                Ok(())
+            },
+        );
+        if lose_session {
+            assert!(model.submitted && model.saw_global);
+            assert!(response.is_err_and(|error| error.is::<RequestFailure>()));
+            return Ok(());
+        }
+        let Route::Answer(reply) = response? else {
             anyhow::bail!("First typed question did not reach Reader");
         };
         assert!(model.submitted && model.saw_global);

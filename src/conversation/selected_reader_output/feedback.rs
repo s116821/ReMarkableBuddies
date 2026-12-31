@@ -31,6 +31,7 @@ pub(in crate::conversation) fn request_failure_records(
             && (matches!(
                 reason,
                 AttemptReason::UnclearRequest
+                    | AttemptReason::Canceled
                     | AttemptReason::ProviderFailure
                     | AttemptReason::RequestFailed
             ) || unread_selection)
@@ -38,16 +39,21 @@ pub(in crate::conversation) fn request_failure_records(
         "selected Reader failure no longer owns its request"
     );
     let clarification = *reason == AttemptReason::UnclearRequest;
+    let outcome = if *reason == AttemptReason::Canceled {
+        Outcome::Canceled
+    } else {
+        Outcome::Failed
+    };
     if clarification {
         ensure!(
             user.outcome == Outcome::Interpreted,
             "clarification requires a retained question"
         );
     } else {
-        user.outcome = Outcome::Failed;
+        user.outcome = outcome.clone();
     }
     let mut reply = crate::conversation_feedback::opened_reply(user, failure.message);
-    reply.outcome = Outcome::Failed;
+    reply.outcome = outcome.clone();
     reply.sequence = root.next_sequence;
     root.next_sequence = root
         .next_sequence
@@ -57,7 +63,7 @@ pub(in crate::conversation) fn request_failure_records(
         id: crate::writer::stage(user.exchange, "selected-reader-request-failure"),
         conversation: user.conversation,
         turn: if clarification { reply.id } else { user.id },
-        outcome: Outcome::Failed,
+        outcome,
         reason: reason.clone(),
         settlement: None,
     };

@@ -1365,6 +1365,9 @@ impl Selected {
         // Research and answer composition sanitize transport errors. Keep
         // the actual cancellation or custody refusal from the joined guard.
         if let Some(error) = guard_error.or(handoff_error) {
+            if submitted {
+                policy.finish_model_wait();
+            }
             return Err(error);
         }
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
