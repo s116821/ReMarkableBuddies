@@ -2146,12 +2146,48 @@ impl<M: LLMEngine> Orchestrator<M> {
         Some(MarkedFragment {
             text: question.to_owned(),
             region,
-            target: field("TARGET_JSON:").and_then(Self::parse_target_candidate),
+            target: field("TARGET_JSON:").and_then(crate::conversation::target::parse_candidate),
         })
     }
 
-    fn parse_target_candidate(raw: &str) -> Option<crate::conversation::target::Candidate> {
-        crate::conversation::target::parse_candidate(raw)
+    fn parse_target_candidate(
+        header: &str,
+        bounds: Option<&BoundingBox>,
+        center: SelectionCenter,
+    ) -> Option<crate::conversation::target::Candidate> {
+        use crate::conversation::{reader_plan::checked_region, target};
+        use target::geometry::SCALE;
+
+        let mut fields = header
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("TARGET_JSON:"));
+        let mut candidate = target::parse_candidate(fields.next()?.trim())?;
+        if fields.next().is_some() {
+            return None;
+        }
+        // Only new Reader observations carry both regions in the same frame.
+        // The question rectangle is independent of permission to erase ink.
+        if let (target::Understanding::Interpreted, Some(outline), Some(b)) = (
+            &candidate.understanding,
+            &candidate.geometry,
+            bounds.and_then(|b| checked_region([b.x, b.y, b.width, b.height]).ok()),
+        ) {
+            let min = [
+                b.x as u32 * SCALE / SCREENSHOT_VIRTUAL_WIDTH,
+                b.y as u32 * SCALE / SCREENSHOT_VIRTUAL_HEIGHT,
+            ];
+            let max = [
+                ((b.x + b.width) as u32 * SCALE).div_ceil(SCREENSHOT_VIRTUAL_WIDTH),
+                ((b.y + b.height) as u32 * SCALE).div_ceil(SCREENSHOT_VIRTUAL_HEIGHT),
+            ];
+            let subject = center
+                .normalized()
+                .map(|v| (v * f64::from(SCALE)).round() as u32);
+            if let Some(trimmed) = outline.without_question(subject, min, max) {
+                candidate.geometry = Some(trimmed);
+            }
+        }
+        Some(candidate)
     }
 
     fn parse_analysis_response(response: &str) -> Option<AnalysisResult> {
@@ -2214,6 +2250,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         debug!("Question box: {:?}", question_box);
         debug!("Selected-content center: {}", selection_center);
 
+        let target = Self::parse_target_candidate(header, question_box.as_ref(), selection_center);
         Some(AnalysisResult {
             question: question_text,
             answer: answer_text.to_string(),
@@ -2222,18 +2259,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 center: selection_center,
                 subject,
             },
-            target: {
-                let mut fields = header
-                    .lines()
-                    .filter_map(|line| line.trim().strip_prefix("TARGET_JSON:"));
-                fields.next().and_then(|value| {
-                    if fields.next().is_none() {
-                        Self::parse_target_candidate(value.trim())
-                    } else {
-                        None
-                    }
-                })
-            },
+            target,
             about: None,
         })
     }
@@ -2774,6 +2800,50 @@ mod tests {
             .unwrap()
             .target
             .is_none());
+
+        // Reproduce a clear subject whose outline reaches into a separate
+        // handwritten request. Preserve the selected material on both sides.
+        let outline = [
+            [125000, 125000],
+            [875000, 125000],
+            [875000, 625000],
+            [125000, 625000],
+        ];
+        let mut selected = candidate;
+        selected["geometry"]["components"] = serde_json::json!([outline]);
+        let read = |bounds: &str, mark: &str| {
+            let text = format!("QUESTION: Explain this\nQUESTION_BOX: {bounds}\nHANDWRITTEN_QUESTION_MARK: {mark}\nSELECTION_CENTER: 384,256\nTARGET_JSON: {selected}\n---\nANSWER: Deferred");
+            let reading = Orchestrator::<OpenAI>::parse_analysis_response(&text).unwrap();
+            assert_eq!(reading.question, "Explain this");
+            assert_eq!(
+                reading.source_target_about().unwrap(),
+                "About: A---B relation"
+            );
+            reading.target.unwrap().geometry.unwrap().components
+        };
+        for mark in ["absent", "present"] {
+            assert_eq!(
+                read("288,512,192,384", mark),
+                [vec![
+                    [125000, 125000],
+                    [875000, 125000],
+                    [875000, 625000],
+                    [625000, 625000],
+                    [625000, 500000],
+                    [375000, 500000],
+                    [375000, 625000],
+                    [125000, 625000]
+                ]]
+            );
+        }
+        for bounds in [
+            "288,700,192,200",        // disjoint
+            "288,400,192,100",        // within the outline
+            "288,256,192,768",        // includes the subject center
+            "288,512,192,2147483647", // overflow
+        ] {
+            assert_eq!(read(bounds, "absent"), [outline]);
+        }
     }
     #[test]
     fn independent_transcription_requires_the_same_words() {
