@@ -1,8 +1,16 @@
-//! One local presentation can be undone and restored in its original visit.
+//! One answer saved on this tablet can be undone and restored in its original visit.
 //! Persisted conversations and cached draft boundaries never arm this owner.
 use super::*;
 use crate::{
+    conversation::SelectedAdmission,
     device::interaction::Interaction,
+    storage::{
+        selection::{SelectedEffectPin, SelectionToken},
+        sync::{
+            mode::SyncModeToken,
+            selected::{ReaderPhase, ReaderPreferences},
+        },
+    },
     workflow::{
         exchange_history::{
             self, Content, Edit, EditAction, Effect, History, OutcomeStatus, PageBackend,
@@ -17,10 +25,80 @@ use remarkable_open_sdk::{
     OperationId, Uuid as NativeId,
 };
 
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(super) use tests::check_shared_history;
+
 pub(in crate::workflow) struct LiveExchange {
     saved: StockTypedBaseline,
     history: History,
     armed: Option<OwnedSpan>,
+    // The latest scene changes on every toggle. The selected completion does not.
+    shared: Option<(Uuid, SourceObservation)>,
+}
+
+pub(in crate::workflow) struct SharedGesture<'a> {
+    pub reader: &'a SelectedAdmission,
+    pub config: &'a std::path::Path,
+    pub mode: &'a SyncModeToken,
+}
+
+struct SharedEdit<'a> {
+    reader: &'a SelectedAdmission,
+    conversation: Uuid,
+    original: &'a SourceObservation,
+    // Keep the mode lease and the selected document, catalog and preference
+    // pins until the actual page save has been checked. No mutex spans I/O.
+    policy: ReaderPreferences,
+    _pin: SelectedEffectPin<'a>,
+}
+
+impl<'a> SharedGesture<'a> {
+    fn admit(
+        self,
+        saved: &StockTypedBaseline,
+        original: &'a (Uuid, SourceObservation),
+        started: Instant,
+    ) -> Result<SharedEdit<'a>> {
+        let (policy, current) = ReaderPreferences::open_editor(
+            self.reader.writer_store().clone(),
+            self.config.to_owned(),
+            self.reader,
+            started,
+        )?;
+        ensure!(
+            policy.mode_token() == self.mode && saved.shared_history.as_deref() == Some(&current),
+            "Shared answer or mode changed"
+        );
+        let pin = pin_history(self.reader, &policy, &current)?;
+        Ok(SharedEdit {
+            reader: self.reader,
+            conversation: original.0,
+            original: &original.1,
+            policy,
+            _pin: pin,
+        })
+    }
+}
+
+fn pin_history<'a>(
+    reader: &'a SelectedAdmission,
+    policy: &ReaderPreferences,
+    token: &SelectionToken,
+) -> Result<SelectedEffectPin<'a>> {
+    let [catalog, preference] = policy.gates();
+    let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+    SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        policy.verify_locked(store, reader, token, &mut reads)?;
+        policy.require_acquisition_time()?;
+        reader.writer_store().pin_selected_effect(
+            token,
+            Uuid::new_v4(),
+            &[catalog.scope(), preference.scope()],
+            &mut reads,
+        )
+    })
 }
 
 struct OwnedSpan {
@@ -35,26 +113,91 @@ impl LiveExchange {
             saved,
             history: History::default(),
             armed: None,
+            shared: None,
         }
+    }
+
+    pub(in crate::workflow) fn selected(
+        conversation: Uuid,
+        saved: &mut StockTypedBaseline,
+    ) -> Option<Self> {
+        let token = saved.shared_history.take()?;
+        let mut live = Self::delivered(saved.clone());
+        live.saved.shared_history = Some(token);
+        live.shared = Some((conversation, saved.observation.clone()));
+        Some(live)
+    }
+
+    pub(in crate::workflow) fn shared_conversation(&self) -> Option<Uuid> {
+        self.shared.as_ref().map(|(id, _)| *id)
     }
 
     pub(in crate::workflow) fn handle(
         &mut self,
         action: Interaction,
-        ledger: &Ledger,
+        (ledger, shared): (&Ledger, Option<SharedGesture<'_>>),
         runtime: &RuntimeIdentity,
         session: &mut Session,
         health: &mut ServiceHealth,
         input: &mut RequestInput,
     ) -> Result<StockTypedBaseline> {
         input.require_quiet()?;
+        let shared = match (shared, &self.shared) {
+            (Some(gesture), Some(original)) => {
+                ensure!(
+                    gesture.reader.uses_store(ledger.store()),
+                    "History store changed"
+                );
+                Some(gesture.admit(&self.saved, original, Instant::now())?)
+            }
+            (None, None) => None,
+            _ => anyhow::bail!("History mode changed"),
+        };
         let book = Notebook::installed()?.for_typed_reply();
         let opened = StockTypedBaseline::submitted_page(&book, runtime, self.saved.observation())?;
         let (current, bytes) = draft_scene(runtime, &opened.facts)?;
         let (page, composer) = self.saved.history_scene(&current, &bytes)?;
+        let owner = PageOwner {
+            document: current.document,
+            page: current.page,
+            session: current.session.clone(),
+            visit: current.visit.clone(),
+        };
+        let projected = shared
+            .as_ref()
+            .map(|held| {
+                exchange_history::project_selected(
+                    held.reader,
+                    self.saved
+                        .shared_history
+                        .as_deref()
+                        .context("Shared save absent")?,
+                    held.conversation,
+                    &owner,
+                    &composer,
+                    held.original,
+                )
+            })
+            .transpose()?;
         let mut receipt = None;
         if self.armed.is_none() {
-            let (owned, delivered) = claim(ledger, &self.saved, &opened, composer)?;
+            let local;
+            let (conversation, view, operation, displayed) =
+                if let (Some(held), Some((view, operation, displayed))) = (&shared, &projected) {
+                    (held.conversation, view, *operation, displayed.as_str())
+                } else {
+                    local = claim_local(ledger, &self.saved, &owner, &composer)?;
+                    (local.0, &local.1, local.2, local.3.as_str())
+                };
+            let (owned, delivered) = claim(
+                &self.saved,
+                &opened,
+                owner,
+                composer,
+                conversation,
+                view,
+                (operation, displayed),
+            )?;
             receipt = Some(delivered);
             self.armed = Some(owned);
         }
@@ -62,6 +205,7 @@ impl LiveExchange {
         let conversation = owned.conversation;
         let mut backend = Page {
             ledger,
+            shared: shared.as_ref(),
             runtime,
             session,
             health,
@@ -74,34 +218,43 @@ impl LiveExchange {
             saved: &mut self.saved,
             owned,
         };
-        if backend.receipt.is_some() {
-            self.history.arm(ledger, conversation, &mut backend)?;
-        }
-        match self.history.handle(action, ledger, &mut backend) {
+        let result = if let Some((view, _, _)) = projected {
+            if backend.receipt.is_some() {
+                self.history
+                    .arm_projected(ledger, conversation, &mut backend, view.clone())?;
+            }
+            self.history
+                .handle_projected(action, ledger, &mut backend, &view)
+        } else {
+            if backend.receipt.is_some() {
+                self.history.arm(ledger, conversation, &mut backend)?;
+            }
+            self.history.handle(action, ledger, &mut backend)
+        };
+        match result {
             OutcomeStatus::Applied | OutcomeStatus::NoChange => {}
             OutcomeStatus::Refused => anyhow::bail!("History ownership changed"),
             OutcomeStatus::ReconcileRequired => anyhow::bail!("History save unconfirmed"),
         }
-        Ok(self.saved.clone())
+        let mut next = self.saved.clone();
+        if let Some(held) = shared {
+            next.observation = held.original.clone();
+            next.shared_history = None;
+        }
+        Ok(next)
     }
 }
 
-fn claim(
+fn claim_local(
     ledger: &Ledger,
     saved: &StockTypedBaseline,
-    opened: &Selection,
-    composer: String,
-) -> Result<(OwnedSpan, PresentationReceipt)> {
+    owner: &PageOwner,
+    composer: &str,
+) -> Result<(Uuid, exchange_history::Projection, Uuid, String)> {
     let observation = saved.observation();
     let binding = saved.current_native_binding(ledger)?;
     let conversation = binding.receipt().conversation;
-    let owner = PageOwner {
-        document: observation.document,
-        page: observation.page,
-        session: observation.session.clone(),
-        visit: observation.visit.clone(),
-    };
-    let view = exchange_history::project(ledger, conversation, &owner, &composer)?;
+    let view = exchange_history::project(ledger, conversation, owner, composer)?;
     ensure!(
         view.root == binding.root_revision() && view.binding == binding.binding_revision(),
         "Conversation changed during presentation lookup"
@@ -125,14 +278,37 @@ fn claim(
             && record.revision_id == answer.revision,
         "The current answer differs from the original presentation"
     );
-    let (header, body) = saved.history_boundary()?;
     let handwritten = question.id != crate::writer::stage(pair.id, "composer-user");
-    let (_, remainder, _) = revisit::question_boundary(&saved.page, &question.text, handwritten)?;
     let displayed = if handwritten {
         ledger.installed_answer_body(conversation, question.id, &answer.text)?
     } else {
         &answer.text
+    }
+    .to_owned();
+    Ok((conversation, view, completion.native_operation, displayed))
+}
+
+fn claim(
+    saved: &StockTypedBaseline,
+    opened: &Selection,
+    owner: PageOwner,
+    composer: String,
+    conversation: Uuid,
+    view: &exchange_history::Projection,
+    (operation, displayed): (Uuid, &str),
+) -> Result<(OwnedSpan, PresentationReceipt)> {
+    ensure!(
+        Some(view.root) == saved.root_revision && view.binding == saved.binding_revision,
+        "Saved exchange no longer owns this conversation"
+    );
+    let observation = saved.observation();
+    let pair = view.exchanges.first().context("No rendered exchange")?;
+    let [question, _] = pair.turns.as_slice() else {
+        anyhow::bail!("Latest exchange is incomplete");
     };
+    let handwritten = question.id != crate::writer::stage(pair.id, "composer-user");
+    let (header, body) = saved.history_boundary()?;
+    let (_, remainder, _) = revisit::question_boundary(&saved.page, &question.text, handwritten)?;
     let tail = format_answer_after_question(displayed);
     let after = remainder
         .strip_prefix(&tail)
@@ -153,7 +329,7 @@ fn claim(
             composer,
             status: String::new(),
             unrelated: String::new(),
-            exchanges: view.exchanges,
+            exchanges: view.exchanges.clone(),
         },
         seal: observation
             .content_revision
@@ -167,7 +343,7 @@ fn claim(
             state: state.clone(),
         },
         PresentationReceipt {
-            operation: completion.native_operation,
+            operation,
             page: state,
             root_revision: view.root,
             binding_revision: view.binding,
@@ -177,6 +353,7 @@ fn claim(
 
 struct Page<'a> {
     ledger: &'a Ledger,
+    shared: Option<&'a SharedEdit<'a>>,
     runtime: &'a RuntimeIdentity,
     session: &'a mut Session,
     health: &'a mut ServiceHealth,
@@ -244,8 +421,18 @@ impl Page<'_> {
 
         let proof = crate::workflow::resident_client::HistorySave::new(
             self.owned.state.seal.clone(),
-            self.saved
-                .history_baseline(self.ledger, &self.page, span, remove)?,
+            match self.shared {
+                Some(held) => self.saved.shared_history_baseline(
+                    held.reader,
+                    held.original,
+                    &self.page,
+                    span,
+                    remove,
+                )?,
+                None => self
+                    .saved
+                    .history_baseline(self.ledger, &self.page, span, remove)?,
+            },
         );
         let conversation = self.owned.conversation;
         crate::workflow::resident_client::require_draft_available(
@@ -256,7 +443,11 @@ impl Page<'_> {
             self.session
                 .with_editor(self.health, true, |client, deadline, progress| {
                     let mut start = || {
-                        self.saved.current_native_binding(self.ledger)?;
+                        if let Some(held) = self.shared {
+                            held.policy.require_acquisition_time()?;
+                        } else {
+                            self.saved.current_native_binding(self.ledger)?;
+                        }
                         ensure!(watch.stable()?, "History changed during admission");
                         Ok(())
                     };
@@ -299,15 +490,26 @@ impl Page<'_> {
                         }
                     }
                 })?;
-        let binding = self.saved.current_native_binding(self.ledger)?;
-        let transcript = StockTypedBaseline::confirm_history(
-            self.ledger,
-            &binding,
-            &current,
-            Some(operation),
-            || Ok(page),
-        )?
-        .context("History save missing")?;
+        let transcript = if let Some(held) = self.shared {
+            self.saved.confirm_shared_history(
+                held.reader,
+                conversation,
+                held.original,
+                &current,
+                operation,
+                page,
+            )?
+        } else {
+            let binding = self.saved.current_native_binding(self.ledger)?;
+            StockTypedBaseline::confirm_history(
+                self.ledger,
+                &binding,
+                &current,
+                Some(operation),
+                || Ok(page),
+            )?
+            .context("History save missing")?
+        };
         self.owned.state.seal = current
             .content_revision
             .clone()

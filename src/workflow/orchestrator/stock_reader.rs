@@ -46,6 +46,8 @@ pub(in crate::workflow) struct StockTypedBaseline {
     writer_display: Option<crate::conversation::selected_reviewed_save::WriterDisplay>,
     // A lost clear can leave an already retained question in the edit area.
     retained_draft: Option<(Uuid, String)>,
+    // Moved into the live gesture owner only after this editor confirms a new answer.
+    pub(in crate::workflow) shared_history: Option<Box<crate::storage::selection::SelectionToken>>,
     page: native_text::NativeText,
 }
 
@@ -2219,6 +2221,7 @@ impl StockReplySave {
             root_revision: Some(root),
             writer_display: None,
             retained_draft: None,
+            shared_history: None,
             page,
         }))
     }
@@ -3515,6 +3518,7 @@ LastOpen=@ByteArray({document})
                     root_revision: Some(binding.root_revision()),
                     writer_display: None,
                     retained_draft: None,
+                    shared_history: None,
                     page: page.clone(),
                 })
             };

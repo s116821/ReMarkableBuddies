@@ -1,11 +1,11 @@
-//! Live presentation ownership for one unified exchange. The SDK has no
-//! native exact-range effect adapter for this controller.
+//! Live presentation ownership for one unified exchange. The installed
+//! editor and simulator provide their own page effects and readback.
 use super::history::Action;
 use crate::{
     conversation::{
         marked_question::{MarkedAnswerOutput, PairRevisions},
-        CompletionEvidence, ContextBudget, HistoricalPageAssociationInspection, Ledger, Outcome,
-        Role, SourceObservation, Turn,
+        CompletionEvidence, ContextBudget, ContextView, HistoricalPageAssociationInspection,
+        Ledger, Outcome, Role, SourceObservation, Turn,
     },
     conversation_layout::{self, Geometry, PresentationIdentity},
     storage::{Namespace, Uuid},
@@ -301,6 +301,11 @@ pub(super) enum PairPresentation {
     Uncertain,
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+mod selected;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use selected::project_selected;
+
 pub(crate) const MODELED_PAIR_PROCEDURE: &str = "modeled-pair-edit-readback";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,7 +316,7 @@ pub enum OutcomeStatus {
     ReconcileRequired,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Projection {
     pub(crate) root: Uuid,
     pub(crate) binding: Uuid,
@@ -342,6 +347,10 @@ fn current_turn(ledger: &Ledger, turn: &Turn) -> Result<PresentedTurn> {
         matches!(Ledger::decode(&envelope)?, crate::conversation::Record::Turn(current) if current == *turn),
         "presentation turn changed"
     );
+    presented_turn(turn, envelope.revision_id)
+}
+
+fn presented_turn(turn: &Turn, revision: Uuid) -> Result<PresentedTurn> {
     let text = match &turn.text {
         Some(text) => text.clone(),
         None if turn.role == Role::User
@@ -359,7 +368,7 @@ fn current_turn(ledger: &Ledger, turn: &Turn) -> Result<PresentedTurn> {
     Ok(PresentedTurn {
         about: None,
         id: turn.id,
-        revision: envelope.revision_id,
+        revision,
         text,
     })
 }
@@ -384,22 +393,49 @@ fn project_for(
     let HistoricalPageAssociationInspection::HistoricalCandidate(before) = inspect()? else {
         anyhow::bail!("presentation binding unavailable")
     };
-    let budget = ContextBudget {
+    let context = if let Some(output) = output {
+        output.presentation_context(ledger, &presentation_budget(), presentation_size)?
+    } else {
+        ledger.presentation_context(conversation, &presentation_budget(), presentation_size)?
+    };
+    let (exchanges, latest_complete) =
+        plan_projection(conversation, owner, composer, &context, |turn| {
+            current_turn(ledger, turn)
+        })?;
+    let HistoricalPageAssociationInspection::HistoricalCandidate(after) = inspect()? else {
+        anyhow::bail!("presentation binding became unavailable")
+    };
+    ensure!(before == after, "presentation binding or root changed");
+    Ok(Projection {
+        root: before.root_revision(),
+        binding: before.binding_revision(),
+        exchanges,
+        latest_complete,
+    })
+}
+
+fn presentation_budget() -> ContextBudget {
+    ContextBudget {
         max_text_bytes: 64 * 1024,
         max_turns: 128,
         provider_token_limit: Some(64 * 1024),
-    };
-    let count = |turns: &[Turn]| {
-        Ok(turns
-            .iter()
-            .map(|turn| turn.text.as_ref().map_or(0, String::len))
-            .sum())
-    };
-    let context = if let Some(output) = output {
-        output.presentation_context(ledger, &budget, count)?
-    } else {
-        ledger.presentation_context(conversation, &budget, count)?
-    };
+    }
+}
+
+fn presentation_size(turns: &[Turn]) -> Result<usize> {
+    Ok(turns
+        .iter()
+        .map(|turn| turn.text.as_ref().map_or(0, String::len))
+        .sum())
+}
+
+fn plan_projection(
+    conversation: Uuid,
+    owner: &PageOwner,
+    composer: &str,
+    context: &ContextView,
+    current: impl Fn(&Turn) -> Result<PresentedTurn>,
+) -> Result<(Vec<PresentedExchange>, bool)> {
     ensure!(
         context.missing_media.is_empty(),
         "presentation source evidence unavailable"
@@ -410,7 +446,7 @@ fn project_for(
             document: owner.document,
             page: owner.page,
         },
-        &context,
+        context,
         composer,
         Geometry::default(),
     )?;
@@ -422,7 +458,7 @@ fn project_for(
                 .turns
                 .iter()
                 .map(|turn| {
-                    let mut presented = current_turn(ledger, turn)?;
+                    let mut presented = current(turn)?;
                     presented.about = page
                         .about
                         .iter()
@@ -442,16 +478,7 @@ fn project_for(
             if request.role == Role::User && request.outcome == Outcome::Interpreted
                 && response.role == Role::Assistant && response.outcome == Outcome::Completed)
     });
-    let HistoricalPageAssociationInspection::HistoricalCandidate(after) = inspect()? else {
-        anyhow::bail!("presentation binding became unavailable")
-    };
-    ensure!(before == after, "presentation binding or root changed");
-    Ok(Projection {
-        root: before.root_revision(),
-        binding: before.binding_revision(),
-        exchanges,
-        latest_complete,
-    })
+    Ok((exchanges, latest_complete))
 }
 
 fn verify_edit(
@@ -657,10 +684,36 @@ impl History {
         ledger: &Ledger,
         backend: &mut impl PageBackend,
     ) -> OutcomeStatus {
+        self.handle_with(event, ledger, backend, |conversation, page, expected| {
+            project(ledger, conversation, &page.owner, &page.content.composer)
+                .is_ok_and(|view| view == *expected)
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn handle_projected(
+        &mut self,
+        event: crate::device::interaction::Interaction,
+        ledger: &Ledger,
+        backend: &mut impl PageBackend,
+        projection: &Projection,
+    ) -> OutcomeStatus {
+        self.handle_with(event, ledger, backend, |_, _, expected| {
+            projection == expected
+        })
+    }
+
+    fn handle_with(
+        &mut self,
+        event: crate::device::interaction::Interaction,
+        ledger: &Ledger,
+        backend: &mut impl PageBackend,
+        matches_projection: impl Fn(Uuid, &PageState, &Projection) -> bool,
+    ) -> OutcomeStatus {
         use crate::device::interaction::Interaction;
         match event {
-            Interaction::Undo => self.perform(Action::Undo, ledger, backend),
-            Interaction::Redo => self.perform(Action::Redo, ledger, backend),
+            Interaction::Undo => self.perform(Action::Undo, ledger, backend, matches_projection),
+            Interaction::Redo => self.perform(Action::Redo, ledger, backend, matches_projection),
             Interaction::Invalidated | Interaction::Reader | Interaction::BlankStart => {
                 self.discard();
                 OutcomeStatus::Refused
@@ -678,6 +731,29 @@ impl History {
         conversation: Uuid,
         backend: &mut impl PageBackend,
     ) -> Result<()> {
+        self.arm_with(ledger, conversation, backend, |page| {
+            project(ledger, conversation, &page.owner, &page.content.composer)
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn arm_projected(
+        &mut self,
+        ledger: &Ledger,
+        conversation: Uuid,
+        backend: &mut impl PageBackend,
+        projection: Projection,
+    ) -> Result<()> {
+        self.arm_with(ledger, conversation, backend, |_| Ok(projection))
+    }
+
+    fn arm_with(
+        &mut self,
+        ledger: &Ledger,
+        conversation: Uuid,
+        backend: &mut impl PageBackend,
+        project: impl FnOnce(&PageState) -> Result<Projection>,
+    ) -> Result<()> {
         self.discard();
         let receipt = backend
             .take_presentation()
@@ -691,12 +767,7 @@ impl History {
                 && !observed.owner.visit.is_empty(),
             "live presentation changed"
         );
-        let projection = project(
-            ledger,
-            conversation,
-            &observed.owner,
-            &observed.content.composer,
-        )?;
+        let projection = project(&observed)?;
         ensure!(
             projection.root == receipt.root_revision
                 && projection.binding == receipt.binding_revision,
@@ -731,6 +802,7 @@ impl History {
         action: Action,
         ledger: &Ledger,
         backend: &mut impl PageBackend,
+        matches_projection: impl Fn(Uuid, &PageState, &Projection) -> bool,
     ) -> OutcomeStatus {
         let Some(mut owned) = self.owned.take() else {
             return OutcomeStatus::Refused;
@@ -742,16 +814,8 @@ impl History {
         {
             return OutcomeStatus::Refused;
         }
-        let current_projection = |page: &PageState| {
-            project(
-                ledger,
-                owned.conversation,
-                &page.owner,
-                &page.content.composer,
-            )
-        };
         if !backend.observe().is_ok_and(|page| page == owned.observed)
-            || !current_projection(&owned.observed).is_ok_and(|view| view == owned.projection)
+            || !matches_projection(owned.conversation, &owned.observed, &owned.projection)
         {
             return OutcomeStatus::Refused;
         }
@@ -777,9 +841,7 @@ impl History {
         };
         match verify_edit(backend, &edit) {
             Ok(None) => OutcomeStatus::Refused,
-            Ok(Some(page))
-                if current_projection(&page).is_ok_and(|view| view == owned.projection) =>
-            {
+            Ok(Some(page)) if matches_projection(owned.conversation, &page, &owned.projection) => {
                 owned.observed = page;
                 owned.applied = action == Action::Redo;
                 self.owned = Some(owned);

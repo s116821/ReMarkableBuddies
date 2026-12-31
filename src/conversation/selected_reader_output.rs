@@ -282,7 +282,10 @@ impl Pending {
         self.complete_with_root(observation).map(|_| ())
     }
 
-    pub(crate) fn complete_with_root(&self, observation: SourceObservation) -> Result<Uuid> {
+    pub(crate) fn complete_with_root(
+        &self,
+        observation: SourceObservation,
+    ) -> Result<(Uuid, SelectionToken)> {
         self.admission.mutate(|store| {
             let snapshot = store
                 .selected_snapshot(self.admission.scope(), MAX_ITEMS)?
@@ -390,15 +393,19 @@ impl Pending {
                 vec![],
             )?;
             fact.operation_id = operation;
-            store.commit_selected(
+            let publication = store.commit_selected(
                 &self.token,
                 operation,
                 vec![completed, fact],
                 BTreeMap::new(),
             )?;
+            ensure!(
+                !publication.replayed,
+                "selected Reader save already settled"
+            );
             // Settlement advances the assistant and its outcome fact. The
             // checked conversation root remains current in that publication.
-            Ok(root_head.revision_id)
+            Ok((root_head.revision_id, publication.token))
         })
     }
 }

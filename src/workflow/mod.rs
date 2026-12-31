@@ -1212,7 +1212,7 @@ impl Workflow {
             ) {
                 #[cfg(feature = "installed-resident-output")]
                 if history {
-                    owner.handle_exchange_history(health, released);
+                    owner.handle_exchange_history(health, released, None);
                 }
                 return Ok(false);
             }

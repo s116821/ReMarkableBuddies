@@ -1539,11 +1539,20 @@ impl ResidentSourceOwner {
                 return Ok(true);
             }
             ReaderSavePending::Selected(SelectedSave::Answer(selected)) => {
-                let root = selected.complete_editor_answer(&observation, baseline.as_ref())?;
+                use super::orchestrator::stock_reader::StockTypedBaseline;
+                let (root, token) =
+                    selected.complete_editor_answer(&observation, baseline.as_ref())?;
                 if let Some(page) = baseline.filter(|_| listen_here) {
-                    let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_reply(
-                        observation, selected.binding_revision(), root, page,
-                    ).ok();
+                    let mut armed = StockTypedBaseline::saved_selected_reply(
+                        observation,
+                        selected.binding_revision(),
+                        root,
+                        page,
+                    )
+                    .ok();
+                    if let Some(armed) = &mut armed {
+                        armed.shared_history = token;
+                    }
                     self.editor.arm_selected(selected.conversation(), armed);
                 }
                 return Ok(true);

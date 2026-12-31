@@ -123,7 +123,7 @@ impl SelectedAdmission {
                 return Ok(None);
             };
             let SelectedBindingInspection::HistoricalCandidate(candidate) = inspect_projection(
-                &snapshot,
+                &snapshot.token,
                 &projection,
                 binding.conversation,
                 live.document,
@@ -288,7 +288,7 @@ impl SelectedAdmission {
             binding.receipt.evidence_origin == origin
                 && matches!(
                     inspect_projection(
-                        snapshot,
+                        &snapshot.token,
                         &projection,
                         binding.conversation,
                         document,
@@ -368,7 +368,7 @@ impl SelectedAdmission {
             return Ok(None);
         };
         let SelectedBindingInspection::HistoricalCandidate(candidate) = inspect_projection(
-            snapshot,
+            &snapshot.token,
             &projection,
             binding.conversation,
             document,
@@ -654,11 +654,11 @@ fn inspect(
     page: Uuid,
 ) -> Result<SelectedBindingInspection> {
     let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
-    inspect_projection(snapshot, &projection, conversation, document, page)
+    inspect_projection(&snapshot.token, &projection, conversation, document, page)
 }
 
-fn inspect_projection(
-    snapshot: &SelectedSnapshot,
+pub(super) fn inspect_projection(
+    selection: &SelectionToken,
     projection: &SelectedDomainProjection,
     conversation: Uuid,
     document: Uuid,
@@ -710,7 +710,7 @@ fn inspect_projection(
         "selected binding document ownership unresolved"
     );
     Ok(HistoricalCandidate(Box::new(SelectedBindingCandidate {
-        selection: snapshot.token.clone(),
+        selection: selection.clone(),
         root_revision: root_envelope.revision_id,
         binding_revision: binding_envelope.revision_id,
         binding_actor: binding_envelope.actor_id,

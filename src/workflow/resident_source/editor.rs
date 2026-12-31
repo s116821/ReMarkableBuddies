@@ -13,7 +13,8 @@ use crate::{
     workflow::{
         conversation_dispatch::{AcceptedTyped, TypedReplyDelivery},
         orchestrator::stock_reader::{
-            exchange::LiveExchange, revisit, stock_question_fits, StockTypedBaseline,
+            exchange::{LiveExchange, SharedGesture},
+            revisit, stock_question_fits, StockTypedBaseline,
         },
         resident_output::ReplyKeyboard,
         Workflow,
@@ -198,10 +199,7 @@ impl DraftInput {
         // wait invalidates that observer. Share one keyboard across visits.
         let keyboard = crate::device::keyboard::Keyboard::try_new(false, true)?;
         self.shared_keyboard = Some(std::rc::Rc::new(std::cell::RefCell::new(keyboard)));
-        self.configure_shortcut(corner, identity);
-        if matches_preview(identity) {
-            self.watch_visits();
-        }
+        self.configure(corner, identity);
         Ok(())
     }
 
@@ -260,6 +258,7 @@ impl DraftInput {
             log::warn!("Buddy kept a draft that cannot be submitted intact");
             return Ok(false);
         }
+        self.history = None;
         self.offer = Some(Offer {
             armed: self.baseline.take().context("Missing editor baseline")?,
             draft,
@@ -278,7 +277,18 @@ impl DraftInput {
             self.stage(baseline);
         }
     }
-    pub(super) fn arm_selected(&mut self, conversation: Uuid, next: Option<StockTypedBaseline>) {
+    pub(super) fn arm_selected(
+        &mut self,
+        conversation: Uuid,
+        mut next: Option<StockTypedBaseline>,
+    ) {
+        // A save may arrive while waiting for the next gesture. Only a fresh
+        // completion carries the token. A restored input line can only Submit.
+        self.history = next.as_mut().and_then(|saved| {
+            LiveExchange::selected(conversation, saved)
+                .filter(|_| self.history_supported)
+                .map(Box::new)
+        });
         if self.enabled() && next.is_some() {
             self.selected = Some(conversation);
             self.stage(next);
@@ -461,6 +471,7 @@ impl ResidentSourceOwner {
         &mut self,
         health: &mut ServiceHealth,
         mut released: crate::device::request_input::ReleasedReaderInput,
+        shared: Option<SharedGesture<'_>>,
     ) {
         use crate::device::{interaction::Interaction, request_input::ResidentGesture};
         let action = match released.gesture {
@@ -482,7 +493,7 @@ impl ResidentSourceOwner {
         let result = self.editor_session().and_then(|session| {
             let result = history.handle(
                 action,
-                &ledger,
+                (&ledger, shared),
                 &runtime,
                 session,
                 health,
@@ -495,10 +506,12 @@ impl ResidentSourceOwner {
         });
         match result {
             Ok(baseline) => {
-                self.editor.history = Some(history);
-                if self.editor.enabled() {
+                if let Some(conversation) = history.shared_conversation() {
+                    self.editor.arm_selected(conversation, Some(baseline));
+                } else if self.editor.enabled() {
                     self.editor.stage(Some(baseline));
                 }
+                self.editor.history = Some(history);
             }
             Err(error) => {
                 self.editor.visit_pending = true;

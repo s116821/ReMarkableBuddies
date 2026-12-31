@@ -90,6 +90,7 @@ impl StockTypedBaseline {
             root_revision: Some(root_revision),
             writer_display: None,
             retained_draft: None,
+            shared_history: None,
             page,
         })
     }
@@ -972,6 +973,7 @@ impl TypedReadback {
             root_revision: None,
             writer_display: None,
             retained_draft: None,
+            shared_history: None,
             page,
         })
     }
@@ -1649,6 +1651,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     root_revision: Some(binding.root_revision()),
                     writer_display: None,
                     retained_draft: None,
+                    shared_history: None,
                     page,
                 });
             self.workflow

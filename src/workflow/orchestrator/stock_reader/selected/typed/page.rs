@@ -344,7 +344,7 @@ impl<'a> Question<'a> {
             return Ok(None);
         };
         let saved = submitted_observation(target.opened, revision)?;
-        let root_revision = pending.complete_with_root(saved.clone())?;
+        let (root_revision, _) = pending.complete_with_root(saved.clone())?;
         StockTypedBaseline::saved_selected_reply(
             saved,
             scope.binding.binding_revision(),
@@ -590,8 +590,11 @@ pub(super) fn saved_native_answer(
     let mut saved = proof.source().clone();
     saved.content_revision = Some(revision);
     saved.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
-    let root = pending.complete_editor_answer(&saved, Some(&page))?;
-    StockTypedBaseline::saved_selected_reply(saved, pending.binding_revision(), root, page)
+    let (root, token) = pending.complete_editor_answer(&saved, Some(&page))?;
+    let mut armed =
+        StockTypedBaseline::saved_selected_reply(saved, pending.binding_revision(), root, page)?;
+    armed.shared_history = token;
+    Ok(armed)
 }
 
 fn arm_notice(

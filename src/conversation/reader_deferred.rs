@@ -60,6 +60,15 @@ impl Ledger {
         let Record::TargetUse(used) = Self::decode(&record)? else {
             bail!("Invalid answer source record");
         };
+        Self::verified_installed_answer_body(&used, conversation, question, text)
+    }
+
+    pub(crate) fn verified_installed_answer_body<'a>(
+        used: &target::TargetUse,
+        conversation: Uuid,
+        question: Uuid,
+        text: &'a str,
+    ) -> Result<&'a str> {
         ensure!(
             used.conversation == conversation && used.turn == question,
             "Source label belongs to a different exchange"
