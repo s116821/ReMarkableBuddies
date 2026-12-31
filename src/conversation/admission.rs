@@ -126,6 +126,7 @@ impl SelectedAdmission {
             token_count,
             ContextPurpose::Model,
         )
+        .map(|(context, _)| context)
     }
 
     /// Historical read-only Writer presentation, independent of model context.
@@ -144,6 +145,44 @@ impl SelectedAdmission {
             token_count,
             ContextPurpose::Presentation,
         )
+        .map(|(context, _)| context)
+    }
+
+    /// The native edit needs the page binding, revision IDs and presented
+    /// turns from the same read. Never reopen the selection for each piece.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn installed_presentation(
+        &self,
+        accepted: &SelectionToken,
+        conversation: Uuid,
+        page: &super::SourceObservation,
+        budget: &super::ContextBudget,
+        token_count: impl Fn(&[super::Turn]) -> Result<usize>,
+    ) -> Result<(
+        super::ContextView,
+        SelectedDomainProjection,
+        Box<super::SelectedBindingCandidate>,
+    )> {
+        let (context, projection) = self.context_view(
+            accepted,
+            conversation,
+            None,
+            budget,
+            token_count,
+            ContextPurpose::Presentation,
+        )?;
+        let super::SelectedBindingInspection::HistoricalCandidate(binding) =
+            super::binding_projection::inspect_projection(
+                accepted,
+                &projection,
+                conversation,
+                page.document,
+                page.page,
+            )?
+        else {
+            anyhow::bail!("Selected presentation binding unavailable");
+        };
+        Ok((context, projection, binding))
     }
 
     fn context_view(
@@ -154,9 +193,9 @@ impl SelectedAdmission {
         budget: &super::ContextBudget,
         token_count: impl Fn(&[super::Turn]) -> Result<usize>,
         purpose: ContextPurpose,
-    ) -> Result<super::ContextView> {
+    ) -> Result<(super::ContextView, SelectedDomainProjection)> {
         Ledger::context_token_limit(selection, budget)?;
-        let (records, media, targets) = self.with_current(accepted, |snapshot| {
+        let (records, media, targets, projection) = self.with_current(accepted, |snapshot| {
             let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
             let records = projection.inspect(conversation)?;
             // The selected inventory alone supplies availability; retained media
@@ -176,7 +215,7 @@ impl SelectedAdmission {
                 })
                 .collect::<Vec<_>>();
             let targets = projection.target_views(&uses)?;
-            Ok((records, media, targets))
+            Ok((records, media, targets, projection))
         })?;
         let mut context = Ledger::context_records_for(
             records,
@@ -210,7 +249,7 @@ impl SelectedAdmission {
                 }
             }
         }
-        Ok(context)
+        Ok((context, projection))
     }
 
     pub(crate) fn writer_context_locked(

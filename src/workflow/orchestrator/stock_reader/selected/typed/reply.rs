@@ -1052,6 +1052,15 @@ impl SharedStockReader {
             assert!(away.next.is_none(), "another notebook cannot accept Submit");
             let same = displayed_answer(Ok(Some(baseline)), |seen| seen == revision);
             let next = same.next.context("Original visit lost the listener")?;
+            crate::workflow::orchestrator::stock_reader::exchange::check_shared_history(
+                &self.reader,
+                &self.policy,
+                self.user().conversation,
+                opened,
+                &next,
+                &saved,
+                &accepted,
+            )?;
             crate::workflow::resident_source::editor::check_typed_listener(
                 &heading,
                 &format!("{prefix}{tail}"),
@@ -1113,6 +1122,7 @@ impl SharedStockReader {
         assert_eq!(conversation, self.user().conversation);
         assert_eq!(reopened.observation().visit, returned.visit);
         assert_eq!(reopened.observation().session, returned.session);
+        assert!(reopened.shared_history.is_none());
         // A new editor session must recover the conversation without turning
         // the notebook containing this blank chat into a document source.
         let previous = reopened.page.clone();
@@ -1214,7 +1224,23 @@ impl SharedStockReader {
         let (pin, pending) = page::claim_generation(&next, &shown, &accepted, &generated)?;
         let saved = staged_question_scene(&transcript);
         drop(pin);
-        page::saved_native_answer(&shown, &pending, digest(&saved), native_text::read(&saved)?)?;
+        let fresh = page::saved_native_answer(
+            &shown,
+            &pending,
+            digest(&saved),
+            native_text::read(&saved)?,
+        )?;
+        if !lose_session {
+            crate::workflow::orchestrator::stock_reader::exchange::check_shared_history(
+                &next.reader,
+                &next.policy,
+                conversation,
+                &opened,
+                &fresh,
+                &saved,
+                &accepted,
+            )?;
+        }
         Ok(())
     }
 

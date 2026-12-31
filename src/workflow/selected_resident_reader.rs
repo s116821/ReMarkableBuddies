@@ -192,9 +192,9 @@ pub(crate) fn run(
     ))]
     let preactivate = installation.has_installed_output();
     #[cfg(feature = "installed-resident-output")]
-    let allow_blank_start = installation.has_installed_editor();
+    let has_editor = installation.has_installed_editor();
     #[cfg(not(feature = "installed-resident-output"))]
-    let allow_blank_start = false;
+    let has_editor = false;
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
@@ -228,7 +228,13 @@ pub(crate) fn run(
 
     loop {
         let release = match wait_for_release_using(&mut workflow, |progress| {
-            RequestInput::wait_released_reader(corner.clone(), allow_blank_start, false, progress)
+            // A save can arm history during the wait. Only the live editor
+            // owner can consume the gesture, independently of Return.
+            if has_editor {
+                RequestInput::wait_released(corner.clone(), true, false, true, progress)
+            } else {
+                RequestInput::wait_released_reader(corner.clone(), false, false, progress)
+            }
         }) {
             Ok(release) => release,
             #[cfg(feature = "installed-resident-output")]
@@ -253,6 +259,39 @@ pub(crate) fn run(
             }
             Err(error) => return Err(error),
         };
+        #[cfg(feature = "installed-resident-output")]
+        if matches!(
+            release.gesture,
+            crate::device::request_input::ResidentGesture::Undo
+                | crate::device::request_input::ResidentGesture::Redo
+        ) {
+            let owner = workflow
+                .resident_source
+                .as_mut()
+                .context("Shared Reader absent")?;
+            let health = workflow
+                .service_health
+                .as_mut()
+                .context("Shared service health absent")?;
+            owner.handle_exchange_history(
+                health,
+                release,
+                Some(orchestrator::stock_reader::exchange::SharedGesture {
+                    reader: &reader,
+                    config: config_path,
+                    mode: &mode,
+                }),
+            );
+            ensure!(
+                !workflow.runtime_failed(),
+                "Shared Reader runtime lost during history"
+            );
+            ensure!(
+                store.sync_mode_snapshot()?.token == mode,
+                "Shared Reader mode changed"
+            );
+            continue;
+        }
         let blank_start =
             release.gesture == crate::device::request_input::ResidentGesture::BlankStart;
         #[cfg(feature = "installed-resident-output")]

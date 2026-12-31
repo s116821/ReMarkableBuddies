@@ -291,11 +291,33 @@ impl StockTypedBaseline {
         expected: Option<remarkable_open_sdk::OperationId>,
         read: impl FnOnce() -> Result<native_text::NativeText>,
     ) -> Result<Option<native_text::NativeText>> {
+        Self::settle_history(
+            ledger.store(),
+            binding.receipt().conversation,
+            current,
+            expected,
+            read,
+            |page| fingerprint(ledger, binding, page),
+            |page| save_boundary(ledger, binding, current, page),
+        )
+    }
+
+    // Both storage modes verify the same physical edit. Only the authority
+    // included in the comparison and the resulting input boundary differ.
+    fn settle_history(
+        store: &crate::storage::Store,
+        conversation: Uuid,
+        current: &SourceObservation,
+        expected: Option<remarkable_open_sdk::OperationId>,
+        read: impl FnOnce() -> Result<native_text::NativeText>,
+        fingerprint: impl FnOnce(&native_text::NativeText) -> Result<String>,
+        save: impl FnOnce(&native_text::NativeText) -> Result<()>,
+    ) -> Result<Option<native_text::NativeText>> {
         use remarkable_open_sdk::native_adapter::{Command, Message};
         let mut transcript = None;
         crate::workflow::resident_client::settle_history(
-            ledger.store(),
-            binding.receipt().conversation,
+            store,
+            conversation,
             expected,
             |frame, original, baseline, composer_omitted| {
                 let (span, complete) = match &frame.message {
@@ -330,7 +352,7 @@ impl StockTypedBaseline {
                 let (shorter, draft_chars) =
                     project_history(&page, span, complete != unchanged, composer_omitted)?;
                 ensure!(
-                    fingerprint(ledger, binding, &shorter)? == baseline,
+                    fingerprint(&shorter)? == baseline,
                     "History save changed layout, ink, binding or older text"
                 );
                 drop(shorter);
@@ -338,7 +360,7 @@ impl StockTypedBaseline {
                 // A restart here may repeat this cache write, never the edit.
                 let characters = scene_characters(&page) - draft_chars;
                 TopInsertion::Draft.project(&mut page, characters)?;
-                save_boundary(ledger, binding, current, &page)?;
+                save(&page)?;
                 transcript = Some(page);
                 Ok(seal)
             },
@@ -359,6 +381,7 @@ impl StockTypedBaseline {
             root_revision: Some(root_revision),
             writer_display: None,
             retained_draft: None,
+            shared_history: None,
             page,
         };
         armed.current_native_binding(ledger)?;
@@ -591,6 +614,7 @@ impl StockTypedBaseline {
             root_revision: Some(binding.root_revision()),
             writer_display: None,
             retained_draft,
+            shared_history: None,
             page,
         })))
     }
