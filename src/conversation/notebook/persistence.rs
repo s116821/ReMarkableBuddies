@@ -272,14 +272,7 @@ impl Ledger {
         );
         let text = reducer.output.context("notebook final text absent")?;
         crate::writer::parse_draft(&text)?;
-        let operation = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            format!(
-                "urn:rmb:writer-notebook-transition:v1:{}:finalize",
-                cursor.plan.id
-            )
-            .as_bytes(),
-        );
+        let operation = NotebookPlan::finalization(cursor.plan.id);
         let fingerprint = Self::fingerprint(&(
             "finalize-writer-notebook-v1",
             cursor.plan.id,

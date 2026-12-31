@@ -12,7 +12,7 @@ pub(crate) struct ReviewedDraft {
     pub(crate) written: Turn,
     pub(crate) request: Option<String>,
     pub(crate) about: Option<String>,
-    pub(crate) can_refine: bool,
+    pub(crate) notebook: bool,
 }
 
 impl ReviewedDraft {
@@ -1451,17 +1451,13 @@ fn commit<const SAVE: bool>(
                 }
             }
             if let Some(saved) = saved_writer {
-                Some(saved).filter(|saved| {
-                    saved.can_refine && !crate::writer::is_reviewed_save_command(text)
-                })
+                (!crate::writer::is_reviewed_save_command(text)).then_some(saved)
             } else if writer_failure {
                 None
             } else if retain_draft {
                 // A saved Reader answer can stand above the retained Writer
                 // draft. Keep its exact source and revision for refinement.
-                draft.filter(|saved| {
-                    saved.can_refine && saved.request.is_some() && local(saved.written.id)
-                })
+                draft.filter(|saved| saved.request.is_some() && local(saved.written.id))
             } else {
                 draft
             }
@@ -1764,7 +1760,7 @@ fn notebook_chat_origin(
         )
 }
 
-/// A failed handwritten Writer request can delimit a Reader composer, but
+/// A failed Writer request can delimit a Reader composer, but
 /// cannot supply a reviewed draft or confer authority to repeat the request.
 pub(super) fn writer_failure_notice(
     projection: &SelectedDomainProjection,
@@ -1788,11 +1784,14 @@ pub(super) fn writer_failure_notice(
             })
     };
     // The normalization turn can sit between the request and failed draft.
-    let (head, Some(Record::Turn(user))) = projection.head(
-        Namespace::Conversation,
-        crate::writer::stage(latest.exchange, "user"),
-    )?
-    else {
+    let refinement = latest.role == Role::User
+        && latest.id == crate::writer::stage(latest.exchange, "composer-user");
+    let author = if refinement {
+        latest.id
+    } else {
+        crate::writer::stage(latest.exchange, "user")
+    };
+    let (head, Some(Record::Turn(user))) = projection.head(Namespace::Conversation, author)? else {
         return None;
     };
     if head.actor_id != actor
@@ -1825,22 +1824,58 @@ pub(super) fn writer_failure_notice(
     let [archive_id] = user.sources.as_slice() else {
         return None;
     };
-    if latest.id != user.id
-        || !matches!(projection.head(Namespace::Source, *archive_id),
-        Some((archive_head, Some(Record::ArchivedNormalizedSource(archive))))
-            if archive_head.actor_id == actor && archive.turn == user.id
-                && archive.document == binding.source.document
-                && archive.selection == TextScope::SuppliedNotebook)
+    let (archive_head, Some(Record::ArchivedNormalizedSource(archive))) =
+        projection.head(Namespace::Source, *archive_id)?
+    else {
+        return None;
+    };
+    let plan_id = NotebookPlan::identity(user.exchange);
+    let (plan_head, Some(Record::NotebookPlan(plan))) =
+        projection.head(Namespace::Conversation, plan_id)?
+    else {
+        return None;
+    };
+    if latest != user
+        || archive_head.actor_id != actor
+        || archive.document != binding.source.document
+        || archive.selection != TextScope::SuppliedNotebook
+        || plan_head.actor_id != actor
+        || plan.archive_id != *archive_id
+        || plan.operation != user.exchange
+        || user.text.as_deref() != Some(plan.request.as_str())
     {
         return None;
     }
-    let plan_id = NotebookPlan::identity(user.exchange);
-    if !matches!(projection.head(Namespace::Conversation, plan_id),
-        Some((plan_head, Some(Record::NotebookPlan(plan))))
-            if plan_head.actor_id == actor && plan.archive_id == *archive_id
-                && plan.operation == user.exchange && plan.prior.is_none()
-                && user.text.as_deref() == Some(plan.request.as_str()))
-    {
+    if refinement {
+        // Preparation converted the one composer turn. The archive still
+        // belongs to the original request, not this revision.
+        let (prior, prior_revision, text) = plan.prior.as_ref()?;
+        let operation = selected_writer::typed_preparation_operation(user.exchange);
+        let (proof, Some(Record::Receipt(receipt))) =
+            projection.head(Namespace::Conversation, Ledger::receipt_id(operation))?
+        else {
+            return None;
+        };
+        let ack = &receipt.acknowledgment;
+        let draft = projection
+            .current_reference(Namespace::Conversation, *prior)
+            .ok()?;
+        if proof.actor_id != actor
+            || ack.operation != operation
+            || ack.conversation != binding.conversation
+            || !ack.records.contains(&user.id)
+            || !ack.records.contains(&plan_id)
+            || user.correction_of != Some(*prior)
+            || draft.object.sha256 != *prior_revision
+            || !matches!(projection.exact_reference(&draft).ok()?, Record::Turn(turn)
+                if turn.conversation == binding.conversation && turn.mode == Mode::Writer
+                    && turn.role == Role::Assistant && turn.outcome == Outcome::Generated
+                    && turn.sources == [*archive_id]
+                    && turn.text.as_ref().is_some_and(|body| digest(body.as_bytes()) == *text))
+        {
+            return None;
+        }
+    } else if archive.turn != user.id || plan.prior.is_some() {
         return None;
     }
     let mut terminal = records.iter().filter_map(|record| match record {
@@ -1962,15 +1997,15 @@ pub(super) fn reviewed_draft(
         return Ok(None);
     };
     let source = p.current_reference(Namespace::Source, *source_id)?;
-    let (owner, source_document, about, can_refine) = match p.exact_reference(&source)? {
-        Record::NormalizedText(s) => (s.conversation, s.document.document, None, true),
+    let (owner, source_document, about, notebook) = match p.exact_reference(&source)? {
+        Record::NormalizedText(s) => (s.conversation, s.document.document, None, false),
         Record::RegionSource(s) => (
             s.conversation,
             s.normalized.document.document,
             Some(s.about.clone()),
-            true,
+            false,
         ),
-        Record::ArchivedNormalizedSource(s) => (s.conversation, s.document, None, false),
+        Record::ArchivedNormalizedSource(s) => (s.conversation, s.document, None, true),
         _ => return Ok(None),
     };
     if owner != turn.conversation || source_document != document {
@@ -2008,7 +2043,7 @@ pub(super) fn reviewed_draft(
         written: turn.clone(),
         request,
         about,
-        can_refine,
+        notebook,
     }))
 }
 

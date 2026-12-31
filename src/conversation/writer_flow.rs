@@ -624,10 +624,7 @@ impl Ledger {
                     "saved notebook map result changed"
                 );
             }
-            let final_operation = Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("urn:rmb:writer-notebook-transition:v1:{plan_id}:finalize").as_bytes(),
-            );
+            let final_operation = notebook::NotebookPlan::finalization(plan_id);
             let receipt = snapshot
                 .iter()
                 .find(|e| {

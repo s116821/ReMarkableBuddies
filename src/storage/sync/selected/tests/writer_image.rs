@@ -2000,7 +2000,7 @@ fn check_shared_writer_notice_return(
         assert_eq!(capture.before.page, receipt.source.page);
         assert!(!request.images.attachments.is_empty());
         if let Some(draft) = submitted.draft() {
-            assert!(draft.can_refine);
+            assert!(!draft.notebook);
             assert_eq!(draft.turn.revision_id, page.revision);
             assert_eq!(draft.request, page.request.text);
             assert_eq!(draft.written.sources, [draft.source.record_id]);

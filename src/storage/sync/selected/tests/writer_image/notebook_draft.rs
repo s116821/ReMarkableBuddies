@@ -2,13 +2,19 @@ use super::*;
 use crate::{
     conversation::{
         notebook::{NotebookFailure, NotebookStage, NotebookStageKind, NotebookStageOutcome},
-        selected_reviewed_save::WriterDisplay,
-        Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+        selected_reviewed_save::{
+            submit_native_after_writer, WriterDisplay, INSTALLED_SAVED_DRAFT,
+        },
+        Ledger, Mode, Outcome, Record, Role, SelectedBindingInspection, SelectedDomainProjection,
+        Turn,
     },
     workflow::{
-        resident_source::tests::{bound_writer_fixture_in_session, BoundFixtureSession},
+        resident_source::{
+            tests::{bound_writer_fixture_in_session, BoundFixtureSession},
+            SelectedFirstOutputTarget,
+        },
         saved_notebook::with_fixture_paths,
-        FirstAnswerFixture,
+        FirstAnswerFixture, SharedStockReader,
     },
 };
 use serde_json::Value;
@@ -21,15 +27,19 @@ const REQUEST: &str = "Make a note from this whole notebook.";
 const SAVE: &str = "Save a note from this whole notebook.";
 const SEPARATE: &str = "Save a separate note from this whole notebook.";
 const DRAFT: &str = "# Study note\n\nThe first and last examples agree.";
+const SHORT: &str = "# Summary\n\nBoth agree.";
 const INVALID: &str = "No title or body separator.";
 
+enum NotebookInput<'a> {
+    Handwriting(PathBuf, &'a dyn Fn(Uuid) -> Result<()>, Value),
+    Revision(Uuid, &'a str),
+}
+
 struct NotebookModel<'a> {
-    observed: PathBuf,
-    opened: &'a dyn Fn(Uuid) -> Result<()>,
+    source: NotebookInput<'a>,
     calls: &'a Cell<usize>,
     failure: Option<NotebookStageKind>,
     markdown: &'a str,
-    route: Value,
     payload: Value,
     images: usize,
 }
@@ -65,11 +75,27 @@ impl LLMEngine for NotebookModel<'_> {
             Ok(())
         })?;
         let input = &self.payload;
-        match call {
-            0 => {
-                (self.opened)(std::fs::read_to_string(&self.observed)?.parse()?)?;
-                Ok(self.route.to_string())
+        match &self.source {
+            NotebookInput::Handwriting(observed, opened, route) => {
+                if call == 0 {
+                    opened(std::fs::read_to_string(observed)?.parse()?)?;
+                    return Ok(route.to_string());
+                }
+                if call == 2 {
+                    assert_eq!(input["request"], route["request"]);
+                }
             }
+            NotebookInput::Revision(archive, prior) => {
+                assert_eq!(self.images, 0);
+                assert_eq!(input["request"], UNSENT_WRITER_REVISION);
+                if call == 4 {
+                    return Ok(r#"{"kind":"conversation-refinement"}"#.into());
+                }
+                assert_eq!(input["source_provenance"]["archive_id"], json!(archive));
+                assert_eq!(input["selected_draft"], *prior);
+            }
+        }
+        match call {
             1 => {
                 assert_eq!(input["protocol"], "writer-notebook-page-evidence-v1");
                 assert_eq!(input["pages"], json!([1, 3]));
@@ -79,8 +105,7 @@ impl LLMEngine for NotebookModel<'_> {
                     {"page":3,"status":"readable","writing":"Last example","visual_observation":""}
                 ]}).to_string())
             }
-            2 => {
-                assert_eq!(input["request"], self.route["request"]);
+            2 | 5 => {
                 let parts = &input["chunk"]["authoritative"];
                 assert_eq!(parts[0]["text"], "First example");
                 assert_eq!(parts[1]["text"], "Last example");
@@ -89,7 +114,7 @@ impl LLMEngine for NotebookModel<'_> {
                 }
                 Ok("Both examples agree.".into())
             }
-            3 => {
+            3 | 6 => {
                 assert_eq!(
                     input["ordered_map_results"][0]["text"],
                     "Both examples agree."
@@ -106,12 +131,24 @@ impl LLMEngine for NotebookModel<'_> {
     }
 }
 
+fn notebook_turns(records: &[Record]) -> Vec<&Turn> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            Record::Export(_) => panic!("notebook draft triggered an export"),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<()> {
     // Valid notebook Markdown can exceed the editor's 16 KiB insertion limit.
     let large = format!("{DRAFT}\n\n{}", "x".repeat(16_384));
+    let visible = format!("{DRAFT}\n\n{}", long_note_body());
     for (prompt, complete, failure, markdown) in [
-        (REQUEST, true, None, DRAFT),
+        (REQUEST, true, None, visible.as_str()),
         (REQUEST, true, None, large.as_str()),
         (REQUEST, false, None, DRAFT),
         (SAVE, true, None, DRAFT),
@@ -120,6 +157,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         (SEPARATE, true, Some(NotebookStageKind::Reduce), DRAFT),
     ] {
         let oversized = markdown == large;
+        let editing = markdown == visible;
         let export = prompt != REQUEST;
         let route = if export {
             json!({"intent":"writer-export-whole-notebook","request":prompt,"separate_note":prompt == SEPARATE})
@@ -185,7 +223,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             writes: writes.clone(),
             saved: Some(saved.clone()),
             notice: (failure.is_some() || oversized).then(|| notice.clone()),
-            early_draft: None,
+            early_draft: editing.then_some(UNSENT_WRITER_REVISION),
             depart_during_question: false,
             progress_events: None,
         };
@@ -208,6 +246,14 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                 }),
             )
         };
+        let model = |source, markdown| NotebookModel {
+            source,
+            calls: &calls,
+            failure,
+            markdown,
+            payload: Value::Null,
+            images: 0,
+        };
         let result = with_fixture_paths(&root, &templates, || {
             bound_writer_fixture_in_session(
                 reader,
@@ -217,15 +263,11 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                 &[first, last],
                 output,
                 &mut BoundFixtureSession::default(),
-                |observed| NotebookModel {
-                    observed,
-                    opened: &opened,
-                    calls: &calls,
-                    failure,
-                    markdown,
-                    route,
-                    payload: Value::Null,
-                    images: 0,
+                |observed| {
+                    model(
+                        NotebookInput::Handwriting(observed, &opened, route),
+                        markdown,
+                    )
                 },
             )
         });
@@ -240,7 +282,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         } else if complete {
             result?;
             assert_eq!(calls.get(), 4);
-            let mut body = String::from("Study note\n\nThe first and last examples agree.");
+            let mut body = markdown.strip_prefix("# ").unwrap().to_owned();
             if export {
                 // This status is reached only after preparing the selected notebook journal.
                 body.push_str("\n\nDraft saved. The configured note destination is unavailable.");
@@ -261,7 +303,15 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             format!("{FIRST_PAGE_HEADING}Q: {prompt}\n\nA: {answer}\n")
         };
         assert_eq!(writes.borrow().concat(), expected);
-        assert_eq!(saved.borrow().concat(), expected);
+        let first_save = saved.borrow().concat();
+        if editing {
+            assert_eq!(
+                first_save,
+                expected.replacen("\n\n", &format!("\n{UNSENT_WRITER_REVISION}\n"), 1)
+            );
+        } else {
+            assert_eq!(first_save, expected);
+        }
         let paths = store.paths.clone();
         drop(store);
         let reopened = Store::open(paths)?;
@@ -275,16 +325,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         };
         assert_eq!(binding.receipt.observed_order, [first, buddy, last]);
         let records = projection.inspect(binding.conversation)?;
-        assert!(!records
-            .iter()
-            .any(|record| matches!(record, Record::Export(_))));
-        let turns: Vec<_> = records
-            .iter()
-            .filter_map(|record| match record {
-                Record::Turn(turn) => Some(turn),
-                _ => None,
-            })
-            .collect();
+        let turns = notebook_turns(&records);
         if !complete {
             assert!(turns.is_empty());
             continue;
@@ -351,22 +392,109 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                 .collect::<Vec<_>>(),
             [(Some(1), "First example"), (Some(3), "Last example")]
         );
-        if oversized {
-            let armed = notice
+        if export {
+            continue;
+        }
+        let head = projection.current_reference(Namespace::Conversation, draft.id)?;
+        let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
+        let (policy, token) = ReaderPreferences::from_editor_binding(
+            reader.writer_store().clone(),
+            path,
+            &reader,
+            Instant::now(),
+            group_binding,
+            |_| panic!("unexpected transport"),
+        )?;
+        let SelectedBindingInspection::HistoricalCandidate(binding) =
+            reader.inspect_buddy_binding(&token, draft.conversation, document, buddy)?
+        else {
+            anyhow::bail!("missing selected notebook binding")
+        };
+        let history = expected.strip_prefix(FIRST_PAGE_HEADING).unwrap();
+        let (mut visit, display) = if oversized {
+            let (saved, armed) = notice
                 .take()
                 .context("saved notebook notice did not arm input")?;
-            let head = projection.current_reference(Namespace::Conversation, draft.id)?;
-            let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
-            check_shared_writer_notice_return(
+            let (visit, revision) = SharedStockReader::check_shared_notice_return(
                 &reader,
-                path,
-                group_binding,
-                &binding.receipt,
-                (WriterDisplay::saved_writer_notice(head.revision_id), None),
-                &armed,
-                &expected,
+                &binding,
+                saved,
+                history,
+                UNSENT_WRITER_REVISION,
             )?;
-        }
+            assert_eq!(armed, revision);
+            let display = WriterDisplay::saved_writer_notice(head.revision_id);
+            assert!(display == WriterDisplay::Notice(revision));
+            (visit, display)
+        } else {
+            let visit = SharedStockReader::check_shared_writer_return(
+                &reader,
+                &binding,
+                head.revision_id,
+                &first_save,
+                UNSENT_WRITER_REVISION,
+            )?;
+            (visit, WriterDisplay::Draft(head.revision_id))
+        };
+        let user = writer_followup(draft.conversation, draft.updated_ms, UNSENT_WRITER_REVISION);
+        let submit = |display| {
+            submit_native_after_writer(
+                &reader,
+                &policy,
+                &binding,
+                &visit,
+                user.clone(),
+                UNSENT_WRITER_REVISION,
+                display,
+            )
+        };
+        assert!(submit(WriterDisplay::Notice(Uuid::new_v4())).is_err());
+        let submitted = submit(display)?;
+        assert_eq!(submitted.draft().context("lost notebook draft")?.turn, head);
+        let cleared = digest(expected.as_bytes());
+        visit.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+        visit.content_revision = Some(cleared.clone());
+        let opened = editor_selection(&binding, &visit)?;
+        let proof = SelectedFirstOutputTarget::for_editor_submit(
+            &binding, &opened, &cleared, &visit, &submitted,
+        )?;
+        let mut transcript = history.to_owned();
+        let (revised, _, displayed) = SharedStockReader::check_notebook_refinement(
+            &reader,
+            policy,
+            *binding,
+            submitted,
+            (&proof, &opened, &mut transcript),
+            &mut model(NotebookInput::Revision(*id, markdown), SHORT),
+        )?;
+        assert_eq!(calls.get(), 7);
+        assert_eq!(displayed.draft(), Some(revised.turn.revision_id));
+        assert_eq!(
+            transcript,
+            format!("Q: {UNSENT_WRITER_REVISION}\n\nA: Summary\n\nBoth agree.\n{history}")
+        );
+
+        let current = reader
+            .writer_store()
+            .selected_snapshot(reader.scope(), MAX_ITEMS)?
+            .unwrap();
+        assert_eq!(current.token, revised.token);
+        let projection = SelectedDomainProjection::from_snapshot(&current)?;
+        let records = projection.inspect(draft.conversation)?;
+        let after = notebook_turns(&records);
+        let [original, prior, revision, answer] = after.as_slice() else {
+            anyhow::bail!("expected one new notebook exchange")
+        };
+        assert_eq!((original, prior), (request, draft));
+        assert_eq!(revision.id, user.id);
+        assert_eq!(revision.mode, Mode::Writer);
+        assert_eq!(revision.text, user.text);
+        assert_eq!(revision.correction_of, Some(draft.id));
+        assert_eq!(revision.sources, draft.sources);
+        assert_eq!(*answer, &revised.written);
+        assert_eq!(revised.written.exchange, user.exchange);
+        assert_eq!(revised.written.text.as_deref(), Some(SHORT));
+        assert_eq!(revised.written.sources, draft.sources);
     }
     Ok(())
 }

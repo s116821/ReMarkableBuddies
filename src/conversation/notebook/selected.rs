@@ -20,6 +20,13 @@ pub(crate) enum NotebookHead<'a> {
     },
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     Opened(&'a crate::conversation::SelectedBindingCandidate),
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    Submitted {
+        binding: &'a crate::conversation::SelectedBindingCandidate,
+        submitted: &'a crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
+        claimed: &'a SelectionToken,
+        context: &'a crate::conversation::selected_reviewed_save::SelectedReaderRequest,
+    },
 }
 
 pub(crate) struct NotebookSelection<'a> {
@@ -151,6 +158,60 @@ pub(crate) fn initial_snapshot(
                 "opened notebook selection or binding changed"
             );
             root
+        }
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        NotebookHead::Submitted {
+            binding,
+            submitted,
+            claimed,
+            context,
+        } => {
+            ensure!(
+                &read.snapshot.token == claimed && context.context.request() == submitted.user(),
+                "submitted notebook question or selected claim changed"
+            );
+            submitted.typed_editor_root(store, &read.snapshot, &projection, binding)?;
+            let operation = selected_writer::typed_preparation_operation(submitted.user().exchange);
+            ensure!(
+                projection
+                    .head(Namespace::Conversation, Ledger::receipt_id(operation))
+                    .is_none()
+                    && !read
+                        .accepted_history
+                        .iter()
+                        .any(|head| head.transaction.operation == operation),
+                "typed notebook refinement already prepared"
+            );
+            let draft = submitted
+                .draft()
+                .filter(|draft| draft.notebook)
+                .context("submitted notebook draft absent")?;
+            let Record::ArchivedNormalizedSource(archive) =
+                projection.exact_reference(&draft.source)?
+            else {
+                bail!("submitted notebook archive absent");
+            };
+            let Some((_, Some(Record::NotebookPlan(plan)))) = projection.head(
+                Namespace::Conversation,
+                NotebookPlan::identity(draft.written.exchange),
+            ) else {
+                bail!("submitted notebook plan absent");
+            };
+            ensure!(
+                selection.prior.as_ref().is_some_and(|(source, prior)| {
+                    source == &draft.source && prior == &draft.turn
+                }) && matches!(projection.exact_reference(&draft.turn)?, Record::Turn(turn) if turn == &draft.written)
+                    && archive.selection == TextScope::SuppliedNotebook
+                    && archive.document == binding.receipt().observed_document
+                    && plan.source_revision == draft.source.object.sha256,
+                "submitted notebook draft or archive changed"
+            );
+            crate::conversation::writer_flow::validate_archived_draft(
+                &draft.written,
+                archive,
+                plan,
+            )?;
+            submitted.root().clone()
         }
     };
     ensure!(
@@ -311,18 +372,43 @@ impl SelectedNotebookCursor {
         )?;
         let plan_revision = encoded_revision(&plan_envelope)?;
         records.push(plan_envelope);
-        let (root, user) = append_turn(
-            &ledger,
-            current.revision_id,
-            root.clone(),
-            &plan,
-            Role::User,
-            user_id,
-            plan.request.clone(),
-        )?;
-        records.extend([root.clone(), user]);
-        let publication =
-            publication.commit(store, &snapshot.token, plan.operation, records, media)?;
+        let (root, operation) = match selection.head {
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            NotebookHead::Submitted { submitted, .. } => {
+                let operation = selected_writer::typed_preparation_operation(plan.operation);
+                let (prepared, fingerprint) = prepare_submitted(
+                    &ledger,
+                    submitted,
+                    &snapshot.token,
+                    root,
+                    &plan,
+                    &mut records,
+                )?;
+                selected_writer::add_receipt(
+                    &mut records,
+                    operation,
+                    store.actor_id,
+                    &fingerprint,
+                    root.id,
+                    root.binding,
+                )?;
+                (prepared, operation)
+            }
+            _ => {
+                let (root, user) = append_turn(
+                    &ledger,
+                    current.revision_id,
+                    root.clone(),
+                    &plan,
+                    Role::User,
+                    user_id,
+                    plan.request.clone(),
+                )?;
+                records.extend([root.clone(), user]);
+                (root, plan.operation)
+            }
+        };
+        let publication = publication.commit(store, &snapshot.token, operation, records, media)?;
         Ok((!publication.replayed).then_some(Self {
             token: publication.token,
             root,
@@ -429,14 +515,7 @@ impl SelectedNotebookCursor {
             id,
             text,
         )?;
-        let operation = Uuid::new_v5(
-            &Uuid::NAMESPACE_URL,
-            format!(
-                "urn:rmb:writer-notebook-transition:v1:{}:finalize",
-                self.plan.id
-            )
-            .as_bytes(),
-        );
+        let operation = NotebookPlan::finalization(self.plan.id);
         let root_ref = pending::pin(&root)?;
         let turn_ref = pending::pin(&draft)?;
         let Record::Turn(written) = Ledger::decode(&draft)? else {
@@ -496,6 +575,60 @@ impl SelectedNotebookStage {
         cursor.results.push(envelope);
         Ok((!publication.replayed).then_some((cursor, generated)))
     }
+}
+
+/// The editor has already appended the message and claimed its scene. Change
+/// the mode of that same input in place, without consuming another sequence.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn prepare_submitted(
+    ledger: &Ledger,
+    submitted: &crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
+    claimed: &SelectionToken,
+    root: &Root,
+    plan: &NotebookPlan,
+    records: &mut Vec<Envelope>,
+) -> Result<(Envelope, String)> {
+    let mut user = submitted.user().clone();
+    SubmittedUser::require_reader(&user)?;
+    let draft = submitted
+        .draft()
+        .context("submitted notebook draft absent")?;
+    ensure!(
+        user.exchange == plan.operation
+            && user.id == crate::writer::stage(plan.operation, "composer-user")
+            && user.text.as_deref() == Some(plan.request.as_str()),
+        "notebook revision differs from submitted question"
+    );
+    user.mode = Mode::Writer;
+    user.sources = vec![plan.archive_id];
+    user.correction_of = Some(draft.turn.record_id);
+    Ledger::validate_turn(&user)?;
+    let root = ledger.envelope(
+        Namespace::Conversation,
+        root.id,
+        ExpectedHeads(BTreeSet::from([submitted.root().revision_id])),
+        Record::Root(root.clone()),
+        vec![],
+    )?;
+    records.insert(0, root.clone());
+    records.push(ledger.envelope(
+        Namespace::Conversation,
+        user.id,
+        ExpectedHeads(BTreeSet::from([submitted.user_ref().revision_id])),
+        Record::Turn(user),
+        vec![],
+    )?);
+    let fingerprint = Ledger::fingerprint(&(
+        "selected-typed-notebook-prepare-v1",
+        IntentSelectionEvidence::from_token(claimed),
+        submitted.root(),
+        submitted.user_ref(),
+        submitted.binding(),
+        &draft.source,
+        &draft.turn,
+        plan,
+    ))?;
+    Ok((root, fingerprint))
 }
 
 fn append_turn(

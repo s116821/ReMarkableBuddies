@@ -230,7 +230,7 @@ impl SelectedSubmittedReader {
                     let pinned = self.draft().context("No retained Writer draft to refine")?;
                     ensure!(
                         self.user().text.as_ref() == Some(request)
-                            && pinned.can_refine
+                            && !pinned.notebook
                             && *draft == pinned.written.id
                             && matches!(current(&projection, &pinned.turn)?, Record::Turn(t) if t == &pinned.written)
                             && matches!(

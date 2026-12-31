@@ -103,7 +103,7 @@ pub(crate) fn run_typed<E: LLMEngine>(
     let command = if note == TypedNote::Refine {
         let draft = submitted
             .draft()
-            .filter(|draft| draft.can_refine)
+            .filter(|draft| !draft.notebook)
             .context("typed Writer revision has no draft")?;
         Request::Refine {
             conversation: user.conversation,
