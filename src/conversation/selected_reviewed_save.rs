@@ -353,15 +353,15 @@ impl SelectedSubmission<false> {
         let preferred_capture = target
             .as_ref()
             .map(|(_, view)| view.target.source.record.record);
-        // A provider failure changes the user turn to Failed, but does not
-        // change how the conversation started or attach a page to a retry.
+        // A failed or canceled first question still started a typed chat.
+        // Its outcome does not attach the containing notebook to a new request.
         let started_with_typed_question = records.iter().any(|record| {
             matches!(record, Record::Turn(first)
                 if first.sequence == 0
                     && first.conversation == self.user.conversation
                     && first.role == Role::User
                     && first.mode == Mode::Reader
-                    && matches!(first.outcome, Outcome::Interpreted | Outcome::Failed)
+                    && matches!(first.outcome, Outcome::Interpreted | Outcome::Failed | Outcome::Canceled)
                     && first.sources.is_empty()
                     && first.id == crate::writer::stage(first.exchange, "composer-user")
                     && projection.head(Namespace::Conversation, first.id)
@@ -1352,11 +1352,10 @@ fn commit<const SAVE: bool>(
                                     && last.id
                                         == crate::writer::stage(last.exchange, "composer-user")
                                     && last.outcome == Outcome::Interpreted)
+                                    || typed_reader_notice(last, previous)
                                     || (last.role == Role::Assistant
                                         && last.outcome == Outcome::Failed
-                                        && (last.mode == Mode::Writer
-                                            || typed_reader_notice(last, previous)
-                                            || selection_notice))
+                                        && (last.mode == Mode::Writer || selection_notice))
                                     || saved_source.is_some()),
                             "Notice does not match its original turn"
                         );
@@ -1597,18 +1596,22 @@ pub(super) fn saved_answer_source(
 
 pub(super) fn typed_reader_notice(turn: &Turn, previous: Option<&Turn>) -> bool {
     turn.mode == Mode::Reader
-        && turn.outcome == Outcome::Failed
         && turn.completion.is_none()
         && crate::conversation_feedback::is_opened_reply(turn)
-        && [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
-            .iter()
-            .any(|reason| crate::conversation_feedback::matches_saved_reason(turn, reason))
+        && match turn.outcome {
+            Outcome::Canceled => true, // is_opened_reply checked the exact cancellation text.
+            Outcome::Failed => [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
+                .iter()
+                .any(|reason| crate::conversation_feedback::matches_saved_reason(turn, reason)),
+            _ => false,
+        }
         && previous.is_some_and(|request| {
             request.id == crate::writer::stage(turn.exchange, "composer-user")
                 && request.exchange == turn.exchange
+                && request.conversation == turn.conversation
                 && request.role == Role::User
                 && request.mode == Mode::Reader
-                && request.outcome == Outcome::Failed
+                && request.outcome == turn.outcome
                 && request.sequence.checked_add(1) == Some(turn.sequence)
         })
 }

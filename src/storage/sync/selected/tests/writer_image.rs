@@ -2816,7 +2816,6 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
     };
     if lose_session {
         use crate::conversation::{AttemptReason, Outcome};
-        assert!(later.is_empty());
         assert_eq!(question.id, editor.user().id);
         assert_eq!(question.text, editor.user().text);
         assert_eq!(answer.exchange, question.exchange);
@@ -2829,35 +2828,40 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
             .any(|record| matches!(record, Record::OutcomeFact(fact)
             if fact.turn == question.id && fact.reason == AttemptReason::Canceled
                 && fact.outcome == Outcome::Canceled)));
-        return Ok(());
+    } else {
+        assert_eq!(*question, editor.user());
+        assert_eq!(answer.exchange, question.exchange);
+        assert_eq!(answer.outcome, crate::conversation::Outcome::Completed);
+        assert_eq!(answer.text.as_deref(), Some("2 × 2 = 4"));
+        let shown = &answer
+            .completion
+            .as_ref()
+            .context("Missing first save")?
+            .observation;
+        assert_eq!((shown.document, shown.page), (*document, live.page));
+        assert_eq!(shown.session, live.session);
+        assert_eq!(shown.visit, live.visit);
     }
-    assert_eq!(*question, editor.user());
-    assert_eq!(answer.exchange, question.exchange);
-    assert_eq!(answer.outcome, crate::conversation::Outcome::Completed);
-    assert_eq!(answer.text.as_deref(), Some("2 × 2 = 4"));
-    let shown = &answer
-        .completion
-        .as_ref()
-        .context("Missing first save")?
-        .observation;
-    assert_eq!((shown.document, shown.page), (*document, live.page));
-    assert_eq!(shown.session, live.session);
-    assert_eq!(shown.visit, live.visit);
     let [followup, reply] = later else {
         anyhow::bail!("Expected one more exchange after reopening");
     };
     assert_ne!(followup.exchange, question.exchange);
-    assert_eq!(followup.text.as_deref(), Some("double that"));
+    let (prompt, result) = if lose_session {
+        ("double six", "12")
+    } else {
+        ("double that", "8")
+    };
+    assert_eq!(followup.text.as_deref(), Some(prompt));
     assert_eq!(reply.exchange, followup.exchange);
     assert_eq!(reply.outcome, crate::conversation::Outcome::Completed);
-    assert_eq!(reply.text.as_deref(), Some("8"));
+    assert_eq!(reply.text.as_deref(), Some(result));
     let second = &reply
         .completion
         .as_ref()
         .context("Missing second save")?
         .observation;
     assert_eq!((second.document, second.page), (*document, live.page));
-    assert_ne!(second.session, shown.session);
+    assert_ne!(second.session, live.session);
     assert_eq!(attempts(store)?.len(), 1);
     Ok(())
 }
