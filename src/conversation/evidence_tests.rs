@@ -427,6 +427,8 @@ fn historical_association_validates_evidence_without_refreshing_operation_heads(
     let turn = seeded(&ledger, "orbit".into());
     let prepared = prepare(&ledger, &turn);
     ledger.persist_request_evidence(Uuid::new_v4(), 7, &prepared)?;
+    // A later receipt must not hide damage to the first request on reopen.
+    ledger.persist_request_evidence(Uuid::new_v4(), 8, &prepare(&ledger, &turn))?;
     let binding = bind_historical_target(&ledger, turn.conversation, "synthetic");
     let other = seeded(&ledger, "eclipse".into());
     ledger.persist_request_evidence(Uuid::new_v4(), 7, &prepare(&ledger, &other))?;

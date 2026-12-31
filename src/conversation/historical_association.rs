@@ -1,5 +1,7 @@
 //! Atomic historical association facts, never current native effect permission.
-use super::{BindingAcquisition, BindingReceipt, IncompleteStore, Ledger, Record};
+use super::{
+    BindingAcquisition, BindingReceipt, ConversationSnapshot, IncompleteStore, Ledger, Record,
+};
 use crate::storage::{Kind, Namespace, Uuid, MAX_ITEMS};
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 use anyhow::Context;
@@ -319,36 +321,27 @@ impl Ledger {
             }
             .into());
         }
-        let heads = |id| {
-            snapshot
-                .iter()
-                .filter(|e| e.namespace == Namespace::Conversation && e.record_id == id)
-                .collect::<Vec<_>>()
+        let snapshot = ConversationSnapshot::new(snapshot.iter());
+        let root_head = match snapshot.head(conversation) {
+            None => return Ok(Unresolved(RootMissing)),
+            Some(None) => return Ok(Unresolved(RootConflicted)),
+            Some(Some(head)) if head.kind == Kind::Tombstone => {
+                return Ok(Unresolved(RootTombstoned))
+            }
+            Some(Some(head)) => head,
         };
-        let roots = heads(conversation);
-        if roots.is_empty() {
-            return Ok(Unresolved(RootMissing));
-        }
-        if roots.len() != 1 {
-            return Ok(Unresolved(RootConflicted));
-        }
-        if roots[0].kind == Kind::Tombstone {
-            return Ok(Unresolved(RootTombstoned));
-        }
-        let Record::Root(root) = Self::decode(roots[0])? else {
+        let Record::Root(root) = Self::decode(root_head)? else {
             anyhow::bail!("association query root variant mismatch");
         };
-        let bindings = heads(binding_id);
-        if bindings.is_empty() {
-            return Ok(Unresolved(BindingMissing));
-        }
-        if bindings.len() != 1 {
-            return Ok(Unresolved(BindingConflicted));
-        }
-        if bindings[0].kind == Kind::Tombstone {
-            return Ok(Unresolved(BindingTombstoned));
-        }
-        let Record::Binding(binding) = Self::decode(bindings[0])? else {
+        let binding_head = match snapshot.head(binding_id) {
+            None => return Ok(Unresolved(BindingMissing)),
+            Some(None) => return Ok(Unresolved(BindingConflicted)),
+            Some(Some(head)) if head.kind == Kind::Tombstone => {
+                return Ok(Unresolved(BindingTombstoned))
+            }
+            Some(Some(head)) => head,
+        };
+        let Record::Binding(binding) = Self::decode(binding_head)? else {
             anyhow::bail!("association query binding variant mismatch");
         };
         if binding.conversation != conversation {
@@ -369,12 +362,12 @@ impl Ledger {
         Self::validate_binding_receipt(&binding.receipt)?;
         // Preserve the delivered ledger's full chronology/record validation,
         // using only this same snapshot (including any queried foreign head).
-        let records = Self::inspect_snapshot(conversation, false, &snapshot)?;
+        let records = snapshot.inspect(conversation, false)?;
         self.validate_snapshot_evidence(&records, &snapshot)?;
         Ok(HistoricalCandidate(Box::new(HistoricalPageAssociation {
-            root_revision: roots[0].revision_id,
-            binding_revision: bindings[0].revision_id,
-            authored_here: bindings[0].actor_id == self.store.actor_id,
+            root_revision: root_head.revision_id,
+            binding_revision: binding_head.revision_id,
+            authored_here: binding_head.actor_id == self.store.actor_id,
             receipt: binding.receipt,
         })))
     }
