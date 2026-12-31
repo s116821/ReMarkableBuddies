@@ -101,21 +101,39 @@ fn status_snapshot_keeps_coupled_heads_while_a_writer_waits() {
     // newly linked record could change the validity of a conversation.
     {
         let unchanged = store.watch_index().unwrap();
-        let other = Envelope {
-            record_id: Uuid::new_v4(),
-            revision_id: Uuid::new_v4(),
-            operation_id: Uuid::new_v4(),
-            ..original[0].clone()
-        };
+        let others: Vec<_> = (0..3)
+            .map(|_| Envelope {
+                record_id: Uuid::new_v4(),
+                revision_id: Uuid::new_v4(),
+                operation_id: Uuid::new_v4(),
+                ..original[0].clone()
+            })
+            .collect();
         let (manifest, objects) =
-            Store::ordinary_transaction(vec![other], BTreeMap::new()).unwrap();
+            Store::ordinary_transaction(others.clone(), BTreeMap::new()).unwrap();
         store.import(manifest, objects).unwrap();
         assert!(!unchanged().unwrap());
+        let transaction = || {
+            store.original_transaction(
+                others[1].revision_id,
+                others.len(),
+                &mut captured::ReadBudget::default(),
+            )
+        };
+        assert!(transaction().unwrap() == others);
         let reloaded = store.watch_index().unwrap();
         let generation = store.inner.lock().unwrap().generation;
         let rebuilt = store.recover(generation).unwrap();
         store.inner.lock().unwrap().index = rebuilt;
         assert!(!reloaded().unwrap());
+        assert!(transaction().unwrap() == others);
+        // A second manifest for the same records must retain both memberships.
+        let (duplicate, objects) =
+            Store::ordinary_transaction(others.clone(), BTreeMap::new()).unwrap();
+        store.import(duplicate, objects).unwrap();
+        assert!(
+            matches!(transaction(), Err(error) if error.to_string() == "ambiguous evidence transaction")
+        );
         let available = store.watch_index().unwrap();
         assert!(available().unwrap());
         store.inner.lock().unwrap().index.unavailable += 1;

@@ -113,9 +113,24 @@ struct Index {
     heads: BTreeMap<(Namespace, Uuid), BTreeSet<Uuid>>,
     manifests: BTreeMap<Uuid, Manifest>,
     // Derived from accepted manifests, rebuilt on recovery; no on-disk format.
-    record_refs: BTreeMap<String, ObjectRef>,
-    record_transactions: BTreeMap<String, BTreeSet<Uuid>>,
+    record_origins: BTreeMap<String, RecordOrigin>,
     unavailable: usize,
+}
+
+// The manifest identifies each object by hash. Its validated envelope supplies
+// the revision, independently of the order in which records were imported.
+struct RecordOrigin {
+    reference: ObjectRef,
+    revision: Option<Uuid>,
+    transactions: BTreeSet<Uuid>,
+}
+
+impl Index {
+    fn record_ref(&self, hash: &str) -> Option<&ObjectRef> {
+        self.record_origins
+            .get(hash)
+            .map(|origin| &origin.reference)
+    }
 }
 
 /// One ordinary commit or one selected publication with its retained manifests.
@@ -1040,12 +1055,14 @@ impl Store {
         for manifest in manifests {
             for reference in &manifest.records {
                 index
-                    .record_refs
-                    .insert(reference.sha256.clone(), reference.clone());
-                index
-                    .record_transactions
+                    .record_origins
                     .entry(reference.sha256.clone())
-                    .or_default()
+                    .or_insert_with(|| RecordOrigin {
+                        reference: reference.clone(),
+                        revision: None,
+                        transactions: BTreeSet::new(),
+                    })
+                    .transactions
                     .insert(manifest.transaction_id);
             }
             index.manifests.insert(manifest.transaction_id, manifest);
@@ -1062,6 +1079,9 @@ impl Store {
         }
         // Remove parents after adding all candidates, including parents listed last.
         for (record, hash) in records {
+            if let Some(origin) = index.record_origins.get_mut(&hash) {
+                origin.revision = Some(record.revision_id);
+            }
             if let Some(heads) = index.heads.get_mut(&(record.namespace, record.record_id)) {
                 for parent in &record.parents {
                     heads.remove(parent);

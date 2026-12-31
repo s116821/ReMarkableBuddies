@@ -767,7 +767,7 @@ pub(super) fn validate_records(
         let object = references
             .iter()
             .find(|r| r.sha256 == **hash)
-            .or_else(|| index.record_refs.get(*hash))
+            .or_else(|| index.record_ref(hash))
             .context("target exact object descriptor absent")?;
         ensure!(
             e.namespace == reference.namespace
