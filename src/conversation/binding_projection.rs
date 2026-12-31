@@ -59,6 +59,44 @@ pub enum SelectedBindingInspection {
 }
 
 impl SelectedAdmission {
+    /// Project Buddy exclusions only from the verified selected document snapshot.
+    /// This is historical evidence for reading originals, never page authority.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn selected_notebook_page_exclusions(
+        snapshot: &SelectedSnapshot,
+        document: Uuid,
+        pages: &[Uuid],
+    ) -> Result<Vec<Uuid>> {
+        let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
+        let mut excluded = Vec::new();
+        for &page in pages {
+            let Some((_, record)) =
+                projection.head(Namespace::Conversation, Ledger::binding_id(document, page))
+            else {
+                continue;
+            };
+            let Some(Record::Binding(binding)) = record else {
+                anyhow::bail!("Selected notebook Buddy ownership is unresolved");
+            };
+            let SelectedBindingInspection::HistoricalCandidate(candidate) = inspect_projection(
+                &snapshot.token,
+                &projection,
+                binding.conversation,
+                document,
+                page,
+            )?
+            else {
+                anyhow::bail!("Selected notebook Buddy binding cannot be established");
+            };
+            ensure!(
+                super::settlement::installed_reader_origin(&candidate.receipt().evidence_origin),
+                "Selected notebook Buddy ownership lacks installed evidence"
+            );
+            excluded.push(page);
+        }
+        Ok(excluded)
+    }
+
     /// Read only the accepted current selected closure. Missing heads are not
     /// record-key absence coverage, and never imply an unclaimed native page.
     pub fn inspect_buddy_binding(

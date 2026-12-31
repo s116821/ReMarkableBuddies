@@ -1,17 +1,18 @@
-//! Explicit shared notebook command. Saved transactions never grant model access.
+//! Explicit shared notebook drafts. Saved transactions never grant model access.
 use super::{
     command::{self, Request},
     runner::{self, Failure, Report, Status},
     *,
 };
+pub(crate) use crate::conversation::notebook::selected::AcquiredDraft;
 use crate::{
     config::{self, Config},
     conversation::{
         notebook::{
             notebook_input_digest,
             selected::{
-                context_and_images, initial_snapshot, read_selected_media, NotebookPublication,
-                NotebookSelection, NotebookStart, SelectedNotebookCursor,
+                context_and_images, initial_snapshot, read_selected_media, NotebookHead,
+                NotebookPublication, NotebookSelection, NotebookStart, SelectedNotebookCursor,
             },
             NotebookStageKind, MAP_PROMPT, REDUCE_PROMPT,
         },
@@ -82,11 +83,13 @@ impl Input {
         }
     }
 
-    fn selection(&self) -> NotebookSelection {
+    fn selection(&self) -> NotebookSelection<'_> {
         NotebookSelection {
-            expected: self.expected.selection.clone(),
-            raw_head_sha256: self.expected.raw_head_sha256.clone(),
-            root: self.root.clone(),
+            head: NotebookHead::Command {
+                expected: &self.expected.selection,
+                raw_head_sha256: &self.expected.raw_head_sha256,
+                root: &self.root,
+            },
             prior: self
                 .refine
                 .as_ref()
@@ -104,44 +107,57 @@ struct Original {
     images: crate::conversation::receiving::images::Images,
 }
 
+fn prepare_phase(request: &Request) -> NotebookPhase {
+    // The installed path has already admitted the capture and recognized the
+    // request. Keep spending that same request's result allowance.
+    match request {
+        Request::GenerateAcquiredNotebook { .. } => NotebookPhase::Publication,
+        _ => NotebookPhase::Admission,
+    }
+}
+
 fn original(
     writer: &SelectedAdmission,
     preferences: &RequestPreferences,
-    input: &Input,
-    selected: &NotebookSelection,
+    request: &Request,
+    selected: &NotebookSelection<'_>,
     frozen: Option<ValidatedNotebook>,
 ) -> Result<Original> {
-    let (_, _, range) = input.notebook.fields()?;
-    let generated = match (&input.notebook, frozen) {
+    let (_, _, range) = request.fields()?;
+    let generated = match (request, frozen) {
         (Request::GenerateNotebook(request), Some(source)) => {
             ensure!(
                 source.raw_sha256 == request.document_sha256,
                 "frozen selected notebook changed"
             );
-            Some(source)
+            Some((source, request.selection.clone(), request.guidance.clone()))
         }
-        (Request::GenerateNotebook(request), None) => Some(read_document_file(
-            &request.document_file,
-            &request.document_sha256,
-        )?),
+        (Request::GenerateNotebook(request), None) => Some((
+            read_document_file(&request.document_file, &request.document_sha256)?,
+            request.selection.clone(),
+            request.guidance.clone(),
+        )),
+        (Request::GenerateAcquiredNotebook { guidance, .. }, Some(source)) => {
+            Some((source, TextScope::SuppliedNotebook, guidance.clone()))
+        }
         (Request::RefineNotebook(_), None) => None,
         _ => anyhow::bail!("invalid frozen selected notebook source"),
     };
     preferences.with_notebook_phase(
         writer,
         None,
-        NotebookPhase::Admission,
+        prepare_phase(request),
         None,
         |store, reads| {
-            let (mut snapshot, projection) = initial_snapshot(writer, store, selected, reads)?;
-            let (source, archive, prior) = match (&input.notebook, generated, &selected.prior) {
-                (Request::GenerateNotebook(request), Some(source), None) => {
+            let (mut snapshot, projection, _) = initial_snapshot(writer, store, selected, reads)?;
+            let (source, archive, prior) = match (request, generated, &selected.prior) {
+                (_, Some((source, scope, guidance)), None) => {
                     let archive = ArchivedNormalizedSource::from_notebook(
-                        request.conversation,
-                        crate::writer::stage(request.operation, "user"),
+                        request.conversation(),
+                        crate::writer::stage(request.operation(), "user"),
                         &source,
-                        request.selection.clone(),
-                        request.guidance.clone(),
+                        scope,
+                        guidance,
                     )?;
                     (source, archive, None)
                 }
@@ -185,7 +201,7 @@ fn original(
             let (history, images) = context_and_images(
                 &mut snapshot,
                 &projection,
-                input.notebook.conversation(),
+                request.conversation(),
                 range,
                 reads,
             )?;
@@ -205,11 +221,20 @@ struct StageRunner<'a, E> {
     writer: &'a SelectedAdmission,
     preferences: &'a RequestPreferences,
     memory: Option<(&'a dyn Provider, &'a QueryResult, &'a SelectionToken)>,
-    started: Instant,
-    timeout: Duration,
+    deadline: Instant,
+    command_timeout: Option<Duration>,
     engine: &'a mut E,
     canceled: &'a mut dyn FnMut() -> bool,
+    progress: &'a mut dyn FnMut(bool) -> Result<()>,
     report: &'a mut Report,
+}
+
+fn stop(canceled: bool, deadline: Instant) -> Option<Failure> {
+    if canceled {
+        Some(Failure::Canceled)
+    } else {
+        (Instant::now() >= deadline).then_some(Failure::Deadline)
+    }
 }
 
 impl<E: LLMEngine> StageRunner<'_, E> {
@@ -225,13 +250,14 @@ impl<E: LLMEngine> StageRunner<'_, E> {
             writer,
             preferences,
             memory,
-            started,
-            timeout,
+            deadline: request_deadline,
+            command_timeout,
             engine,
             canceled,
+            progress: check_source,
             report,
         } = self;
-        if let Some(failure) = runner::final_stop(canceled(), started.elapsed()) {
+        if let Some(failure) = stop(canceled(), *request_deadline) {
             report.status = Status::Canceled;
             report.failure = Some(failure);
             return Ok(None);
@@ -243,8 +269,7 @@ impl<E: LLMEngine> StageRunner<'_, E> {
         let input_digest = notebook_input_digest(revision, parts)?;
         let token = cursor.token().clone();
         let stage_started = Instant::now();
-        let deadline =
-            (*started + Duration::from_secs(600)).min(stage_started + Duration::from_secs(95));
+        let deadline = (*request_deadline).min(stage_started + Duration::from_secs(95));
         let Some(prepared) = preferences.with_notebook_phase(
             writer,
             Some(&token),
@@ -277,10 +302,16 @@ impl<E: LLMEngine> StageRunner<'_, E> {
 
         let mut stop = None;
         let mut invoked = false;
-        let mut progress = || -> Result<()> {
+        // Source checks run outside Store and preference gates. During a model
+        // wait only poll the caller's lightweight progress check.
+        let mut progress = |boundary| -> Result<()> {
             if canceled() {
                 stop = Some(Failure::Canceled);
                 anyhow::bail!("selected notebook canceled");
+            }
+            if let Err(error) = check_source(boundary) {
+                stop = Some(Failure::Canceled);
+                return Err(error);
             }
             if Instant::now() >= deadline {
                 stop = Some(Failure::Deadline);
@@ -299,7 +330,7 @@ impl<E: LLMEngine> StageRunner<'_, E> {
         let response = {
             let content = crate::writer::Content(&mut **engine);
             content.0.clear_content();
-            if progress().is_err() {
+            if progress(true).is_err() {
                 None
             } else {
                 for part in parts {
@@ -313,18 +344,30 @@ impl<E: LLMEngine> StageRunner<'_, E> {
                     preferences.with_notebook_phase(
                         writer, Some(prepared.token()), NotebookPhase::Handoff, *memory,
                         |_, _| {
-                            ensure!(
-                                *timeout <= deadline.saturating_duration_since(Instant::now()),
-                                "selected notebook adapter cannot finish within the original deadline"
-                            );
+                            if let Some(timeout) = *command_timeout {
+                                ensure!(
+                                    timeout <= deadline.saturating_duration_since(Instant::now()),
+                                    "selected notebook adapter cannot finish within the original deadline"
+                                );
+                            }
                             invoked = true;
                             report.local_invocations += 1;
                             submit()
                         },
                     )
                 };
-                let response = content.0.execute_with_handoff(&mut progress, &mut handoff);
-                let _ = progress();
+                let response = if command_timeout.is_some() {
+                    content
+                        .0
+                        .execute_with_handoff(&mut || progress(false), &mut handoff)
+                } else {
+                    // The installed adapter can shorten a request to the remaining
+                    // time. Other adapters must still fit their full timeout.
+                    content
+                        .0
+                        .execute_with_deadline(&mut || progress(false), &mut handoff, deadline)
+                };
+                let _ = progress(true);
                 Some(if invoked {
                     response
                 } else {
@@ -382,9 +425,10 @@ struct Invocation<'a> {
     writer: &'a SelectedAdmission,
     preferences: &'a RequestPreferences,
     memory: Option<&'a dyn Provider>,
-    input: &'a Input,
-    selected: &'a NotebookSelection,
-    started: Instant,
+    request: &'a Request,
+    selected: &'a NotebookSelection<'a>,
+    deadline: Instant,
+    progress: &'a mut dyn FnMut(bool) -> Result<()>,
 }
 
 fn run_prepared(
@@ -392,16 +436,18 @@ fn run_prepared(
     engine: &mut impl LLMEngine,
     original: Original,
     canceled: &mut dyn FnMut() -> bool,
-) -> Report {
+) -> (Report, Option<AcquiredDraft>) {
     let Invocation {
         writer,
         preferences,
         memory,
-        input,
+        request,
         selected,
-        started,
+        deadline,
+        progress,
     } = invocation;
-    let mut report = command::generation_report(&input.notebook, Status::Refused, None);
+    let mut report = command::generation_report(request, Status::Refused, None);
+    let mut draft = None;
     let result = (|| -> Result<()> {
         let Some(_owner) = crate::writer::Owner::acquire(writer.writer_store()) else {
             report.failure = Some(Failure::Busy);
@@ -414,14 +460,14 @@ fn run_prepared(
             timeout > Duration::ZERO && timeout <= Duration::from_secs(90),
             "notebook model timeout unsupported"
         );
-        if let Some(failure) = runner::final_stop(canceled(), started.elapsed()) {
+        if let Some(failure) = stop(canceled(), deadline) {
             report.status = Status::Canceled;
             report.failure = Some(failure);
             return Ok(());
         }
         let config = preferences.config();
         let personalization = config.personalization_snapshot()?;
-        let (text, calls, range) = input.notebook.fields()?;
+        let (text, calls, range) = request.fields()?;
         let view = memory
             .map(|provider| {
                 provider.require_selected_writer(writer)?;
@@ -442,7 +488,7 @@ fn run_prepared(
             &original.source,
             &original.archive,
             PayloadContext {
-                operation: input.notebook.operation(),
+                operation: request.operation(),
                 request: text,
                 personalization: &personalization,
                 history: &original.history,
@@ -460,15 +506,17 @@ fn run_prepared(
         let memory = memory
             .zip(view.as_ref())
             .map(|(provider, view)| (provider, view, &original.token));
+        let phase = prepare_phase(request);
+        progress(false)?;
         let Some(cursor) = preferences.with_notebook_phase(
             writer,
             Some(&original.token),
-            NotebookPhase::Admission,
+            phase,
             memory,
             |store, reads| {
                 let mut check = || {
                     ensure!(!canceled(), "selected notebook canceled");
-                    preferences.notebook_phase_time(NotebookPhase::Admission, None)
+                    preferences.notebook_phase_time(phase, None)
                 };
                 SelectedNotebookCursor::begin(
                     writer,
@@ -496,10 +544,12 @@ fn run_prepared(
             writer,
             preferences,
             memory,
-            started,
-            timeout,
+            deadline,
+            command_timeout: (!matches!(request, Request::GenerateAcquiredNotebook { .. }))
+                .then_some(timeout),
             engine,
             canceled,
+            progress,
             report: &mut report,
         };
         let Some(cursor) = runner::run_sequence(
@@ -513,13 +563,14 @@ fn run_prepared(
         else {
             return Ok(());
         };
-        if let Some(failure) = runner::final_stop(canceled(), started.elapsed()) {
+        progress(true)?;
+        if let Some(failure) = stop(canceled(), deadline) {
             report.status = Status::Canceled;
             report.failure = Some(failure);
             return Ok(());
         }
         let token = cursor.token().clone();
-        report.draft = preferences.with_notebook_phase(
+        draft = preferences.with_notebook_phase(
             writer,
             Some(&token),
             NotebookPhase::Publication,
@@ -540,6 +591,7 @@ fn run_prepared(
                 )
             },
         )?;
+        report.draft = draft.as_ref().map(|saved| saved.written.id);
         report.status = if report.draft.is_some() {
             Status::Generated
         } else {
@@ -566,7 +618,7 @@ fn run_prepared(
         });
         report.remote_cost_unknown |= report.local_invocations > 0;
     }
-    report
+    (report, draft)
 }
 
 fn historical_preparation(writer: &SelectedAdmission, input: &Input) -> Result<bool> {
@@ -692,6 +744,68 @@ fn historical_preparation(writer: &SelectedAdmission, input: &Input) -> Result<b
     Ok(true)
 }
 
+/// Continue an already opened Shared conversation. This is an in-memory
+/// acquisition under the Reader's policy, never a saved command or retry.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_acquired(
+    writer: &SelectedAdmission,
+    policy: &crate::storage::sync::selected::ReaderPreferences,
+    token: &SelectionToken,
+    binding: &crate::conversation::SelectedBindingCandidate,
+    request: &Request,
+    frozen: ValidatedNotebook,
+    engine: &mut impl LLMEngine,
+    progress: &mut dyn FnMut(bool) -> Result<()>,
+) -> Result<AcquiredDraft> {
+    request.preflight()?;
+    policy.require_unfenced_document()?;
+    let preferences = policy.writer_preferences();
+    let config = preferences.config();
+    ensure_selected_config(config)?;
+    ensure!(
+        matches!(request, Request::GenerateAcquiredNotebook { .. })
+            && binding.receipt().conversation == request.conversation()
+            && binding.receipt().observed_document == frozen.document().document
+            && frozen.document().document == policy.admitted_document()?
+            && binding.selection() == token
+            && token.scope() == writer.scope()
+            && config.admits_writer(false),
+        "invalid acquired Shared notebook request"
+    );
+    let selected = NotebookSelection {
+        head: NotebookHead::Opened(binding),
+        prior: None,
+    };
+    let original = original(writer, preferences, request, &selected, Some(frozen))?;
+    let memory = config
+        .memory
+        .enabled
+        .then(|| crate::memory::configured(writer.writer_store().clone(), &config.memory))
+        .transpose()?;
+    let (report, draft) = run_prepared(
+        Invocation {
+            writer,
+            preferences,
+            memory: memory.as_deref(),
+            request,
+            selected: &selected,
+            deadline: policy.deadline(),
+            progress,
+        },
+        engine,
+        original,
+        &mut || false,
+    );
+    ensure!(
+        report.status == Status::Generated,
+        "Shared notebook draft unresolved ({:?}, {:?})",
+        report.status,
+        report.failure
+    );
+    draft.context("Shared notebook draft was not freshly published")
+}
+
 pub(crate) fn run(config_path: Option<PathBuf>, input: Input) -> Report {
     let started = Instant::now();
     let report_request = input.notebook.clone();
@@ -737,7 +851,7 @@ pub(crate) fn run(config_path: Option<PathBuf>, input: Input) -> Report {
         if !config.admits_writer(false) {
             return Err(Failure::Unsupported);
         }
-        let original = original(&writer, &preferences, &input, &selected, None)
+        let original = original(&writer, &preferences, &input.notebook, &selected, None)
             .map_err(|_| Failure::InvalidInput)?;
         let memory = if config.memory.enabled {
             Some(crate::memory::configured(store, &config.memory).map_err(|_| Failure::Storage)?)
@@ -770,14 +884,16 @@ pub(crate) fn run(config_path: Option<PathBuf>, input: Input) -> Report {
                             writer: &writer,
                             preferences: &preferences,
                             memory: memory.as_deref(),
-                            input: &input,
-                            selected: &selected,
-                            started,
+                            request: &input.notebook,
+                            selected: &input.selection(),
+                            deadline: started + Duration::from_secs(600),
+                            progress: &mut |_| Ok(()),
                         },
                         &mut engine,
                         original,
                         &mut || stop.load(Ordering::Acquire),
                     )
+                    .0
                 });
                 tokio::select! {
                     report = &mut worker => report,
@@ -829,20 +945,22 @@ pub(crate) fn run_fixture_canceled(
     let input: Input = serde_json::from_value(request)?;
     input.preflight()?;
     let selected = input.selection();
-    let original = original(writer, preferences, &input, &selected, frozen)?;
+    let original = original(writer, preferences, &input.notebook, &selected, frozen)?;
     Ok(run_prepared(
         Invocation {
             writer,
             preferences,
             memory,
-            input: &input,
+            request: &input.notebook,
             selected: &selected,
-            started,
+            deadline: started + Duration::from_secs(600),
+            progress: &mut |_| Ok(()),
         },
         engine,
         original,
         canceled,
-    ))
+    )
+    .0)
 }
 
 fn ensure_selected_config(config: &Config) -> Result<()> {

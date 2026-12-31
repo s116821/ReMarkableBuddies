@@ -31,7 +31,7 @@ mod source_submission;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(super) mod stock_reader;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-mod whole_notebook_writer;
+pub(super) mod whole_notebook_writer;
 #[cfg(all(test, target_os = "linux", feature = "development-resident-bootstrap"))]
 pub(crate) use researched::fixture as researched_fixture;
 #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]

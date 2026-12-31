@@ -22,6 +22,8 @@ use crate::{
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
 use std::{cell::RefCell, time::Instant};
 
+mod notebook;
+
 pub(in crate::workflow) struct BoundReading {
     analysis: BoundAnalysis,
     source: BoundContext,
@@ -154,6 +156,7 @@ pub(in crate::workflow) type ReaderInput = (
 enum Intent {
     Reader(Box<BoundReading>),
     Writer(Box<WriterIntent>),
+    Notebook(Box<notebook::Request>),
 }
 
 struct WriterIntent {
@@ -357,20 +360,40 @@ impl Opened {
                 return Err(error);
             }
         };
-        let writer = match &intent {
-            Intent::Writer(note) => Some(note.as_ref()),
-            Intent::Reader(_) => None,
-        };
         let page = self.take_output_page(workflow, reader, first)?;
-        let (token, acknowledgment) = self.publish(
-            workflow, &policy, reader, capture, operation, timestamp, writer,
-        )?;
         match intent {
             Intent::Reader(mut reading) => {
+                let (token, acknowledgment) = self.publish(
+                    workflow, &policy, reader, capture, operation, timestamp, None,
+                )?;
                 reading.first_answer = page;
                 Ok(Some((policy, token, acknowledgment, Some(*reading))))
             }
+            Intent::Notebook(note) => {
+                // Notebook admission publishes the user turn with the complete
+                // normalized source. Publishing a page first would duplicate it.
+                note.draft(
+                    page.context("Shared notebook conversation unavailable")?,
+                    workflow,
+                    reader,
+                    &policy,
+                    capture,
+                    operation,
+                    &model_profile,
+                    engine,
+                )?;
+                Ok(None)
+            }
             Intent::Writer(note) => {
+                let (token, acknowledgment) = self.publish(
+                    workflow,
+                    &policy,
+                    reader,
+                    capture,
+                    operation,
+                    timestamp,
+                    Some(&note),
+                )?;
                 Self::draft(
                     page,
                     workflow,
@@ -727,6 +750,14 @@ impl Opened {
         }
         let (intent, guidance) = parse_source_submission(&reply, true).map_err(unreadable)?;
         let (request, outline, export) = match intent {
+            SourceIntent::WriterWholeNotebook { request } => {
+                self.admit_writer(policy, &request)?;
+                return Ok(Intent::Notebook(Box::new(notebook::Request {
+                    request,
+                    guidance,
+                    handwriting,
+                })));
+            }
             SourceIntent::WriterCurrentPage { request } => (request, None, None),
             SourceIntent::WriterCircled { request, target } if targets => {
                 (request, Some(target), None)
@@ -779,6 +810,17 @@ impl Opened {
                 )))
             }
         };
+        self.admit_writer(policy, &request)?;
+        Ok(Intent::Writer(Box::new(WriterIntent {
+            request,
+            guidance,
+            outline,
+            export,
+            handwriting,
+        })))
+    }
+
+    fn admit_writer(&self, policy: &ReaderPreferences, request: &str) -> Result<()> {
         ensure!(
             !self.context_only,
             "earlier active pending intent unresolved"
@@ -787,14 +829,7 @@ impl Opened {
             policy.config().admits_writer(false),
             "selected Writer disabled"
         );
-        crate::writer::validate_request(&request)?;
-        Ok(Intent::Writer(Box::new(WriterIntent {
-            request,
-            guidance,
-            outline,
-            export,
-            handwriting,
-        })))
+        crate::writer::validate_request(request)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -967,9 +1002,19 @@ impl Opened {
             page,
             token,
             (&request, about.as_deref(), message),
-            &acknowledgment,
+            DisplayDraft {
+                written: draft,
+                root: acknowledgment.root.revision_id,
+                revision: acknowledgment.turn.revision_id,
+            },
         )
     }
+}
+
+pub(in crate::workflow) struct DisplayDraft<'a> {
+    written: &'a crate::conversation::Turn,
+    pub root: Uuid,
+    pub revision: Uuid,
 }
 
 fn present_writer(
@@ -979,43 +1024,17 @@ fn present_writer(
     page: FirstAnswerPage,
     token: SelectionToken,
     (request, about, message): (&str, Option<&str>, Option<&str>),
-    acknowledgment: &crate::conversation::SelectedWriterAcknowledgment,
+    published: DisplayDraft<'_>,
 ) -> Result<()> {
     use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
 
-    let owner = workflow
-        .resident_source
-        .as_mut()
-        .context("selected source owner absent")?;
-    if owner.selected_foreground_interrupted() {
-        return Ok(());
-    }
-    let health = workflow
-        .service_health
-        .as_mut()
-        .context("selected service health absent")?;
-    let receipt = page.binding.receipt().clone();
-    let markdown = acknowledgment
+    let markdown = published
         .written
         .text
         .as_deref()
         .context("published Writer draft has no text")?;
     let (draft, fallback) = selected_save::draft_display(markdown, about, message)?;
     let full = format_exchange(request, draft);
-    let (source, operation) = if let Some(previous) = &page.reused {
-        (
-            previous.admission.source().clone(),
-            crate::writer::stage(
-                acknowledgment.written.exchange,
-                "shared-reused-writer-output",
-            ),
-        )
-    } else {
-        (
-            receipt.source.clone(),
-            crate::writer::stage(receipt.operation, "shared-first-writer-output"),
-        )
-    };
     let fits = if let Some(previous) = &page.reused {
         // Reopened pages use one guarded editor insertion. Keyboard mappings
         // do not constrain the draft, but the SDK validates the entire span.
@@ -1035,15 +1054,51 @@ fn present_writer(
         true
     } else {
         page.backend.supports_bound_reader_text(
-            &receipt,
+            page.binding.receipt(),
             ResidentOutputText::WriterSourceDraft(&full),
             page.prefix.is_none(),
         )?
     };
-    let (text, draft) = if fits {
-        (full.as_str(), Some((reader, acknowledgment)))
+    let exchange = published.written.exchange;
+    let output = if fits {
+        (full.as_str(), Some(published))
     } else {
         (fallback.as_str(), None)
+    };
+    render_writer(workflow, policy, reader, page, token, exchange, output)
+}
+
+fn render_writer(
+    workflow: &mut Workflow,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    page: FirstAnswerPage,
+    token: SelectionToken,
+    exchange: Uuid,
+    (text, draft): (&str, Option<DisplayDraft<'_>>),
+) -> Result<()> {
+    let owner = workflow
+        .resident_source
+        .as_mut()
+        .context("selected source owner absent")?;
+    if owner.selected_foreground_interrupted() {
+        return Ok(());
+    }
+    let health = workflow
+        .service_health
+        .as_mut()
+        .context("selected service health absent")?;
+    let receipt = page.binding.receipt().clone();
+    let (source, operation) = if let Some(previous) = &page.reused {
+        (
+            previous.admission.source().clone(),
+            crate::writer::stage(exchange, "shared-reused-writer-output"),
+        )
+    } else {
+        (
+            receipt.source.clone(),
+            crate::writer::stage(receipt.operation, "shared-first-writer-output"),
+        )
     };
 
     let [catalog, preference] = policy.gates();
@@ -1053,7 +1108,7 @@ fn present_writer(
         health,
         page,
         text,
-        draft,
+        draft.map(|published| (reader, published)),
         policy.deadline(),
         &mut |target| {
             ensure!(
