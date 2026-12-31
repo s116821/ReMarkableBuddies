@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    conversation::{Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection},
+    conversation::{
+        notebook::{NotebookFailure, NotebookStageKind, NotebookStageOutcome},
+        Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    },
     workflow::{
         resident_source::tests::{bound_writer_fixture_in_session, BoundFixtureSession},
         saved_notebook::with_fixture_paths,
@@ -17,11 +20,13 @@ const REQUEST: &str = "Make a note from this whole notebook.";
 const SAVE: &str = "Save a note from this whole notebook.";
 const SEPARATE: &str = "Save a separate note from this whole notebook.";
 const DRAFT: &str = "# Study note\n\nThe first and last examples agree.";
+const INVALID: &str = "No title or body separator.";
 
 struct NotebookModel<'a> {
     observed: PathBuf,
     opened: &'a dyn Fn(Uuid) -> Result<()>,
     calls: &'a Cell<usize>,
+    failure: Option<NotebookStageKind>,
     route: Value,
     payload: Value,
     images: usize,
@@ -77,6 +82,9 @@ impl LLMEngine for NotebookModel<'_> {
                 let parts = &input["chunk"]["authoritative"];
                 assert_eq!(parts[0]["text"], "First example");
                 assert_eq!(parts[1]["text"], "Last example");
+                if self.failure == Some(NotebookStageKind::Map) {
+                    anyhow::bail!("map provider unavailable");
+                }
                 Ok("Both examples agree.".into())
             }
             3 => {
@@ -84,7 +92,12 @@ impl LLMEngine for NotebookModel<'_> {
                     input["ordered_map_results"][0]["text"],
                     "Both examples agree."
                 );
-                Ok(DRAFT.into())
+                let reply = if self.failure == Some(NotebookStageKind::Reduce) {
+                    INVALID
+                } else {
+                    DRAFT
+                };
+                Ok(reply.into())
             }
             _ => panic!("unexpected notebook submission"),
         }
@@ -93,11 +106,13 @@ impl LLMEngine for NotebookModel<'_> {
 
 #[test]
 fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<()> {
-    for (prompt, complete) in [
-        (REQUEST, true),
-        (REQUEST, false),
-        (SAVE, true),
-        (SEPARATE, true),
+    for (prompt, complete, failure) in [
+        (REQUEST, true, None),
+        (REQUEST, false, None),
+        (SAVE, true, None),
+        (SEPARATE, true, None),
+        (SAVE, true, Some(NotebookStageKind::Map)),
+        (SEPARATE, true, Some(NotebookStageKind::Reduce)),
     ] {
         let export = prompt != REQUEST;
         let route = if export {
@@ -199,13 +214,22 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                     observed,
                     opened: &opened,
                     calls: &calls,
+                    failure,
                     route,
                     payload: Value::Null,
                     images: 0,
                 },
             )
         });
-        let answer = if complete {
+        let answer = if let Some(kind) = failure {
+            result?;
+            assert_eq!(
+                calls.get(),
+                if kind == NotebookStageKind::Map { 3 } else { 4 }
+            );
+            assert_eq!(writes.borrow().len(), 2);
+            crate::conversation_feedback::draft_failure_message().to_owned()
+        } else if complete {
             result?;
             assert_eq!(calls.get(), 4);
             let mut body = String::from("Study note\n\nThe first and last examples agree.");
@@ -253,11 +277,28 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             assert!(turns.is_empty());
             continue;
         }
-        let [request, draft] = turns.as_slice() else {
-            anyhow::bail!("expected one Writer exchange")
-        };
+        let request = turns.first().context("missing Writer request")?;
         assert_eq!(request.role, Role::User);
         assert_eq!(request.text.as_deref(), Some(prompt));
+        if let Some(kind) = failure {
+            assert_eq!(turns.len(), 1);
+            assert_eq!(request.mode, Mode::Writer);
+            assert_eq!(request.outcome, Outcome::Interpreted);
+            let (reason, output) = match kind {
+                NotebookStageKind::Map => (NotebookFailure::Provider, None),
+                NotebookStageKind::Reduce => (NotebookFailure::InvalidOutput, Some(INVALID)),
+            };
+            assert!(records
+                .iter()
+                .any(|record| matches!(record, Record::NotebookStage(stage)
+                if stage.operation == request.exchange && stage.kind == kind
+                    && stage.outcome == Some(NotebookStageOutcome::Failed)
+                    && stage.failure == Some(reason) && stage.output.as_deref() == output)));
+            continue;
+        }
+        let [_, draft] = turns.as_slice() else {
+            anyhow::bail!("expected one Writer exchange")
+        };
         assert_eq!(draft.exchange, request.exchange);
         assert_eq!(draft.mode, Mode::Writer);
         assert_eq!(draft.role, Role::Assistant);

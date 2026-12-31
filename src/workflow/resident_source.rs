@@ -4370,10 +4370,7 @@ impl ResidentSourceOwner {
             }
             // Keep the heading's watch and claim. The editor advances its
             // exact prefix after a question, so notices also use that boundary.
-            heading_edit = match text {
-                ResidentOutputText::WriterSourceDraft(_) if draft.is_none() => None,
-                _ => staged.heading_edit(text),
-            };
+            heading_edit = staged.heading_edit(text);
             if heading_edit.is_some() {
                 if let Some(editor) = staged.first_editor.take() {
                     staged.output.renderer = editor;
