@@ -32,6 +32,11 @@ const DRAFT: &str = concat!(
 );
 const SHORT: &str = "# Division\n\n24 / 6 = 4";
 
+fn marked_draft() -> String {
+    // Larger than one editor insertion and the surrounding history budget.
+    format!("{DRAFT}\n\n{}", "24 / 6 = 4. ".repeat(1400).trim_end())
+}
+
 #[derive(Default)]
 struct NoteModel {
     calls: usize,
@@ -54,7 +59,7 @@ impl NoteModel {
             .context("missing verbatim request")
     }
 
-    fn marked_response(&mut self, index: usize) -> Result<&'static str> {
+    fn marked_response(&mut self, index: usize) -> Result<String> {
         if index == 1 {
             let [masked] = self.images.as_slice() else {
                 anyhow::bail!("OCR must receive only the masked selection");
@@ -70,7 +75,7 @@ impl NoteModel {
             assert_ne!(original.get_pixel(150, 90).0, [255, 255, 255]);
             assert_eq!(masked.get_pixel(150, 90).0, [255, 255, 255]);
             self.masked_sha256 = Some(digest(&encoded));
-            return Ok(OCR);
+            return Ok(OCR.into());
         }
         let payload = self.payload()?;
         Ok(match index {
@@ -96,11 +101,10 @@ impl NoteModel {
                 assert!(self.images.is_empty());
                 assert!(payload.get("historical_images").is_none());
                 if index == 2 {
-                    DRAFT
-                } else {
-                    assert_eq!(payload["selected_draft"], DRAFT);
-                    SHORT
+                    return Ok(marked_draft());
                 }
+                assert_eq!(payload["selected_draft"], marked_draft());
+                SHORT
             }
             5 => {
                 assert_eq!(payload["request"], ASK);
@@ -111,7 +115,8 @@ impl NoteModel {
                 r#"{"kind":"reader-request"}"#
             }
             _ => panic!("repeated marked Writer call"),
-        })
+        }
+        .into())
     }
 }
 
@@ -172,7 +177,7 @@ impl LLMEngine for NoteModel {
             Ok(())
         })?;
         if let Some(reply) = marked_reply {
-            return Ok(reply.into());
+            return Ok(reply);
         }
         Ok(match index {
             0 => r#"{"kind":"conversation-draft"}"#,
@@ -264,15 +269,23 @@ pub(super) fn exercise(
     } else {
         None
     };
-    let mut revision = None;
+    let mut display = None;
     let mut marked_source = None;
     let first = if marked { MARKED } else { GENERATE };
     let mut history = String::from("About: arithmetic\nQ: 24 / 6\n\nA: 4\n");
-    for (index, (text, markdown)) in [(first, DRAFT), (REVISE, SHORT)].into_iter().enumerate() {
+    let first_markdown = if marked {
+        marked_draft()
+    } else {
+        DRAFT.to_owned()
+    };
+    for (index, (text, markdown)) in [(first, first_markdown.as_str()), (REVISE, SHORT)]
+        .into_iter()
+        .enumerate()
+    {
         let (policy, token) = open()?;
         let binding = bound(&token)?;
         let message = user(text);
-        let submitted = match revision {
+        let submitted = match display {
             Some(prior) => submit_native_after_writer(
                 reader,
                 &policy,
@@ -280,7 +293,7 @@ pub(super) fn exercise(
                 &observed,
                 message.clone(),
                 text,
-                WriterDisplay::Draft(prior),
+                prior,
             )?,
             None => {
                 submit_native_reader(reader, &policy, &binding, &observed, message.clone(), text)?
@@ -298,14 +311,14 @@ pub(super) fn exercise(
                 .context("cleared revision missing")?,
             &observed,
         )?;
-        let (draft, saved_revision) = SharedStockReader::check_typed_note(
+        let (draft, saved_revision, result) = SharedStockReader::check_typed_note(
             reader,
             policy,
             binding,
             submitted,
             (&proof, &opened, &mut history),
             &mut model,
-            revision.is_some(),
+            display.is_some(),
         )?;
         let expected = if marked {
             markdown.replacen("\n\n", "\n\nAbout: arithmetic\n\n", 1)
@@ -314,7 +327,7 @@ pub(super) fn exercise(
         };
         assert_eq!(draft.written.text.as_deref(), Some(expected.as_str()));
         assert_eq!(draft.written.sequence, sequence + 1);
-        revision = Some(draft.turn.revision_id);
+        display = Some(result);
         observed.content_revision = Some(saved_revision);
         let current = reader
             .writer_store()
@@ -369,6 +382,9 @@ pub(super) fn exercise(
             }
         }
     }
+    let revision = display
+        .and_then(WriterDisplay::draft)
+        .context("short draft should be visible")?;
     if marked {
         let (policy, token) = open()?;
         let binding = bound(&token)?;
@@ -379,7 +395,7 @@ pub(super) fn exercise(
             &observed,
             user(ASK),
             ASK,
-            WriterDisplay::Draft(revision.context("revision absent")?),
+            WriterDisplay::Draft(revision),
         )?;
         let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
             &binding,
@@ -422,7 +438,6 @@ pub(super) fn exercise(
     let (policy, token) = open()?;
     let binding = bound(&token)?;
     let command = "save that note";
-    let revision = revision.context("revision absent")?;
     // Only a verified draft can authorize Save. A generated turn is never a failure notice.
     assert!(submit_native_after_writer(
         reader,

@@ -237,6 +237,14 @@ impl SelectedAdmission {
                             Some(revision),
                         )
                         .is_some()
+                            || super::selected_reviewed_save::generated_writer_notice(
+                                &projection,
+                                receipt,
+                                store.actor_id,
+                                last,
+                                revision,
+                            )?
+                            .is_some()
                             || (projection
                                 .head(Namespace::Conversation, last.id)
                                 .is_some_and(|(head, _)| {

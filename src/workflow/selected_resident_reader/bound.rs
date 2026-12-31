@@ -1119,18 +1119,27 @@ fn present_writer(
     let (draft, fallback) = selected_save::draft_display(markdown, about, message)?;
     let full = format_exchange(request, draft);
     let exchange = published.written.exchange;
-    let output = if writer_text_fits(&page, &full)? {
-        (
-            full.as_str(),
-            Some(WriterBoundary {
-                root: published.root,
-                display: WriterDisplay::Draft(published.revision),
-            }),
-        )
+    let (text, display) = if writer_text_fits(&page, &full)? {
+        (full.as_str(), WriterDisplay::Draft(published.revision))
     } else {
-        (fallback.as_str(), None)
+        (
+            fallback.as_str(),
+            WriterDisplay::saved_writer_notice(published.revision),
+        )
     };
-    render_writer(workflow, policy, reader, page, token, exchange, output)
+    let boundary = WriterBoundary {
+        root: published.root,
+        display,
+    };
+    render_writer(
+        workflow,
+        policy,
+        reader,
+        page,
+        token,
+        exchange,
+        (text, Some(boundary)),
+    )
 }
 
 fn writer_text_fits(page: &FirstAnswerPage, full: &str) -> Result<bool> {

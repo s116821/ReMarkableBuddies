@@ -309,9 +309,16 @@ fn finish_prepared<E: LLMEngine>(
         let history = typed
             .as_ref()
             .map_or(input.history.as_slice(), |t| t.history);
-        let history_bytes = history.iter().try_fold(0usize, |total, turn| {
-            total.checked_add(turn.text.as_ref().map_or(0, String::len))
-        });
+        // A typed refinement already carries the exact draft as selected_draft.
+        // Budget the surrounding chat separately. The frozen conversation and
+        // the serialized payload (including both copies) keep their own caps.
+        let selected = typed.as_ref().and(input.prior.as_ref());
+        let history_bytes = history
+            .iter()
+            .filter(|turn| Some(*turn) != selected)
+            .try_fold(0usize, |total, turn| {
+                total.checked_add(turn.text.as_ref().map_or(0, String::len))
+            });
         regional_about = input.regional.as_ref().map(|r| r.about.clone());
         if history.len() > 64 || history_bytes.is_none_or(|bytes| bytes > MAX_HISTORY) {
             failure = Some(Failure::TooLarge);
