@@ -218,20 +218,22 @@ fn local_source_only(words: &[&str], only: usize) -> bool {
     (only.saturating_sub(4)..words.len().min(only + 7)).any(local_source)
 }
 
-// A question about offline mode isn't an instruction to work offline.
+// Distinguish a search topic ("search for offline maps") from an
+// instruction to work offline. Check every occurrence independently.
 // A search in one sentence must never override an opt-out in another.
 fn requests_offline(words: &[&str]) -> bool {
     words.iter().enumerate().any(|(i, word)| {
         if *word != "offline" {
             return false;
         }
+        if matches!(&words[..i], [.., "search" | "web" | "online", "for"]) {
+            return false;
+        }
         if words.get(i + 1) != Some(&"mode") {
             return true;
         }
         match &words[..i] {
-            [.., "about" | "explain" | "describe"]
-            | [.., "what" | "how", "is" | "does"]
-            | [.., "search" | "web" | "online", "for"] => false,
+            [.., "about" | "explain" | "describe"] | [.., "what" | "how", "is" | "does"] => false,
             _ => !matches!(
                 &words[i + 2..],
                 ["instructions" | "documentation" | "guide", ..]
@@ -1292,6 +1294,11 @@ mod guarded_tests {
                 r#"{"kind":"reader-web"}"#,
                 &[false, true],
             ),
+            (
+                "Search the web for offline maps.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
         ] {
             let mut calls = Vec::new();
             let result = send_followup(
@@ -1320,6 +1327,8 @@ mod guarded_tests {
             "For this answer, please opt for offline mode.",
             "Search for maps. Use offline mode. Guide me through the steps.",
             "Search for maps but stay in offline mode.",
+            "Search for offline maps but answer offline.",
+            "Don't search the web for offline maps.",
             "Offline mode. Instructions follow.",
             "Use offline mode. Guide me through the steps.",
             "How does offline mode work? Answer offline.",
