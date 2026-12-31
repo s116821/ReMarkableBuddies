@@ -218,16 +218,9 @@ fn local_source_only(words: &[&str], only: usize) -> bool {
     (only.saturating_sub(4)..words.len().min(only + 7)).any(local_source)
 }
 
-fn request_words(text: &str) -> Vec<&str> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
 // A question about offline mode isn't an instruction to work offline.
 // A search in one sentence must never override an opt-out in another.
-fn requests_offline(clause: &str) -> bool {
-    let words = request_words(clause);
+fn requests_offline(words: &[&str]) -> bool {
     words.iter().enumerate().any(|(i, word)| {
         if *word != "offline" {
             return false;
@@ -249,13 +242,29 @@ fn requests_offline(clause: &str) -> bool {
 
 fn declines_web(request: &str) -> bool {
     let normalized = request.to_ascii_lowercase().replace(['’', '\''], "");
-    let words = request_words(&normalized);
-    if words.contains(&"offline")
-        && normalized
-            .split(['.', '!', '?', ';', ':', ',', '\n'])
-            .any(requests_offline)
-    {
-        return true;
+    let mut words = Vec::new();
+    for clause in normalized.split(['.', '!', '?', ';', ':', ',', '\n']) {
+        let start = words.len();
+        words.extend(
+            clause
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty()),
+        );
+        let clause = &mut words[start..];
+        if requests_offline(clause) {
+            return true;
+        }
+        // In "if you're not sure, look it up", the negation ends with
+        // "sure". Ignore just that word for the veto scan. Keep word
+        // positions and other vetoes, even across punctuation.
+        if let [.., negation, verb] = clause {
+            if matches!(
+                (*negation, *verb),
+                ("not", "sure" | "certain") | ("not" | "dont" | "never", "know" | "guess")
+            ) {
+                *negation = "";
+            }
+        }
     }
     // A conservative veto for common explicit instructions. A permitted
     // request still leaves the decision to the model, including free-form
@@ -1249,6 +1258,21 @@ mod guarded_tests {
                 &[false, true],
             ),
             (
+                "If you're not sure, look it up.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            (
+                "I don't know. Search the web for the current version.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            (
+                "Don't guess, check online.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            (
                 "Search the web for the latest Rust version and cite only the official release page.",
                 r#"{"kind":"reader-web"}"#,
                 &[false, true],
@@ -1302,6 +1326,10 @@ mod guarded_tests {
             "Explain the offline mode instructions without web search.",
             "don’t look online",
             "Do not look this up",
+            "If you’re not sure, don’t look it up.",
+            "Don't guess, check online. No web search.",
+            "Do not, under any circumstances, search the web.",
+            "I'm not sure about using the internet.",
             "Use only the supplied material",
             "Answer using this page only",
             "Use page 2 only",
