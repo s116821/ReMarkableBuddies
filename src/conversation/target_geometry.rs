@@ -58,6 +58,28 @@ fn intersect(a: Point, b: Point, c: Point, d: Point) -> Result<bool> {
         || on_segment(c, d, a)?
         || on_segment(c, d, b)?)
 }
+fn edges(polygon: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
+    polygon
+        .iter()
+        .copied()
+        .zip(polygon.iter().copied().cycle().skip(1))
+}
+
+fn contains(polygon: &[Point], p: Point, include_edge: bool) -> Result<bool> {
+    let mut inside = false;
+    for (a, b) in edges(polygon) {
+        if on_segment(point(a), point(b), point(p))? {
+            return Ok(include_edge);
+        }
+        if (a[1] > p[1]) != (b[1] > p[1])
+            && (cross(point(a), point(b), point(p))? > 0) == (b[1] > a[1])
+        {
+            inside = !inside;
+        }
+    }
+    Ok(inside)
+}
+
 impl Geometry {
     #[cfg(test)]
     pub(crate) fn mask_derivations_for_test() -> usize {
@@ -224,27 +246,61 @@ impl Geometry {
             }
         }
     }
+
+    /// Trim only a separate request crossing the edge of one new subject.
+    /// Splits, holes and uncertain centers leave the supplied outline alone.
+    pub(crate) fn without_question(
+        &self,
+        subject: Point,
+        [left, top]: Point,
+        [right, bottom]: Point,
+    ) -> Option<Self> {
+        use i_overlay::{
+            core::{fill_rule::FillRule, overlay::Overlay, overlay_rule::OverlayRule},
+            i_float::int::point::IntPoint,
+        };
+        let [outline] = self.components.as_slice() else {
+            return None;
+        };
+        let question = [left.midpoint(right), top.midpoint(bottom)];
+        if ((left..=right).contains(&subject[0]) && (top..=bottom).contains(&subject[1]))
+            || !contains(outline, subject, false).ok()?
+            || contains(outline, question, true).ok()?
+        {
+            return None;
+        }
+        // The candidate and the box are already bounded to 0..=SCALE.
+        let xy = |[x, y]: Point| IntPoint::new(x as i32, y as i32);
+        let original: Vec<_> = outline.iter().copied().map(xy).collect();
+        let request = [[left, top], [right, top], [right, bottom], [left, bottom]].map(xy);
+        let mut overlay = Overlay::from_subj_and_clip(original.as_slice(), request.as_slice());
+        // A disjoint or merely touching box must not simplify collinear vertices.
+        if overlay
+            .overlay(OverlayRule::Intersect, FillRule::EvenOdd)
+            .is_empty()
+        {
+            return None;
+        }
+        let difference = overlay.overlay(OverlayRule::Difference, FillRule::EvenOdd);
+        let [shape] = difference.as_slice() else {
+            return None;
+        };
+        let [boundary] = shape.as_slice() else {
+            return None;
+        };
+        let remaining: Vec<_> = boundary.iter().map(|p| [p.x as u32, p.y as u32]).collect();
+        if !contains(&remaining, subject, false).ok()? {
+            return None;
+        }
+        Self {
+            components: vec![remaining],
+        }
+        .canonicalize()
+        .ok()
+    }
+
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn overlaps(&self, other: &Self) -> Result<bool> {
-        fn edges(polygon: &[Point]) -> impl Iterator<Item = (Point, Point)> + '_ {
-            polygon
-                .iter()
-                .copied()
-                .zip(polygon.iter().copied().cycle().skip(1))
-        }
-
-        fn contains(polygon: &[Point], p: Point) -> Result<bool> {
-            let mut inside = false;
-            for (a, b) in edges(polygon) {
-                if (a[1] > p[1]) != (b[1] > p[1])
-                    && (cross(point(a), point(b), point(p))? > 0) == (b[1] > a[1])
-                {
-                    inside = !inside;
-                }
-            }
-            Ok(inside)
-        }
-
         self.validate()?;
         other.validate()?;
         for left in &self.components {
@@ -256,7 +312,7 @@ impl Geometry {
                         }
                     }
                 }
-                if contains(left, right[0])? || contains(right, left[0])? {
+                if contains(left, right[0], true)? || contains(right, left[0], true)? {
                     return Ok(true);
                 }
             }
