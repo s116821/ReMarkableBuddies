@@ -254,11 +254,7 @@ pub fn describe(fact: &OutcomeFact) -> Result<Option<FeedbackDescription>> {
             "The previous action needs checking.",
         )
     } else if fact.outcome == Outcome::Canceled {
-        (
-            FeedbackKind::Canceled,
-            "RMB-REQUEST-CANCELED",
-            CANCELED_REQUEST,
-        )
+        describe_reason(&AttemptReason::Canceled, false)
     } else {
         let (_, code, text) = describe_reason(&fact.reason, false);
         (FeedbackKind::Error, code, text)
@@ -315,7 +311,14 @@ pub(crate) fn describe_reason(
             "RMB-PAGE-UNCONFIRMED",
             "The Buddy page could not be confirmed.",
         ),
-        AttemptReason::RequestFailed | AttemptReason::Canceled => {
+        AttemptReason::Canceled => {
+            return (
+                FeedbackKind::Canceled,
+                "RMB-REQUEST-CANCELED",
+                CANCELED_REQUEST,
+            )
+        }
+        AttemptReason::RequestFailed => {
             ("RMB-REQUEST-FAILED", "This request could not be completed.")
         }
         AttemptReason::OutputPending

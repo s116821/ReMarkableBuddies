@@ -2605,6 +2605,12 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Result<()> {
+    check_shared_blank_start(false)?;
+    check_shared_blank_start(true)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_shared_blank_start(lose_session: bool) -> Result<()> {
     use crate::workflow::resident_supervisor::writer_request::{FixtureSlot, RegionalRequest};
     use crate::{
         conversation::{Record, SelectedBindingInspection, SelectedDomainProjection},
@@ -2787,6 +2793,7 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
         &opened,
         &live,
         &fixture.storage.0.join("blank-answer"),
+        lose_session,
     )?;
 
     let saved = store
@@ -2803,6 +2810,22 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
     let [question, answer] = turns.as_slice() else {
         anyhow::bail!("Expected one typed question and one answer");
     };
+    if lose_session {
+        use crate::conversation::{AttemptReason, Outcome};
+        assert_eq!(question.id, editor.user().id);
+        assert_eq!(question.text, editor.user().text);
+        assert_eq!(answer.exchange, question.exchange);
+        assert_eq!(question.outcome, Outcome::Canceled);
+        assert_eq!(answer.outcome, Outcome::Canceled);
+        assert_eq!(answer.text.as_deref(), Some("This request was canceled."));
+        assert!(answer.completion.is_none());
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::OutcomeFact(fact)
+            if fact.turn == question.id && fact.reason == AttemptReason::Canceled
+                && fact.outcome == Outcome::Canceled)));
+        return Ok(());
+    }
     assert_eq!(*question, editor.user());
     assert_eq!(answer.exchange, question.exchange);
     assert_eq!(answer.outcome, crate::conversation::Outcome::Completed);
@@ -5149,6 +5172,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Failure {
         Provider,
+        SessionLost,
         Local,
         NoSelection,
         Unreadable(&'static str),
@@ -5164,6 +5188,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
 
     struct FailingReader {
         observation: PathBuf,
+        events: Rc<RefCell<Vec<&'static str>>>,
         opened: Arc<OnceLock<Uuid>>,
         calls: Rc<Cell<usize>>,
         fail_at: usize,
@@ -5217,6 +5242,17 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                     return Ok("late answer".into());
                 }
                 match self.failure {
+                    Failure::SessionLost => {
+                        self.events.borrow_mut().push("session lost");
+                        // Even a transport that returns a result after the guard
+                        // trips must not give that result to the conversation.
+                        assert!(progress().is_err());
+                        return Ok(if call == 1 {
+                            routed_reader_fixture("late question", true)
+                        } else {
+                            "late answer".into()
+                        });
+                    }
                     Failure::NoSelection => {
                         return Ok(
                             json!({"intent":"reader","reading":{"status":"none"}}).to_string()
@@ -5266,6 +5302,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
     for (fail_at, switch_page, edit_prefix, failure, depart_during_question) in [
         (1, false, false, Failure::Provider, false),
         (2, false, false, Failure::Provider, false),
+        (1, false, false, Failure::SessionLost, false),
+        (2, false, false, Failure::SessionLost, false),
         (2, true, false, Failure::Provider, false),
         (2, false, false, Failure::Superseded, false),
         (2, false, false, Failure::SupersededAfterGeneration, false),
@@ -5317,7 +5355,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let drafted = failure == Failure::DraftAfterGeneration;
         let after_generation = drafted || failure == Failure::SupersededAfterGeneration;
         let superseded = during_lookup || after_generation || failure == Failure::Superseded;
-        let expect_notice = !edit_prefix && !depart_during_question && !superseded;
+        let canceled = failure == Failure::SessionLost;
+        let expect_notice = !edit_prefix && !depart_during_question && !superseded && !canceled;
         let SharedReaderFixture {
             store,
             document,
@@ -5374,13 +5413,14 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let provider_calls = Rc::new(Cell::new(0));
         let opened = Arc::new(OnceLock::new());
         let notice = Rc::new(RefCell::new(None));
+        let events = Rc::new(RefCell::new(Vec::new()));
         let fixture = crate::workflow::FirstAnswerFixture {
             writes: Default::default(),
             saved: Some(Default::default()),
             notice: expect_notice.then(|| notice.clone()),
             early_draft: None,
             depart_during_question,
-            progress_events: None,
+            progress_events: Some(events.clone()),
         };
         let mut submit_followup = superseded.then(|| {
             let reader = reader.clone();
@@ -5425,6 +5465,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             Some(fixture.clone()),
             |observation| FailingReader {
                 observation,
+                events,
                 opened: opened.clone(),
                 calls: calls.clone(),
                 fail_at,
@@ -5581,16 +5622,21 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 turns.len()
             );
         };
-        assert!(
-            format!("{failed:#}").contains("admitted Reader request did not return a reply"),
-            "{failed:#}"
-        );
+        let outcome = if canceled {
+            Outcome::Canceled
+        } else {
+            assert!(
+                format!("{failed:#}").contains("admitted Reader request did not return a reply"),
+                "{failed:#}"
+            );
+            Outcome::Failed
+        };
         assert_eq!(user.exchange, reply.exchange);
         assert_eq!(user.role, Role::User);
         assert_eq!(reply.role, Role::Assistant);
         for turn in [user, reply] {
             assert_eq!(turn.mode, Mode::Reader);
-            assert_eq!(turn.outcome, Outcome::Failed);
+            assert_eq!(turn.outcome, outcome);
             assert!(turn.completion.is_none());
         }
         assert!(
@@ -5599,6 +5645,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         );
         assert_eq!(user.text.as_deref(), (fail_at == 2).then_some("24 / 6"));
         let (reason, message) = match failure {
+            Failure::SessionLost => (AttemptReason::Canceled, "This request was canceled."),
             Failure::NoSelection => (
                 AttemptReason::NoSelection,
                 "No usable source selection was found.",
@@ -5633,10 +5680,13 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         assert!(records
             .iter()
             .any(|record| matches!(record, Record::OutcomeFact(fact)
-            if fact.turn == user.id && fact.reason == reason)));
+            if fact.turn == user.id && fact.reason == reason && fact.outcome == outcome)));
         let writes = fixture.writes.borrow();
         let question = "About: arithmetic\nQ: 24 / 6\n";
-        if switch_page || edit_prefix {
+        if canceled {
+            let expected = [FIRST_PAGE_HEADING, question];
+            assert_eq!(writes.as_slice(), &expected[..fail_at]);
+        } else if switch_page || edit_prefix {
             assert_eq!(writes.as_slice(), [FIRST_PAGE_HEADING, question]);
             if edit_prefix {
                 assert_eq!(
