@@ -2635,6 +2635,7 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
         document: *document,
     };
     notebook.claim = "two plus two notation".into();
+    notebook.tags.push("double".into());
     notebook.value = "notebook arithmetic convention".into();
     provider.put(memory::Mutation {
         operation: Uuid::new_v4(),
@@ -2643,6 +2644,7 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
     })?;
     let mut global = fact(identity.profile);
     global.claim = "two plus two preference".into();
+    global.tags.push("double".into());
     global.value = "global arithmetic convention".into();
     let registration = provider
         .initialize_aggregate(selected_memory::InitializeAggregate {
@@ -2658,6 +2660,8 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
     })?;
     let mut query = memory::Query::new("What is two plus two?".into(), 2);
     query.document = Some(*document);
+    assert_eq!(provider.query(&query)?.context.facts.len(), 2);
+    query.text = "double that".into();
     assert_eq!(provider.query(&query)?.context.facts.len(), 2);
     let suffix = " two plus two";
     query.text = format!(
@@ -2788,12 +2792,12 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
     assert!(request.source.resident_captures.is_empty());
     assert!(request.images.attachments.is_empty());
     editor.check_blank_answer(
-        &claimed,
-        &request,
+        (&claimed, &request),
         &opened,
         &live,
         &fixture.storage.0.join("blank-answer"),
         lose_session,
+        open_editor,
     )?;
 
     let saved = store
@@ -2807,11 +2811,12 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
             _ => None,
         })
         .collect();
-    let [question, answer] = turns.as_slice() else {
-        anyhow::bail!("Expected one typed question and one answer");
+    let [question, answer, later @ ..] = turns.as_slice() else {
+        anyhow::bail!("Missing first typed question or answer");
     };
     if lose_session {
         use crate::conversation::{AttemptReason, Outcome};
+        assert!(later.is_empty());
         assert_eq!(question.id, editor.user().id);
         assert_eq!(question.text, editor.user().text);
         assert_eq!(answer.exchange, question.exchange);
@@ -2838,6 +2843,21 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
     assert_eq!((shown.document, shown.page), (*document, live.page));
     assert_eq!(shown.session, live.session);
     assert_eq!(shown.visit, live.visit);
+    let [followup, reply] = later else {
+        anyhow::bail!("Expected one more exchange after reopening");
+    };
+    assert_ne!(followup.exchange, question.exchange);
+    assert_eq!(followup.text.as_deref(), Some("double that"));
+    assert_eq!(reply.exchange, followup.exchange);
+    assert_eq!(reply.outcome, crate::conversation::Outcome::Completed);
+    assert_eq!(reply.text.as_deref(), Some("8"));
+    let second = &reply
+        .completion
+        .as_ref()
+        .context("Missing second save")?
+        .observation;
+    assert_eq!((second.document, second.page), (*document, live.page));
+    assert_ne!(second.session, shown.session);
     assert_eq!(attempts(store)?.len(), 1);
     Ok(())
 }

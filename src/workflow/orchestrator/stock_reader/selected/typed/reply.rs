@@ -820,14 +820,15 @@ impl SharedStockReader {
     #[cfg(test)]
     pub(crate) fn check_blank_answer(
         &mut self,
-        token: &SelectionToken,
-        request: &SelectedReaderRequest,
+        (token, request): (&SelectionToken, &SelectedReaderRequest),
         opened: &Selection,
         live: &SourceObservation,
         directory: &Path,
         lose_session: bool,
+        reopen: impl FnOnce() -> Result<(ReaderPreferences, SelectionToken)>,
     ) -> Result<()> {
         use super::super::super::tests::staged_question_scene;
+        use crate::conversation::selected_reviewed_save::submit_native_reader;
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
         use std::{
             fs,
@@ -838,12 +839,12 @@ impl SharedStockReader {
         // Script only the provider and editor. Use the normal composer
         // handoff, answer claim and save on the page opened by Blank Start.
         #[derive(Default)]
-        struct FirstAnswer {
+        struct BlankChat {
             submitted: bool,
             saw_global: bool,
-            request: Option<String>,
+            payload: serde_json::Value,
         }
-        impl LLMEngine for FirstAnswer {
+        impl LLMEngine for BlankChat {
             fn guarded_timeout(&self) -> Option<Duration> {
                 Some(Duration::from_secs(1))
             }
@@ -851,8 +852,9 @@ impl SharedStockReader {
                 assert!(!text.contains("notebook arithmetic convention"));
                 self.saw_global |= text.contains("global arithmetic convention");
                 if let Ok(payload) = serde_json::from_str::<serde_json::Value>(text) {
-                    if let Some(request) = payload["request"].as_str() {
-                        self.request = Some(request.to_owned());
+                    if payload["request"].is_string() {
+                        assert!(self.payload.is_null());
+                        self.payload = payload;
                     }
                 }
             }
@@ -874,7 +876,12 @@ impl SharedStockReader {
                     self.submitted = true;
                     Ok(())
                 })?;
-                Ok("2 × 2 = 4".into())
+                Ok(if self.payload["request"] == "double that" {
+                    "8"
+                } else {
+                    "2 × 2 = 4"
+                }
+                .into())
             }
         }
         let title = crate::conversation_layout::CONVERSATION_TITLE;
@@ -909,7 +916,7 @@ impl SharedStockReader {
             &shown,
             &self.submitted.visit().session,
         )?;
-        let mut model = FirstAnswer::default();
+        let mut model = BlankChat::default();
         let sent = std::cell::Cell::new(false);
         let response = self.route(
             token,
@@ -937,7 +944,8 @@ impl SharedStockReader {
         };
         assert!(model.submitted && model.saw_global);
         assert_eq!(question.len(), crate::conversation::MAX_REQUEST_BYTES);
-        assert_eq!(model.request.as_deref(), Some(question.as_str()));
+        assert_eq!(model.payload["request"], question);
+        assert_eq!(model.payload["history"], serde_json::json!([]));
         let (accepted, generated) = *reply;
         let edit = page::editor_answer(self, opened, &prefix, &generated)?
             .context("Missing exact Shared answer insertion")?;
@@ -1027,13 +1035,86 @@ impl SharedStockReader {
         assert_eq!(conversation, self.user().conversation);
         assert_eq!(reopened.observation().visit, returned.visit);
         assert_eq!(reopened.observation().session, returned.session);
+        // A new editor session must recover the conversation without turning
+        // the notebook containing this blank chat into a document source.
+        let previous = reopened.page.clone();
+        let (visit, recovered) = reopened
+            .saved_draft(&saved)?
+            .context("Lost draft on return")?;
+        assert_eq!(recovered, draft);
+        let (policy, current) = reopen()?;
+        let binding = bound_page(&self.reader, &current, conversation, &visit)?;
+        let exchange = Uuid::new_v4();
+        let mut user = turn(
+            conversation,
+            exchange,
+            Role::User,
+            Outcome::Interpreted,
+            Some(recovered.clone()),
+        )?;
+        user.id = crate::writer::stage(exchange, "composer-user");
+        let submitted =
+            submit_native_reader(&self.reader, &policy, &binding, &visit, user, &recovered)?;
+        let mut opened = opened.clone();
+        opened.visit.clone_from(&returned.visit);
+        opened.session = "9000:1000".into();
+        let proof = |binding: &SelectedBindingCandidate, text: &str| {
+            let revision = digest(&staged_question_scene(text));
+            let mut scene = returned.clone();
+            scene.content_revision = Some(revision.clone());
+            SelectedFirstOutputTarget::for_typed_editor(
+                binding,
+                &opened,
+                &revision,
+                &scene,
+                &visit.session,
+            )
+        };
+        let cleared = proof(&binding, &previous.text())?;
+        let (mut next, request, claimed) =
+            Self::claimed_editor_question(&self.reader, policy, binding, submitted, &cleared)?;
+        next.previous = previous;
+        assert_eq!(request.source.bound_memory_document(visit.document), None);
+        let prior = format!("{prefix}{tail}");
+        let (asked, _) = page::editor_question(&next.previous, &opened, &followup)?
+            .context("Missing reopened question")?;
+        assert_eq!(asked.after, prior);
+        let shown = proof(
+            &next.binding,
+            &format!("{}{}{}", asked.before, asked.text, asked.after),
+        )?;
+        let mut model = BlankChat::default();
+        let Route::Answer(reply) = next.route(
+            &claimed,
+            &request,
+            &mut model,
+            true,
+            &mut || Ok(()),
+            &mut || Ok(()),
+        )?
+        else {
+            anyhow::bail!("Reopened chat did not reach Reader");
+        };
+        assert!(model.submitted && model.saw_global);
+        assert_eq!(model.payload["request"], recovered);
+        let history = model.payload["history"]
+            .as_array()
+            .context("Missing chat history")?;
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["text"], question);
+        assert_eq!(history[1]["text"], "2 × 2 = 4");
+        let (accepted, generated) = *reply;
+        let edit = page::editor_answer(&next, &opened, &followup, &generated)?
+            .context("Missing reopened answer")?;
+        let transcript = format!("{}{}{}", edit.before, edit.text, edit.after);
         assert_eq!(
-            reopened
-                .saved_draft(&saved)?
-                .context("Lost draft on return")?
-                .1,
-            draft
+            transcript,
+            format!("{heading}Q: double that\n\nA: 8\n{prior}")
         );
+        let (pin, pending) = page::claim_generation(&next, &shown, &accepted, &generated)?;
+        let saved = staged_question_scene(&transcript);
+        drop(pin);
+        page::saved_native_answer(&shown, &pending, digest(&saved), native_text::read(&saved)?)?;
         Ok(())
     }
 
