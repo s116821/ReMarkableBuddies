@@ -7,19 +7,19 @@ use super::{
     Dispatch, Orchestrator, Workflow,
 };
 use crate::{
-    conversation::{Ledger, ResidentSourceCapture, SourceObservation},
+    conversation::{Ledger, ResidentSourceCapture, SelectedAdmission, SourceObservation},
     llm::LLMEngine,
     retrieval::notebook::{
         saved_render::{NotebookRaster, SavedPage, SavedPaper},
         NotebookSourceReceipt,
     },
-    storage::Uuid,
+    storage::{selection::SelectionToken, sync::selected::ReaderPreferences, Uuid},
     workflow::{
         conversation_dispatch::{NotebookVisit, PendingOutput, RequestScope},
         resident_output::{format_exchange, ResidentOutputText},
         saved_notebook::{
-            acquire_saved_notebook, acquire_saved_notebook_with_pages, NotebookSourceAcquisition,
-            SavedNotebookSource,
+            acquire_saved_notebook, acquire_saved_notebook_with_pages, acquire_shared_notebook,
+            NotebookSourceAcquisition, SavedNotebookPage, SavedNotebookSource,
         },
     },
     writer,
@@ -164,6 +164,50 @@ impl<M: LLMEngine> Orchestrator<M> {
     }
 }
 
+/// The caller supplies live checks for the opened Buddy page and anchored order.
+pub(in crate::workflow) fn acquire_shared(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    token: &SelectionToken,
+    facts: &ReaderFacts,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<(SavedNotebookSource, NotebookRaster)> {
+    let mut raster = NotebookRaster::default();
+    let deadline = policy.deadline();
+    let saved = admitted_source(acquire_shared_notebook(
+        reader,
+        policy,
+        token,
+        facts,
+        progress,
+        Some(&mut |page| raster_page(&mut raster, page, deadline)),
+    ))?;
+    Ok((saved, raster))
+}
+
+fn raster_page(
+    raster: &mut NotebookRaster,
+    page: SavedNotebookPage<'_>,
+    deadline: Instant,
+) -> Result<()> {
+    raster.push(
+        SavedPage {
+            id: Uuid::from_bytes(*page.page.as_bytes()),
+            scene: page.scene,
+            // Acquisition verifies the registry, layout and graphics inputs.
+            paper: match (page.template_svg, page.template_png) {
+                (None, None) if page.template_stem == "Blank" => SavedPaper::BuiltInBlank,
+                (None, None) => SavedPaper::NativePattern,
+                (svg, png) => SavedPaper::Graphics { svg, png },
+            },
+        },
+        &mut || {
+            ensure!(Instant::now() < deadline, "notebook render expired");
+            Ok(())
+        },
+    )
+}
+
 /// Both installed entry points use the same saved pages, ordered images and
 /// notebook runner. Each supplies its own check of the currently open page.
 pub(super) struct NotebookPages<'a> {
@@ -187,30 +231,7 @@ impl<'a> NotebookPages<'a> {
             &owner.ledger,
             acquisition_deadline,
             &mut || owner.workflow.check_request_progress(),
-            &mut |page| {
-                raster.push(
-                    SavedPage {
-                        id: Uuid::from_bytes(*page.page.as_bytes()),
-                        scene: page.scene,
-                        // Acquisition has verified the registry, saved layout and
-                        // either the native pattern or the two graphics inputs.
-                        paper: match (page.template_svg, page.template_png) {
-                            (None, None) if page.template_stem == "Blank" => {
-                                SavedPaper::BuiltInBlank
-                            }
-                            (None, None) => SavedPaper::NativePattern,
-                            (svg, png) => SavedPaper::Graphics { svg, png },
-                        },
-                    },
-                    &mut || {
-                        ensure!(
-                            Instant::now() < acquisition_deadline,
-                            "notebook render expired"
-                        );
-                        Ok(())
-                    },
-                )
-            },
+            &mut |page| raster_page(&mut raster, page, acquisition_deadline),
         ))?;
         let reopened = read_saved_source(
             &mut owner.workflow,

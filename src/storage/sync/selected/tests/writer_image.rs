@@ -18,6 +18,9 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+mod notebook_draft;
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[path = "selected_note_save.rs"]
 mod selected_note_save;
 

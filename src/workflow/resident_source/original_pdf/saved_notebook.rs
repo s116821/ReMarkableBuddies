@@ -1,8 +1,12 @@
 //! Saved inputs for an admitted ordinary notebook. No pixels or publication permit.
 use super::{open_at, Asset, Directory, SourceProgress, INSTALLED_ROOT, TABLE_BYTES};
 use crate::{
-    conversation::{Ledger, SourceObservation},
+    conversation::{Ledger, SelectedAdmission, SourceObservation},
     device::native_page::{ordered_pages, page_deleted},
+    storage::{
+        selection::SelectionToken,
+        sync::selected::{ReaderPhase, ReaderPreferences},
+    },
 };
 use anyhow::{ensure, Context, Result};
 use nix::libc;
@@ -29,6 +33,7 @@ const SCENE_HEADER: &[u8; 43] = b"reMarkable .lines file, version=6          ";
 pub struct SavedNotebookSource {
     document: Uuid,
     original_pages: Vec<Uuid>,
+    shared_order: Option<(Uuid, Vec<Uuid>)>,
     revision: String,
 }
 
@@ -89,7 +94,7 @@ pub fn acquire_saved_notebook(
     deadline: Instant,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> NotebookSourceAcquisition {
-    acquire_installed(facts, ledger, deadline, progress, None)
+    acquire_installed(facts, ledger, deadline, progress, None, None)
 }
 
 /// Visit the exact bounded inputs in original order while their handles are pinned.
@@ -101,7 +106,57 @@ pub fn acquire_saved_notebook_with_pages(
     progress: &mut dyn FnMut() -> Result<()>,
     consume: &mut SavedNotebookPageConsumer<'_>,
 ) -> NotebookSourceAcquisition {
-    acquire_installed(facts, ledger, deadline, progress, Some(consume))
+    acquire_installed(facts, ledger, deadline, progress, Some(consume), None)
+}
+
+type SharedNotebook<'a> = (
+    &'a SelectedAdmission,
+    &'a ReaderPreferences,
+    &'a SelectionToken,
+);
+
+pub(in crate::workflow) fn acquire_shared_notebook(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    token: &SelectionToken,
+    facts: &ReaderFacts,
+    progress: &mut dyn FnMut() -> Result<()>,
+    consume: Option<&mut SavedNotebookPageConsumer<'_>>,
+) -> NotebookSourceAcquisition {
+    acquire_installed(
+        facts,
+        &Ledger::new(reader.writer_store().clone()),
+        policy.deadline(),
+        progress,
+        consume,
+        Some((reader, policy, token)),
+    )
+}
+
+fn selected_exclusions(
+    (reader, policy, token): SharedNotebook<'_>,
+    document: uuid::Uuid,
+    pages: &[uuid::Uuid],
+    source: uuid::Uuid,
+) -> Result<Vec<uuid::Uuid>> {
+    ensure!(
+        policy.admitted_document()? == document,
+        "Shared notebook document changed"
+    );
+    let [catalog, preference] = policy.gates();
+    let mut reads = policy.reads(ReaderPhase::Submission)?;
+    SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
+        let excluded =
+            SelectedAdmission::selected_notebook_page_exclusions(&snapshot, document, pages)?;
+        ensure!(
+            pages
+                .windows(2)
+                .any(|pair| pair[0] == source && excluded.contains(&pair[1])),
+            "Shared notebook has no verified adjacent Buddy page"
+        );
+        Ok(excluded)
+    })
 }
 
 fn acquire_installed(
@@ -110,6 +165,7 @@ fn acquire_installed(
     deadline: Instant,
     progress: &mut dyn FnMut() -> Result<()>,
     consume: Option<&mut SavedNotebookPageConsumer<'_>>,
+    shared: Option<SharedNotebook<'_>>,
 ) -> NotebookSourceAcquisition {
     let result = (|| {
         let mut progress = SourceProgress::new(deadline, progress);
@@ -125,40 +181,88 @@ fn acquire_installed(
             .collect();
         progress.boundary()?;
         let before = ledger.notebook_page_associations(document, &pages, || progress.poll())?;
+        let check_selected = || {
+            let source = uuid::Uuid::from_bytes(*facts.page().page.as_bytes());
+            shared
+                .map(|shared| selected_exclusions(shared, document, &pages, source))
+                .transpose()
+        };
+        let selected_before = check_selected()?;
         let excluded = before
             .iter()
             .map(|association| {
                 Uuid::parse(&association.receipt().observed_page.to_string())
                     .context("Invalid Buddy page identity")
             })
+            .chain(selected_before.iter().flatten().map(|page| {
+                Uuid::parse(&page.to_string()).context("Invalid selected Buddy page identity")
+            }))
             .collect::<Result<HashSet<_>>>()?;
-        let paths = SourcePaths {
-            root: Path::new(INSTALLED_ROOT),
-            templates: Path::new(TEMPLATES),
-            owner: (0, Some(0)),
-            fixture: false,
-        };
-        #[cfg(all(test, feature = "installed-resident-output"))]
-        let fixture = FIXTURE_PATHS.with(|paths| paths.borrow().clone());
-        #[cfg(all(test, feature = "installed-resident-output"))]
-        let paths = fixture
-            .as_ref()
-            .map_or(paths, |(root, templates)| SourcePaths {
-                root,
-                templates,
-                owner: (unsafe { libc::geteuid() }, None),
-                fixture: true,
-            });
-        let source = acquire(paths, facts, &excluded, &mut progress, consume)?;
+        let mut source =
+            with_source_paths(|paths| acquire(paths, facts, &excluded, &mut progress, consume))?;
         let after = ledger.notebook_page_associations(document, &pages, || progress.poll())?;
         ensure!(before == after, "Notebook Buddy ownership changed");
+        ensure!(
+            selected_before == check_selected()?,
+            "Shared notebook Buddy ownership changed"
+        );
         progress.check_time()?;
+        source.shared_order = shared.map(|_| (facts.page().page, facts.order().to_vec()));
         Ok(source)
     })();
     match result {
         Ok(source) => NotebookSourceAcquisition::SavedInputs(source),
         Err(error) => NotebookSourceAcquisition::Unavailable(error),
     }
+}
+
+/// Verify the frozen originals against disk without entering Store admission.
+pub(in crate::workflow) fn recheck_shared_originals(
+    facts: &ReaderFacts,
+    saved: &SavedNotebookSource,
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        facts.page().document == saved.document()
+            && saved.shared_order.as_ref().is_some_and(
+                |(page, order)| *page == facts.page().page && order.as_slice() == facts.order()
+            ),
+        "Shared source document changed"
+    );
+    let excluded = facts
+        .order()
+        .iter()
+        .copied()
+        .filter(|page| !saved.original_pages().contains(page))
+        .collect();
+    let mut progress = SourceProgress::new(deadline, progress);
+    let mut current =
+        with_source_paths(|paths| acquire(paths, facts, &excluded, &mut progress, None))?;
+    current.shared_order = saved.shared_order.clone();
+    ensure!(current == *saved, "Shared saved notebook changed");
+    Ok(())
+}
+
+fn with_source_paths<T>(run: impl FnOnce(SourcePaths<'_>) -> Result<T>) -> Result<T> {
+    let paths = SourcePaths {
+        root: Path::new(INSTALLED_ROOT),
+        templates: Path::new(TEMPLATES),
+        owner: (0, Some(0)),
+        fixture: false,
+    };
+    #[cfg(all(test, feature = "installed-resident-output"))]
+    let fixture = FIXTURE_PATHS.with(|paths| paths.borrow().clone());
+    #[cfg(all(test, feature = "installed-resident-output"))]
+    let paths = fixture
+        .as_ref()
+        .map_or(paths, |(root, templates)| SourcePaths {
+            root,
+            templates,
+            owner: (unsafe { libc::geteuid() }, None),
+            fixture: true,
+        });
+    run(paths)
 }
 
 #[cfg(all(test, feature = "installed-resident-output"))]
@@ -613,6 +717,7 @@ fn acquire(
             .copied()
             .filter(|page| !excluded.contains(page))
             .collect(),
+        shared_order: None,
         revision,
     })
 }

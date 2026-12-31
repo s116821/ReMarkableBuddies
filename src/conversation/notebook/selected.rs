@@ -4,17 +4,26 @@ use super::{
     *,
 };
 use crate::conversation::{
-    DocumentOwnership, IntentRecordRef, IntentSelectionEvidence, SelectedAdmission,
+    pending, DocumentOwnership, IntentRecordRef, IntentSelectionEvidence, SelectedAdmission,
     SelectedDomainProjection,
 };
 use crate::storage::selection::{
     SelectedReadBudget, SelectedSnapshot, SelectionPublication, SelectionToken,
 };
 
-pub(crate) struct NotebookSelection {
-    pub expected: IntentSelectionEvidence,
-    pub raw_head_sha256: String,
-    pub root: IntentRecordRef,
+#[derive(Clone, Copy)]
+pub(crate) enum NotebookHead<'a> {
+    Command {
+        expected: &'a IntentSelectionEvidence,
+        raw_head_sha256: &'a str,
+        root: &'a IntentRecordRef,
+    },
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    Opened(&'a crate::conversation::SelectedBindingCandidate),
+}
+
+pub(crate) struct NotebookSelection<'a> {
+    pub head: NotebookHead<'a>,
     pub prior: Option<(IntentRecordRef, IntentRecordRef)>,
 }
 
@@ -69,12 +78,24 @@ pub(crate) struct SelectedNotebookStage {
     envelope: Envelope,
 }
 
+/// Exact result of a fresh final publication. The command reports only its id.
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "installed-resident-output")),
+    allow(dead_code)
+)]
+pub(crate) struct AcquiredDraft {
+    pub token: SelectionToken,
+    pub root: IntentRecordRef,
+    pub turn: IntentRecordRef,
+    pub written: Turn,
+}
+
 pub(crate) fn initial_snapshot(
     admission: &SelectedAdmission,
     store: &Store,
-    selection: &NotebookSelection,
+    selection: &NotebookSelection<'_>,
     reads: &mut SelectedReadBudget,
-) -> Result<(SelectedSnapshot, SelectedDomainProjection)> {
+) -> Result<(SelectedSnapshot, SelectedDomainProjection, IntentRecordRef)> {
     ensure!(
         !store.ordinary_reader_family()?,
         "selected notebook requires format 5"
@@ -82,25 +103,50 @@ pub(crate) fn initial_snapshot(
     let read = store
         .selected_snapshot_with_budget(admission.scope(), MAX_ITEMS, reads)?
         .context("notebook selected scope absent")?;
-    ensure!(
-        IntentSelectionEvidence::from_token(&read.snapshot.token) == selection.expected
-            && read
-                .accepted_history
-                .first()
-                .is_some_and(|head| head.sha256 == selection.raw_head_sha256),
-        "notebook selected admission changed"
-    );
     let projection = SelectedDomainProjection::from_snapshot(&read.snapshot)?;
+    let root = match selection.head {
+        NotebookHead::Command {
+            expected,
+            raw_head_sha256,
+            root,
+        } => {
+            ensure!(
+                IntentSelectionEvidence::from_token(&read.snapshot.token) == *expected
+                    && read
+                        .accepted_history
+                        .first()
+                        .is_some_and(|head| head.sha256 == raw_head_sha256),
+                "notebook selected admission changed"
+            );
+            ensure!(
+                projection.current_reference(Namespace::Conversation, root.record_id)? == *root,
+                "notebook selected root changed"
+            );
+            root.clone()
+        }
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        NotebookHead::Opened(binding) => {
+            let receipt = binding.receipt();
+            let root =
+                projection.current_reference(Namespace::Conversation, receipt.conversation)?;
+            let page = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+            ensure!(
+                &read.snapshot.token == binding.selection()
+                    && root.revision_id == binding.root_revision()
+                    && projection
+                        .current_reference(Namespace::Conversation, page)?
+                        .revision_id
+                        == binding.binding_revision(),
+                "opened notebook selection or binding changed"
+            );
+            root
+        }
+    };
     ensure!(
-        projection.current_reference(Namespace::Conversation, selection.root.record_id)?
-            == selection.root
-            && matches!(
-                projection.exact_reference(&selection.root)?,
-                Record::Root(_)
-            ),
+        matches!(projection.exact_reference(&root)?, Record::Root(_)),
         "notebook selected root changed"
     );
-    Ok((read.snapshot, projection))
+    Ok((read.snapshot, projection, root))
 }
 
 pub(crate) fn context_and_images(
@@ -165,7 +211,7 @@ impl SelectedNotebookCursor {
     pub(crate) fn begin(
         admission: &SelectedAdmission,
         store: &Store,
-        selection: &NotebookSelection,
+        selection: &NotebookSelection<'_>,
         start: NotebookStart,
         mut publication: NotebookPublication<'_>,
     ) -> Result<Option<Self>> {
@@ -174,13 +220,13 @@ impl SelectedNotebookCursor {
             archive,
             canonical,
         } = start;
-        let (snapshot, projection) =
+        let (snapshot, projection, current) =
             initial_snapshot(admission, store, selection, publication.reads)?;
         let source = archive.validate_bytes(&canonical)?;
         plan.validate_source(&archive, &source)?;
         let mut media = BTreeMap::new();
         ensure!(
-            plan.conversation == selection.root.record_id
+            plan.conversation == current.record_id
                 && crate::memory::catalog::document_key(archive.document)?
                     == admission.scope().key_sha256,
             "selected notebook document ownership mismatch"
@@ -256,7 +302,7 @@ impl SelectedNotebookCursor {
         records.push(plan_envelope);
         let (root, user) = append_turn(
             &ledger,
-            selection.root.revision_id,
+            current.revision_id,
             root.clone(),
             &plan,
             Role::User,
@@ -328,7 +374,7 @@ impl SelectedNotebookCursor {
         admission: &SelectedAdmission,
         store: &Store,
         mut publication: NotebookPublication<'_>,
-    ) -> Result<Option<Uuid>> {
+    ) -> Result<Option<AcquiredDraft>> {
         let reducer = self
             .results
             .last()
@@ -368,6 +414,11 @@ impl SelectedNotebookCursor {
             )
             .as_bytes(),
         );
+        let root_ref = pending::pin(&root)?;
+        let turn_ref = pending::pin(&draft)?;
+        let Record::Turn(written) = Ledger::decode(&draft)? else {
+            bail!("selected notebook draft absent");
+        };
         let publication = publication.commit(
             store,
             &self.token,
@@ -375,7 +426,12 @@ impl SelectedNotebookCursor {
             vec![root, draft],
             BTreeMap::new(),
         )?;
-        Ok((!publication.replayed).then_some(id))
+        Ok((!publication.replayed).then_some(AcquiredDraft {
+            token: publication.token,
+            root: root_ref,
+            turn: turn_ref,
+            written,
+        }))
     }
 }
 

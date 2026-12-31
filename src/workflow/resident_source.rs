@@ -4240,7 +4240,7 @@ impl ResidentSourceOwner {
         text: &str,
         draft: Option<(
             &crate::conversation::SelectedAdmission,
-            &crate::conversation::SelectedWriterAcknowledgment,
+            super::selected_resident_reader::bound::DisplayDraft<'_>,
         )>,
         end: Instant,
         start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<()>,
@@ -4277,7 +4277,7 @@ impl ResidentSourceOwner {
         start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
         draft: Option<(
             &crate::conversation::SelectedAdmission,
-            &crate::conversation::SelectedWriterAcknowledgment,
+            super::selected_resident_reader::bound::DisplayDraft<'_>,
         )>,
     ) -> Result<()> {
         use super::resident_output::{exact, format_answer_after_question, ResidentOutputText};
@@ -4604,9 +4604,9 @@ impl ResidentSourceOwner {
                         reader,
                         observation,
                         binding,
-                        draft.root.revision_id,
+                        draft.root,
                         page,
-                        draft.turn.revision_id,
+                        draft.revision,
                     )?;
                     self.editor.arm_selected(receipt.conversation, Some(armed));
                 }

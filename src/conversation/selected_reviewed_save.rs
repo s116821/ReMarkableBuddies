@@ -1749,6 +1749,7 @@ pub(crate) fn reviewed_archived_note(
     draft: &Turn,
     source: &ArchivedNormalizedSource,
     effect: Uuid,
+    notebook_correlation: Option<Uuid>,
 ) -> Result<(crate::note_export::PreparedNote, IntentRecordRef)> {
     let plan_ref = p.current_reference(
         Namespace::Conversation,
@@ -1757,6 +1758,15 @@ pub(crate) fn reviewed_archived_note(
     let Record::NotebookPlan(plan) = p.exact_reference(&plan_ref)? else {
         bail!("saved notebook plan absent");
     };
+    if notebook_correlation.is_some() {
+        ensure!(
+            plan.source_revision
+                == p.current_reference(Namespace::Source, source.id)?
+                    .object
+                    .sha256,
+            "selected notebook plan references another archive revision"
+        );
+    }
     ensure!(
         snapshot.token.scope().key_sha256 == crate::memory::catalog::document_key(source.document)?
             && matches!(p.head(Namespace::Conversation, draft.id), Some((_, Some(Record::Turn(saved)))) if saved == draft)
@@ -1770,10 +1780,10 @@ pub(crate) fn reviewed_archived_note(
     };
     let bytes = notebook::selected::read_selected_media(snapshot, &reference, reads)?;
     plan.validate_source(source, &source.validate_bytes(&bytes)?)?;
-    let correlation = match source.selection {
+    let correlation = notebook_correlation.unwrap_or_else(|| match source.selection {
         TextScope::SuppliedNotebook => crate::writer::stage(source.document, "whole-notebook-note"),
         TextScope::Page { .. } => crate::writer::stage(source.id, "reviewed-draft-note"),
-    };
+    });
     let note = writer_flow::archived_note_from_draft(draft, source, plan, correlation, effect)?;
     Ok((note, plan_ref))
 }
