@@ -421,27 +421,50 @@ fn bind_historical_target(ledger: &Ledger, conversation: Uuid, origin: &str) -> 
 }
 
 #[test]
-fn historical_association_validates_evidence_without_refreshing_operation_heads() {
+fn historical_association_validates_evidence_without_refreshing_operation_heads() -> Result<()> {
     let fixture = Fixture::new();
     let ledger = fixture.ledger();
     let turn = seeded(&ledger, "orbit".into());
     let prepared = prepare(&ledger, &turn);
-    ledger
-        .persist_request_evidence(Uuid::new_v4(), 7, &prepared)
-        .unwrap();
+    ledger.persist_request_evidence(Uuid::new_v4(), 7, &prepared)?;
     let binding = bind_historical_target(&ledger, turn.conversation, "synthetic");
+    let other = seeded(&ledger, "eclipse".into());
+    ledger.persist_request_evidence(Uuid::new_v4(), 7, &prepare(&ledger, &other))?;
+
+    let inspect = |ledger: &Ledger| {
+        ledger.inspect_page_association(
+            turn.conversation,
+            binding.observed_document,
+            binding.observed_page,
+        )
+    };
     let before = OPERATION_SNAPSHOTS.with(|count| count.get());
+    let original = inspect(&ledger)?;
     assert!(matches!(
-        ledger
-            .inspect_page_association(
-                turn.conversation,
-                binding.observed_document,
-                binding.observed_page,
-            )
-            .unwrap(),
-        HistoricalPageAssociationInspection::HistoricalCandidate(_)
+        &original,
+        HistoricalPageAssociationInspection::HistoricalCandidate(candidate)
+            if candidate.receipt() == &binding
     ));
+    drop(ledger);
+    let reopened = fixture.ledger();
+    assert_eq!(inspect(&reopened)?, original);
+
+    // Damage only the superseded root pinned by the original request, keeping its size.
+    let path = fixture
+        .0
+        .join("data/generations")
+        .join(prepared.capture.generation.to_string())
+        .join("objects")
+        .join(&prepared.root.object.sha256);
+    let mut bytes = std::fs::read(&path)?;
+    bytes[0] ^= 1;
+    std::fs::write(path, bytes)?;
+    assert_eq!(
+        inspect(&reopened).unwrap_err().to_string(),
+        "pinned bytes changed"
+    );
     assert_eq!(OPERATION_SNAPSHOTS.with(|count| count.get()), before);
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

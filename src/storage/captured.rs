@@ -59,8 +59,7 @@ impl Captured {
                         .records
                         .get(&reference.revision)
                         .is_some_and(|(_, hash)| hash == &reference.object.sha256)
-                    && inner.index.record_refs.get(&reference.object.sha256)
-                        == Some(&reference.object),
+                    && inner.index.record_ref(&reference.object.sha256) == Some(&reference.object),
                 "captured reference changed"
             );
         }
@@ -129,8 +128,7 @@ fn capture_records(inner: &Inner, selection: &HeadSelection) -> Result<Vec<(Enve
             let (e, hash) = inner.index.records.get(id).context("head absent")?;
             let object = inner
                 .index
-                .record_refs
-                .get(hash)
+                .record_ref(hash)
                 .context("original committed reference absent")?
                 .clone();
             ensure!(object.bytes <= MAX_RECORD as u64, "original record bound");
@@ -210,8 +208,7 @@ fn admitted_heads(
             .checked_add(
                 inner
                     .index
-                    .record_refs
-                    .get(hash)
+                    .record_ref(hash)
                     .context("historical object absent")?
                     .bytes,
             )
@@ -401,7 +398,7 @@ impl Store {
             "pinned record bound"
         );
         ensure!(
-            inner.index.record_refs.get(hash) == Some(&reference.object),
+            inner.index.record_ref(hash) == Some(&reference.object),
             "pinned original ref mismatch"
         );
         // Charge the bounded file read and content-hash pass before either.
@@ -467,11 +464,13 @@ impl Store {
             .records
             .get(&revision)
             .context("transaction revision absent")?;
-        let transactions = inner
+        let transactions = &inner
             .index
-            .record_transactions
+            .record_origins
             .get(hash)
-            .context("original transaction absent")?;
+            .filter(|origin| origin.revision == Some(revision))
+            .context("original transaction absent")?
+            .transactions;
         ensure!(transactions.len() == 1, "ambiguous evidence transaction");
         let manifest = inner
             .index
@@ -482,21 +481,26 @@ impl Store {
             (3..=member_limit).contains(&manifest.records.len()),
             "evidence transaction size"
         );
-        let members = manifest.records.clone();
-        let mut result = Vec::new();
-        for r in members {
+        let mut result = Vec::with_capacity(manifest.records.len());
+        for object in &manifest.records {
+            let revision = inner
+                .index
+                .record_origins
+                .get(&object.sha256)
+                .and_then(|origin| origin.revision)
+                .context("transaction member absent")?;
             let envelope = inner
                 .index
                 .records
-                .values()
-                .find(|(_, h)| h == &r.sha256)
+                .get(&revision)
+                .filter(|(_, hash)| hash == &object.sha256)
                 .map(|(e, _)| e)
                 .context("transaction member absent")?;
             let reference = RecordRef {
                 namespace: envelope.namespace,
                 record: envelope.record_id,
                 revision: envelope.revision_id,
-                object: r,
+                object: object.clone(),
             };
             result.push(self.resolve_locked(&inner, &reference, budget)?);
         }
