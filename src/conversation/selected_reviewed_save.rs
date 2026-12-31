@@ -1308,7 +1308,7 @@ fn commit<const SAVE: bool>(
         let draft = if SAVE || retain_draft || matches!(submission, Submission::DisplayedWriter(_))
         {
             let records = p.inspect(conversation)?;
-            let draft = crate::writer::latest_draft(&records, Some(root.next_sequence))
+            let mut draft = crate::writer::latest_draft(&records, Some(root.next_sequence))
                 .filter(|turn| {
                     !retain_draft
                         || turn.sources.iter().all(|source| {
@@ -1356,7 +1356,6 @@ fn commit<const SAVE: bool>(
                 );
                 followup_source = FollowupSource::Notice(question.id);
             }
-            let mut writer_failure = false;
             let mut saved_writer = None;
             if let Submission::DisplayedWriter(display) = submission {
                 let mut turns = records.iter().rev().filter_map(|record| match record {
@@ -1433,7 +1432,16 @@ fn commit<const SAVE: bool>(
                                 .map_or(FollowupSource::Conversation, FollowupSource::Question),
                             };
                         } else if let Some(source) = writer_source {
-                            writer_failure = true;
+                            // Only a failed notebook revision has a proven prior.
+                            // writer_failure_notice checked its plan, draft and
+                            // archive. Keep that exact draft for a new message.
+                            draft = draft.filter(|saved| {
+                                matches!(source, FollowupSource::NotebookNotice)
+                                    && last.id
+                                        == crate::writer::stage(last.exchange, "composer-user")
+                                    && saved.notebook
+                                    && last.correction_of == Some(saved.written.id)
+                            });
                             followup_source = source;
                         } else if let Some(source @ FollowupSource::Question(_)) = saved_source {
                             followup_source = source;
@@ -1452,11 +1460,8 @@ fn commit<const SAVE: bool>(
             }
             if let Some(saved) = saved_writer {
                 (!crate::writer::is_reviewed_save_command(text)).then_some(saved)
-            } else if writer_failure {
-                None
             } else if retain_draft {
-                // A saved Reader answer can stand above the retained Writer
-                // draft. Keep its exact source and revision for refinement.
+                // A Reader answer or revision notice can sit above the draft.
                 draft.filter(|saved| saved.request.is_some() && local(saved.written.id))
             } else {
                 draft

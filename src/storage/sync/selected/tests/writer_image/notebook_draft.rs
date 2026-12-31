@@ -16,6 +16,7 @@ use crate::{
         saved_notebook::with_fixture_paths,
         FirstAnswerFixture, SharedStockReader,
     },
+    writer::notebook::selected::AcquiredOutcome,
 };
 use serde_json::Value;
 use std::{
@@ -32,7 +33,7 @@ const INVALID: &str = "No title or body separator.";
 
 enum NotebookInput<'a> {
     Handwriting(PathBuf, &'a dyn Fn(Uuid) -> Result<()>, Value),
-    Revision(Uuid, &'a str),
+    Revision(Uuid, &'a str, &'a str),
 }
 
 struct NotebookModel<'a> {
@@ -85,10 +86,10 @@ impl LLMEngine for NotebookModel<'_> {
                     assert_eq!(input["request"], route["request"]);
                 }
             }
-            NotebookInput::Revision(archive, prior) => {
+            NotebookInput::Revision(archive, prior, request) => {
                 assert_eq!(self.images, 0);
-                assert_eq!(input["request"], UNSENT_WRITER_REVISION);
-                if call == 4 {
+                assert_eq!(input["request"], *request);
+                if matches!(call, 4 | 7) {
                     return Ok(r#"{"kind":"conversation-refinement"}"#.into());
                 }
                 assert_eq!(input["source_provenance"]["archive_id"], json!(archive));
@@ -105,7 +106,7 @@ impl LLMEngine for NotebookModel<'_> {
                     {"page":3,"status":"readable","writing":"Last example","visual_observation":""}
                 ]}).to_string())
             }
-            2 | 5 => {
+            2 | 5 | 8 => {
                 let parts = &input["chunk"]["authoritative"];
                 assert_eq!(parts[0]["text"], "First example");
                 assert_eq!(parts[1]["text"], "Last example");
@@ -114,7 +115,7 @@ impl LLMEngine for NotebookModel<'_> {
                 }
                 Ok("Both examples agree.".into())
             }
-            3 | 6 => {
+            3 | 6 | 9 => {
                 assert_eq!(
                     input["ordered_map_results"][0]["text"],
                     "Both examples agree."
@@ -396,83 +397,118 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             continue;
         }
         let head = projection.current_reference(Namespace::Conversation, draft.id)?;
+        let archived = projection.current_reference(Namespace::Source, *id)?;
         let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
-        let (policy, token) = ReaderPreferences::from_editor_binding(
-            reader.writer_store().clone(),
-            path,
-            &reader,
-            Instant::now(),
-            group_binding,
-            |_| panic!("unexpected transport"),
-        )?;
-        let SelectedBindingInspection::HistoricalCandidate(binding) =
-            reader.inspect_buddy_binding(&token, draft.conversation, document, buddy)?
-        else {
-            anyhow::bail!("missing selected notebook binding")
-        };
         let history = expected.strip_prefix(FIRST_PAGE_HEADING).unwrap();
-        let (mut visit, display) = if oversized {
-            let (saved, armed) = notice
-                .take()
-                .context("saved notebook notice did not arm input")?;
-            let (visit, revision) = SharedStockReader::check_shared_notice_return(
-                &reader,
-                &binding,
-                saved,
-                history,
-                UNSENT_WRITER_REVISION,
-            )?;
-            assert_eq!(armed, revision);
-            let display = WriterDisplay::saved_writer_notice(head.revision_id);
-            assert!(display == WriterDisplay::Notice(revision));
-            (visit, display)
-        } else {
-            let visit = SharedStockReader::check_shared_writer_return(
-                &reader,
-                &binding,
-                head.revision_id,
-                &first_save,
-                UNSENT_WRITER_REVISION,
-            )?;
-            (visit, WriterDisplay::Draft(head.revision_id))
-        };
-        let user = writer_followup(draft.conversation, draft.updated_ms, UNSENT_WRITER_REVISION);
-        let submit = |display| {
-            submit_native_after_writer(
-                &reader,
-                &policy,
-                &binding,
-                &visit,
-                user.clone(),
-                UNSENT_WRITER_REVISION,
-                display,
-            )
-        };
-        assert!(submit(WriterDisplay::Notice(Uuid::new_v4())).is_err());
-        let submitted = submit(display)?;
-        assert_eq!(submitted.draft().context("lost notebook draft")?.turn, head);
-        let cleared = digest(expected.as_bytes());
-        visit.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
-        visit.content_revision = Some(cleared.clone());
-        let opened = editor_selection(&binding, &visit)?;
-        let proof = SelectedFirstOutputTarget::for_editor_submit(
-            &binding, &opened, &cleared, &visit, &submitted,
-        )?;
         let mut transcript = history.to_owned();
-        let (revised, _, displayed) = SharedStockReader::check_notebook_refinement(
-            &reader,
-            policy,
-            *binding,
-            submitted,
-            (&proof, &opened, &mut transcript),
-            &mut model(NotebookInput::Revision(*id, markdown), SHORT),
-        )?;
-        assert_eq!(calls.get(), 7);
-        assert_eq!(displayed.draft(), Some(revised.turn.revision_id));
-        assert_eq!(
-            transcript,
-            format!("Q: {UNSENT_WRITER_REVISION}\n\nA: Summary\n\nBoth agree.\n{history}")
-        );
+        let mut failure_notice = None;
+        let (user, revised) = loop {
+            let (policy, token) = ReaderPreferences::from_editor_binding(
+                reader.writer_store().clone(),
+                path.clone(),
+                &reader,
+                Instant::now(),
+                group_binding.clone(),
+                |_| panic!("unexpected transport"),
+            )?;
+            let SelectedBindingInspection::HistoricalCandidate(binding) =
+                reader.inspect_buddy_binding(&token, draft.conversation, document, buddy)?
+            else {
+                anyhow::bail!("missing selected notebook binding")
+            };
+            let (mut visit, display, text, reply) =
+                if let Some((visit, revision)) = failure_notice.take() {
+                    (
+                        visit,
+                        WriterDisplay::Notice(revision),
+                        "Try again, keep only the conclusion.",
+                        SHORT,
+                    )
+                } else if oversized {
+                    let (saved, armed) = notice
+                        .take()
+                        .context("saved notebook notice did not arm input")?;
+                    let (visit, revision) = SharedStockReader::check_shared_notice_return(
+                        &reader,
+                        &binding,
+                        saved,
+                        history,
+                        UNSENT_WRITER_REVISION,
+                    )?;
+                    assert_eq!(armed, revision);
+                    let display = WriterDisplay::saved_writer_notice(head.revision_id);
+                    assert!(display == WriterDisplay::Notice(revision));
+                    (visit, display, UNSENT_WRITER_REVISION, INVALID)
+                } else {
+                    let visit = SharedStockReader::check_shared_writer_return(
+                        &reader,
+                        &binding,
+                        head.revision_id,
+                        &first_save,
+                        UNSENT_WRITER_REVISION,
+                    )?;
+                    (
+                        visit,
+                        WriterDisplay::Draft(head.revision_id),
+                        UNSENT_WRITER_REVISION,
+                        SHORT,
+                    )
+                };
+            let user = writer_followup(draft.conversation, draft.updated_ms, text);
+            let submit = |display| {
+                submit_native_after_writer(
+                    &reader,
+                    &policy,
+                    &binding,
+                    &visit,
+                    user.clone(),
+                    text,
+                    display,
+                )
+            };
+            assert!(submit(WriterDisplay::Notice(Uuid::new_v4())).is_err());
+            let submitted = submit(display)?;
+            let retained = submitted.draft().context("lost notebook draft")?;
+            assert_eq!(retained.turn, head);
+            assert_eq!(retained.source, archived);
+            let cleared = digest(format!("{FIRST_PAGE_HEADING}{transcript}").as_bytes());
+            visit.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+            visit.content_revision = Some(cleared.clone());
+            let opened = editor_selection(&binding, &visit)?;
+            let proof = SelectedFirstOutputTarget::for_editor_submit(
+                &binding, &opened, &cleared, &visit, &submitted,
+            )?;
+            let previous = transcript.clone();
+            let (result, armed) = SharedStockReader::check_notebook_refinement(
+                &reader,
+                policy,
+                *binding,
+                submitted,
+                (&proof, &opened, &mut transcript),
+                &mut model(NotebookInput::Revision(*id, markdown, text), reply),
+            )?;
+            match result {
+                AcquiredOutcome::Failed(stage) => {
+                    assert_eq!(reply, INVALID);
+                    assert_eq!(calls.get(), 7);
+                    let message = crate::conversation_feedback::draft_failure_message();
+                    assert_eq!(transcript, format!("Q: {text}\n\nA: {message}\n{history}"));
+                    failure_notice = Some((
+                        armed.context("failed revision did not arm input")?,
+                        stage.revision,
+                    ));
+                }
+                AcquiredOutcome::Draft(revised) => {
+                    assert_eq!(reply, SHORT);
+                    assert_eq!(
+                        transcript,
+                        format!("Q: {text}\n\nA: Summary\n\nBoth agree.\n{previous}")
+                    );
+                    break (user, revised);
+                }
+            }
+        };
+        assert_eq!(calls.get(), if oversized { 10 } else { 7 });
 
         let current = reader
             .writer_store()
@@ -482,10 +518,16 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         let projection = SelectedDomainProjection::from_snapshot(&current)?;
         let records = projection.inspect(draft.conversation)?;
         let after = notebook_turns(&records);
-        let [original, prior, revision, answer] = after.as_slice() else {
+        let [original, prior, failed @ .., revision, answer] = after.as_slice() else {
             anyhow::bail!("expected one new notebook exchange")
         };
         assert_eq!((original, prior), (request, draft));
+        assert_eq!(failed.len(), usize::from(oversized));
+        if let [attempt] = failed {
+            assert_eq!(attempt.text.as_deref(), Some(UNSENT_WRITER_REVISION));
+            assert_eq!(attempt.correction_of, Some(draft.id));
+            assert_ne!(attempt.exchange, user.exchange);
+        }
         assert_eq!(revision.id, user.id);
         assert_eq!(revision.mode, Mode::Writer);
         assert_eq!(revision.text, user.text);

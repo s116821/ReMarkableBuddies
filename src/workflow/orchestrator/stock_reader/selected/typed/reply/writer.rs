@@ -284,9 +284,8 @@ impl SharedStockReader {
         ),
         model: &mut impl LLMEngine,
     ) -> Result<(
-        crate::conversation::notebook::selected::AcquiredDraft,
-        String,
-        crate::conversation::selected_reviewed_save::WriterDisplay,
+        crate::writer::notebook::selected::AcquiredOutcome,
+        Option<crate::conversation::SourceObservation>,
     )> {
         use crate::writer::notebook::selected::{run_submitted, AcquiredOutcome};
         let (scope, request, token) =
@@ -314,21 +313,31 @@ impl SharedStockReader {
                 &mut || Ok(()),
             )
         };
-        let AcquiredOutcome::Draft(draft) = run(&token)? else {
-            anyhow::bail!("Expected a freshly refined notebook draft");
+        let outcome = run(&token)?;
+        let notice = match &outcome {
+            AcquiredOutcome::Draft(draft) => {
+                let (_, _, display) = scope.check_writer_output(
+                    opened,
+                    history,
+                    (
+                        &draft.token,
+                        draft.root.revision_id,
+                        page::WriterOutput::Notebook(draft),
+                    ),
+                    &token,
+                )?;
+                assert_eq!(display.draft(), Some(draft.turn.revision_id));
+                None
+            }
+            AcquiredOutcome::Failed(stage) => Some(scope.check_saved_notice(
+                &stage.token,
+                stage.revision,
+                crate::conversation_feedback::draft_failure_message(),
+                history,
+            )?),
         };
-        let (_, saved_revision, display) = scope.check_writer_output(
-            opened,
-            history,
-            (
-                &draft.token,
-                draft.root.revision_id,
-                page::WriterOutput::Notebook(&draft),
-            ),
-            &token,
-        )?;
         assert!(run(&token).is_err());
-        Ok((*draft, saved_revision, display))
+        Ok((outcome, notice))
     }
 
     pub(crate) fn check_disabled_reader_notice(
@@ -337,16 +346,23 @@ impl SharedStockReader {
         request: &SelectedReaderRequest,
         model: &mut impl LLMEngine,
     ) -> Result<()> {
-        use crate::{
-            conversation::selected_reviewed_save::WriterDisplay,
-            workflow::orchestrator::stock_reader::staged_question_scene,
-        };
         let route = self.route(token, request, model, true, &mut || Ok(()), &mut || Ok(()))?;
         let Route::Notice(message) = route else {
             anyhow::bail!("Disabled Reader request did not produce a notice");
         };
         assert_eq!(message, "Reader is turned off.");
-        let revision = self.user_revision();
+        self.check_saved_notice(token, self.user_revision(), message, &mut String::new())?;
+        Ok(())
+    }
+
+    fn check_saved_notice(
+        &self,
+        token: &SelectionToken,
+        revision: Uuid,
+        message: &str,
+        history: &mut String,
+    ) -> Result<crate::conversation::SourceObservation> {
+        use crate::workflow::orchestrator::stock_reader::staged_question_scene;
         let question = self.user().text.as_deref().context("Missing question")?;
         let saved = displayed(page::save_notice(
             self,
@@ -354,7 +370,7 @@ impl SharedStockReader {
             (revision, message),
             |tail| {
                 let page = staged_question_scene(&format!(
-                    "{}\n\n{}{tail}",
+                    "{}\n\n{}{tail}{history}",
                     crate::conversation_layout::CONVERSATION_TITLE,
                     crate::workflow::resident_output::format_question(question),
                 ));
@@ -365,12 +381,10 @@ impl SharedStockReader {
         ));
         assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
         let armed = saved.next.context("Notice did not arm another edit")?;
-        assert_eq!(
-            armed.history_boundary()?.1,
-            format_exchange(question, message)
-        );
-        assert!(matches!(armed.writer_display, Some(WriterDisplay::Notice(id)) if id == revision));
-        Ok(())
+        history.insert_str(0, &format_exchange(question, message));
+        assert_eq!(armed.history_boundary()?.1, *history);
+        assert_eq!(armed.saved_notice_revision(), Some(revision));
+        Ok(armed.observation().clone())
     }
 
     pub(crate) fn check_typed_note(
