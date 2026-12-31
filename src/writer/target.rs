@@ -288,12 +288,12 @@ pub(super) fn receive<E: LLMEngine + ?Sized>(
                         .is_none()),
             "target Writer already started; reconcile original operation"
         );
-        let mut progress = || -> Result<()> {
+        let mut check_work = || -> Result<()> {
             ensure!(
                 !canceled() && Instant::now() < limits.work,
                 "target Writer expired"
             );
-            frame.check(ledger)
+            Ok(())
         };
         let masked = if let Some(prepared) = installed_region {
             ensure!(
@@ -305,7 +305,18 @@ pub(super) fn receive<E: LLMEngine + ?Sized>(
             );
             prepared.masked.clone()
         } else {
-            geometry.mask_png(frame.original(), frame.source().dimensions, &mut progress)?
+            // The rasterizer only reads immutable bytes. Check the source on
+            // both sides, without reopening policy files every 4096 pixels.
+            check_work()?;
+            frame.check(ledger)?;
+            let png =
+                geometry.mask_png(frame.original(), frame.source().dimensions, &mut check_work)?;
+            frame.check(ledger)?;
+            png
+        };
+        let mut progress = || -> Result<()> {
+            check_work()?;
+            frame.check(ledger)
         };
         let derived = crate::storage::Media {
             sha256: digest(&masked),

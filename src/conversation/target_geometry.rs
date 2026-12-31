@@ -137,6 +137,8 @@ impl Geometry {
         );
         Ok(())
     }
+    // Keep the original pixel test as an independent reference for the row renderer.
+    #[cfg(test)]
     fn includes(&self, x: u32, y: u32, width: u32, height: u32) -> Result<bool> {
         let p = [
             i128::from(2 * u64::from(x) + 1) * i128::from(SCALE),
@@ -168,6 +170,59 @@ impl Geometry {
             }
         }
         Ok(false)
+    }
+
+    /// Fill the union on one row of a validated frame. Intersect edges with the
+    /// row's pixel centers once, instead of walking every edge at every pixel.
+    fn fill_row(&self, y: u32, height: u32, row: &mut [bool], crossings: &mut Vec<(usize, usize)>) {
+        let q = i128::from(SCALE);
+        let py = (2 * i128::from(y) + 1) * q;
+        let width = row.len() as i128;
+        let scale = |[x, y]: Point| {
+            (
+                2 * i128::from(x) * width,
+                2 * i128::from(y) * i128::from(height),
+            )
+        };
+        // For x = n/d, return the first center >= x and the first > x.
+        // A center exactly on the edge belongs to the mask. Coordinates are
+        // nonnegative and bounded by 2 * SCALE * MAX_PIXELS, so even products
+        // of two scaled coordinates fit in i128.
+        let columns = |n: i128, d: i128| {
+            let shifted = n + q * d;
+            let step = 2 * q * d;
+            (((shifted - 1) / step) as usize, (shifted / step) as usize)
+        };
+        row.fill(false);
+        for polygon in &self.components {
+            crossings.clear();
+            let mut previous = scale(polygon[polygon.len() - 1]);
+            for &vertex in polygon {
+                let next = scale(vertex);
+                let ((ax, ay), (bx, by)) = if previous.1 <= next.1 {
+                    (previous, next)
+                } else {
+                    (next, previous)
+                };
+                previous = next;
+                if py < ay || py > by {
+                    continue;
+                }
+                if py == by {
+                    // The half-open crossing rule skips the bottom endpoint
+                    // and horizontal edges. Include their boundaries explicitly.
+                    let left = if ay == by { ax.min(bx) } else { bx };
+                    let right = if ay == by { ax.max(bx) } else { bx };
+                    row[columns(left, 1).0..columns(right, 1).1].fill(true);
+                } else {
+                    crossings.push(columns(ax * (by - py) + bx * (py - ay), by - ay));
+                }
+            }
+            crossings.sort_unstable();
+            for pair in crossings.chunks_exact(2) {
+                row[pair[0].0..pair[1].1].fill(true);
+            }
+        }
     }
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn overlaps(&self, other: &Self) -> Result<bool> {
@@ -271,13 +326,19 @@ impl Geometry {
         // One bit per pixel, in row-major order. White selected pixels must
         // count toward coverage even though the rendered PNG is also white.
         let mut coverage = record_coverage.then(|| vec![0u8; pixels.div_ceil(8)]);
-        for (offset, pixel) in source.pixels().enumerate() {
-            if offset % 4096 == 0 {
-                progress()?;
-            }
-            let x = u32::try_from(offset % width as usize)?;
-            let y = u32::try_from(offset / width as usize)?;
-            if self.includes(x, y, width, height)? {
+        let mut row = vec![false; width as usize];
+        let mut crossings = Vec::new();
+        for (y, pixels) in source.rows().enumerate() {
+            self.fill_row(y as u32, height, &mut row, &mut crossings);
+            for (x, pixel) in pixels.enumerate() {
+                let offset = y * row.len() + x;
+                if offset % 4096 == 0 {
+                    progress()?;
+                }
+                if !row[x] {
+                    rgb.extend_from_slice(&[255, 255, 255]);
+                    continue;
+                }
                 if let Some(bits) = &mut coverage {
                     bits[offset / 8] |= 1 << (offset % 8);
                 }
@@ -287,8 +348,6 @@ impl Geometry {
                         ((u32::from(*channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8,
                     );
                 }
-            } else {
-                rgb.extend_from_slice(&[255, 255, 255]);
             }
         }
         progress()?;
@@ -357,6 +416,42 @@ mod tests {
         ]);
         let union = union.canonicalize().unwrap();
         assert!(union.includes(1, 0, 2, 2).unwrap());
+
+        // An inward notch, a flat edge through pixel centers, and a second
+        // component overlapping the first. Also exercise subpixel crossings.
+        let mut notched = Geometry {
+            components: vec![vec![
+                [0, 0],
+                [SCALE, 0],
+                [SCALE, 750_000],
+                [750_000, 750_000],
+                [500_000, 250_000],
+                [250_000, 750_000],
+                [0, 750_000],
+            ]],
+        };
+        let single = notched.clone();
+        notched.components.push(vec![
+            [125_000, 125_000],
+            [875_001, 625_000],
+            [375_000, 875_000],
+        ]);
+        let mut crossings = Vec::new();
+        for shape in [g, union, single, notched.canonicalize().unwrap()] {
+            for (width, height) in [(1, 1), (1, 8), (8, 1), (8, 8), (10, 10), (37, 41)] {
+                let mut row = vec![false; width as usize];
+                for y in 0..height {
+                    shape.fill_row(y, height, &mut row, &mut crossings);
+                    for x in 0..width {
+                        assert_eq!(
+                            row[x as usize],
+                            shape.includes(x, y, width, height).unwrap(),
+                            "{shape:?} at ({x},{y}) in {width}x{height}"
+                        );
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn coverage_distinguishes_white_pixels_and_ignores_subpixel_vertices() -> Result<()> {
