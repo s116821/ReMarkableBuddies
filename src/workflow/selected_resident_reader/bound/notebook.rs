@@ -105,6 +105,7 @@ impl Request {
                     (
                         &self.request,
                         "I couldn't read the entire notebook. No note was made.",
+                        None,
                     ),
                 ) {
                     log::debug!("Cannot show notebook notice: {failure:#}");
@@ -178,17 +179,21 @@ impl Request {
             &mut progress,
         )? {
             selected::AcquiredOutcome::Draft(draft) => *draft,
-            selected::AcquiredOutcome::Failed(token) => {
+            selected::AcquiredOutcome::Failed(stage) => {
                 return show_writer_failure(
                     workflow,
                     policy,
                     reader,
                     page,
-                    token,
+                    stage.token,
                     operation,
                     (
                         &self.request,
                         crate::conversation_feedback::draft_failure_message(),
+                        Some(WriterBoundary {
+                            root: stage.root,
+                            display: WriterDisplay::Notice(stage.revision),
+                        }),
                     ),
                 );
             }

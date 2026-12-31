@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     conversation::{
-        notebook::{NotebookFailure, NotebookStageKind, NotebookStageOutcome},
+        notebook::{NotebookFailure, NotebookStage, NotebookStageKind, NotebookStageOutcome},
         Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
     },
     workflow::{
@@ -159,10 +159,10 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
             store.clone(),
-            path,
+            path.clone(),
             &reader,
             Instant::now(),
-            group_binding,
+            group_binding.clone(),
             |_| panic!("unexpected transport"),
         )?;
         if export {
@@ -174,10 +174,11 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
         }
         let writes = Rc::new(RefCell::new(Vec::new()));
         let saved = Rc::new(RefCell::new(Vec::new()));
+        let notice = Rc::new(RefCell::new(None));
         let output = FirstAnswerFixture {
             writes: writes.clone(),
             saved: Some(saved.clone()),
-            notice: None,
+            notice: failure.map(|_| notice.clone()),
             early_draft: None,
             depart_during_question: false,
             progress_events: None,
@@ -288,12 +289,28 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
                 NotebookStageKind::Map => (NotebookFailure::Provider, None),
                 NotebookStageKind::Reduce => (NotebookFailure::InvalidOutput, Some(INVALID)),
             };
-            assert!(records
-                .iter()
-                .any(|record| matches!(record, Record::NotebookStage(stage)
-                if stage.operation == request.exchange && stage.kind == kind
-                    && stage.outcome == Some(NotebookStageOutcome::Failed)
-                    && stage.failure == Some(reason) && stage.output.as_deref() == output)));
+            let id = NotebookStage::identity(request.exchange, kind, 0);
+            let Some((head, Some(Record::NotebookStage(stage)))) =
+                projection.head(Namespace::Conversation, id)
+            else {
+                anyhow::bail!("missing failed notebook stage")
+            };
+            assert_eq!(stage.outcome, Some(NotebookStageOutcome::Failed));
+            assert_eq!(stage.failure, Some(reason));
+            assert_eq!(stage.output.as_deref(), output);
+            let armed = notice
+                .take()
+                .context("notebook failure did not arm input")?;
+            let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
+            check_shared_writer_failure_return(
+                &reader,
+                path,
+                group_binding,
+                &binding.receipt,
+                (head.revision_id, None),
+                &armed,
+                &expected,
+            )?;
             continue;
         }
         let [_, draft] = turns.as_slice() else {

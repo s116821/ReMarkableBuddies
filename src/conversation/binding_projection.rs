@@ -228,22 +228,34 @@ impl SelectedAdmission {
                     let previous = turns.next();
                     let typed = super::selected_reviewed_save::typed_reader_notice(last, previous);
                     last.sequence.checked_add(1) == Some(root.next_sequence)
-                        && projection
-                            .head(Namespace::Conversation, last.id)
-                            .is_some_and(|(head, _)| {
-                                head.actor_id == store.actor_id && head.revision_id == revision
-                            })
-                        && (typed
-                            || super::selected_reviewed_save::saved_answer_source(
-                                &projection,
-                                receipt,
-                                store.actor_id,
-                                last,
-                                previous,
-                            )
-                            .is_some()
-                            || Ledger::handwritten_notice_before(&records, root.next_sequence)
-                                .is_some_and(|(_, notice, _)| notice.id == last.id))
+                        && (super::selected_reviewed_save::writer_failure_notice(
+                            &projection,
+                            &records,
+                            receipt,
+                            store.actor_id,
+                            last,
+                            Some(revision),
+                        )
+                        .is_some()
+                            || (projection
+                                .head(Namespace::Conversation, last.id)
+                                .is_some_and(|(head, _)| {
+                                    head.actor_id == store.actor_id && head.revision_id == revision
+                                })
+                                && (typed
+                                    || super::selected_reviewed_save::saved_answer_source(
+                                        &projection,
+                                        receipt,
+                                        store.actor_id,
+                                        last,
+                                        previous,
+                                    )
+                                    .is_some()
+                                    || Ledger::handwritten_notice_before(
+                                        &records,
+                                        root.next_sequence,
+                                    )
+                                    .is_some_and(|(_, notice, _)| notice.id == last.id))))
                 }
                 None => matches_latest_native_answer(&projection, root, live, store.actor_id)?,
             };

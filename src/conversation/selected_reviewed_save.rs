@@ -51,6 +51,7 @@ pub(super) enum FollowupSource {
     Conversation,
     Notice(Uuid),
     Question(Uuid),
+    NotebookNotice,
 }
 
 pub(crate) struct SelectedSubmission<const SAVE: bool> {
@@ -346,35 +347,60 @@ impl SelectedSubmission<false> {
         binding: &BindingReceipt,
     ) -> Result<(ContextView, receiving::RequestSource)> {
         let (target, source_turn) = match self.followup_source {
-            FollowupSource::Conversation => (self.native_followup_target(projection)?, None),
+            FollowupSource::Conversation | FollowupSource::NotebookNotice => {
+                (self.native_followup_target(projection)?, None)
+            }
             FollowupSource::Notice(id) => (None, Some(id)),
             FollowupSource::Question(id) => (self.native_followup_target(projection)?, Some(id)),
         };
         let preferred_capture = target
             .as_ref()
             .map(|(_, view)| view.target.source.record.record);
-        // A failed or canceled first question still started a typed chat.
-        // Its outcome does not attach the containing notebook to a new request.
-        let started_with_typed_question = records.iter().any(|record| {
-            matches!(record, Record::Turn(first)
-                if first.sequence == 0
-                    && first.conversation == self.user.conversation
-                    && first.role == Role::User
-                    && first.mode == Mode::Reader
-                    && matches!(first.outcome, Outcome::Interpreted | Outcome::Failed | Outcome::Canceled)
+        // A typed first question and a failed notebook request can start a
+        // chat without a page image. Later messages keep that scope.
+        let chat_only = matches!(self.followup_source, FollowupSource::NotebookNotice)
+            || records.iter().any(|record| {
+                let Record::Turn(first) = record else {
+                    return false;
+                };
+                if first.sequence != 0
+                    || first.conversation != self.user.conversation
+                    || first.role != Role::User
+                {
+                    return false;
+                }
+                let Some((head, _)) = projection.head(Namespace::Conversation, self.user.id) else {
+                    return false;
+                };
+                if first.mode == Mode::Writer {
+                    return writer_failure_notice(
+                        projection,
+                        records,
+                        binding,
+                        head.actor_id,
+                        first,
+                        None,
+                    )
+                    .is_some();
+                }
+                first.mode == Mode::Reader
+                    && matches!(
+                        first.outcome,
+                        Outcome::Interpreted | Outcome::Failed | Outcome::Canceled
+                    )
                     && first.sources.is_empty()
                     && first.id == crate::writer::stage(first.exchange, "composer-user")
-                    && projection.head(Namespace::Conversation, first.id)
-                        .zip(projection.head(Namespace::Conversation, self.user.id))
-                        .is_some_and(|((first, _), (current, _))| first.actor_id == current.actor_id))
-        });
+                    && projection
+                        .head(Namespace::Conversation, first.id)
+                        .is_some_and(|(first, _)| first.actor_id == head.actor_id)
+            });
         let (mut source, association) = Ledger::selected_native_followup_page(
             records,
             &self.user,
             binding,
             preferred_capture,
             source_turn,
-            started_with_typed_question,
+            chat_only,
         )?;
         if let Some((used, view)) = target {
             if matches!(&view.source, Record::ResidentCapture(capture)
@@ -1322,6 +1348,7 @@ fn commit<const SAVE: bool>(
                 );
                 followup_source = FollowupSource::Notice(question.id);
             }
+            let mut writer_failure = false;
             if let Submission::DisplayedWriter(display) = submission {
                 let mut turns = records.iter().rev().filter_map(|record| match record {
                     Record::Turn(turn) => Some(turn),
@@ -1335,33 +1362,56 @@ fn commit<const SAVE: bool>(
                 match display {
                     WriterDisplay::Notice(revision) => {
                         let previous = turns.next();
-                        let saved_source =
-                            saved_answer_source(&p, receipt, store.actor_id, last, previous);
-                        let selection_notice =
-                            handwritten_notice.is_some_and(|(_, notice, _)| notice.id == last.id);
                         ensure!(
                             !SAVE
                                 && matches!(
                                     observation.evidence_procedure.as_str(),
                                     INSTALLED_SAVED_DRAFT | REOPENED_READER_DRAFT
+                                ),
+                            "Notice requires a confirmed input boundary"
+                        );
+                        let writer_source = writer_failure_notice(
+                            &p,
+                            &records,
+                            receipt,
+                            store.actor_id,
+                            last,
+                            Some(revision),
+                        );
+                        let saved_source =
+                            saved_answer_source(&p, receipt, store.actor_id, last, previous);
+                        if writer_source.is_none() {
+                            let selection_notice = handwritten_notice
+                                .is_some_and(|(_, notice, _)| notice.id == last.id);
+                            let composer = last.role == Role::User
+                                && last.id == crate::writer::stage(last.exchange, "composer-user")
+                                && last.outcome == Outcome::Interpreted;
+                            let typed_writer = last.mode == Mode::Writer
+                                && p.head(
+                                    Namespace::Conversation,
+                                    crate::writer::stage(last.exchange, "user"),
                                 )
-                                && p.current_reference(Namespace::Conversation, last.id)?
+                                .is_none();
+                            let failed = last.role == Role::Assistant
+                                && last.outcome == Outcome::Failed
+                                && (selection_notice || typed_writer);
+                            ensure!(
+                                p.current_reference(Namespace::Conversation, last.id)?
                                     .revision_id
                                     == revision
-                                && ((last.role == Role::User
-                                    && last.id
-                                        == crate::writer::stage(last.exchange, "composer-user")
-                                    && last.outcome == Outcome::Interpreted)
-                                    || typed_reader_notice(last, previous)
-                                    || (last.role == Role::Assistant
-                                        && last.outcome == Outcome::Failed
-                                        && (last.mode == Mode::Writer || selection_notice))
-                                    || saved_source.is_some()),
-                            "Notice does not match its original turn"
-                        );
+                                    && (composer
+                                        || typed_reader_notice(last, previous)
+                                        || failed
+                                        || saved_source.is_some()),
+                                "Notice does not match its original turn"
+                            );
+                        }
                         // Typed replies inherit the existing source, including
                         // a capture that needed a typed clarification.
-                        if let Some(source @ FollowupSource::Question(_)) = saved_source {
+                        if let Some(source) = writer_source {
+                            writer_failure = true;
+                            followup_source = source;
+                        } else if let Some(source @ FollowupSource::Question(_)) = saved_source {
                             followup_source = source;
                         }
                     }
@@ -1376,7 +1426,9 @@ fn commit<const SAVE: bool>(
                     WriterDisplay::Blank => bail!("Expected a displayed Writer turn"),
                 }
             }
-            if retain_draft {
+            if writer_failure {
+                None
+            } else if retain_draft {
                 // A saved Reader answer can stand above the retained Writer
                 // draft. Keep its exact source and revision for refinement.
                 draft.filter(|saved| {
@@ -1592,6 +1644,119 @@ pub(super) fn saved_answer_source(
                     && capture.before.document == binding.source.document
                     && capture.before.page == binding.source.page)
     .then_some(FollowupSource::Question(question.id))
+}
+
+/// A failed handwritten Writer request can delimit a Reader composer, but
+/// cannot supply a reviewed draft or confer authority to repeat the request.
+pub(super) fn writer_failure_notice(
+    projection: &SelectedDomainProjection,
+    records: &[Record],
+    binding: &BindingReceipt,
+    actor: Uuid,
+    latest: &Turn,
+    revision: Option<Uuid>,
+) -> Option<FollowupSource> {
+    use notebook::{NotebookFailure, NotebookPlan, NotebookStageOutcome};
+
+    if latest.conversation != binding.conversation || latest.mode != Mode::Writer {
+        return None;
+    }
+    let current = |id| {
+        projection
+            .head(Namespace::Conversation, id)
+            .is_some_and(|(head, _)| {
+                head.actor_id == actor
+                    && revision.is_none_or(|revision| head.revision_id == revision)
+            })
+    };
+    // The normalization turn can sit between the request and failed draft.
+    let (head, Some(Record::Turn(user))) = projection.head(
+        Namespace::Conversation,
+        crate::writer::stage(latest.exchange, "user"),
+    )?
+    else {
+        return None;
+    };
+    if head.actor_id != actor
+        || user.role != Role::User
+        || user.mode != Mode::Writer
+        || user.outcome != Outcome::Interpreted
+        || user.exchange != latest.exchange
+        || user.conversation != binding.conversation
+        || user.text.as_deref().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+
+    if latest.role == Role::Assistant {
+        if latest.outcome != Outcome::Failed
+            || latest.text.is_some()
+            || latest.completion.is_some()
+            || user.sequence >= latest.sequence
+            || latest.id != crate::writer::stage(latest.exchange, "draft")
+            || !current(latest.id)
+        {
+            return None;
+        }
+        let mut captures = user.sources.iter().filter(|id| {
+            matches!(projection.head(Namespace::Source, **id),
+                Some((head, Some(Record::ResidentCapture(capture))))
+                    if head.actor_id == actor && capture.turn == user.id
+                        && capture.conversation == user.conversation
+                        && capture.before.document == binding.source.document
+                        && capture.before.page == binding.source.page)
+        });
+        captures.next()?;
+        return captures
+            .next()
+            .is_none()
+            .then_some(FollowupSource::Question(user.id));
+    }
+
+    // The selected projection already checked the stage → plan → archive
+    // revisions. Only a failure of this local request can back the notice.
+    let [archive_id] = user.sources.as_slice() else {
+        return None;
+    };
+    if latest.id != user.id
+        || !matches!(projection.head(Namespace::Source, *archive_id),
+        Some((archive_head, Some(Record::ArchivedNormalizedSource(archive))))
+            if archive_head.actor_id == actor && archive.turn == user.id
+                && archive.document == binding.source.document
+                && archive.selection == TextScope::SuppliedNotebook)
+    {
+        return None;
+    }
+    let plan_id = NotebookPlan::identity(user.exchange);
+    if !matches!(projection.head(Namespace::Conversation, plan_id),
+        Some((plan_head, Some(Record::NotebookPlan(plan))))
+            if plan_head.actor_id == actor && plan.archive_id == *archive_id
+                && plan.operation == user.exchange && plan.prior.is_none()
+                && user.text.as_deref() == Some(plan.request.as_str()))
+    {
+        return None;
+    }
+    let mut terminal = records.iter().filter_map(|record| match record {
+        Record::NotebookStage(stage)
+            if stage.operation == user.exchange
+                && stage.outcome != Some(NotebookStageOutcome::Generated) =>
+        {
+            Some(stage)
+        }
+        _ => None,
+    });
+    let stage = terminal.next()?;
+    (terminal.next().is_none()
+        && stage.plan_id == plan_id
+        && stage.archive_id == *archive_id
+        && stage.outcome == Some(NotebookStageOutcome::Failed)
+        && stage.invoked == Some(true)
+        && matches!(
+            stage.failure,
+            Some(NotebookFailure::Provider | NotebookFailure::InvalidOutput)
+        )
+        && current(stage.id))
+    .then_some(FollowupSource::NotebookNotice)
 }
 
 pub(super) fn typed_reader_notice(turn: &Turn, previous: Option<&Turn>) -> bool {

@@ -12,7 +12,8 @@ use super::super::{
 use super::*;
 use crate::{
     conversation::{
-        selected_reader_prepare::ResidentPreparedAcknowledgment, target::Candidate, AttemptReason,
+        selected_reader_prepare::ResidentPreparedAcknowledgment,
+        selected_reviewed_save::WriterDisplay, target::Candidate, AttemptReason,
         ResidentSourceCapture, SelectedBindingCandidate,
     },
     handwriting::ConfirmedContext,
@@ -1009,6 +1010,10 @@ impl Opened {
                 (
                     &request,
                     crate::conversation_feedback::draft_failure_message(),
+                    Some(WriterBoundary {
+                        root: acknowledgment.root.revision_id,
+                        display: WriterDisplay::Notice(acknowledgment.turn.revision_id),
+                    }),
                 ),
             );
         }
@@ -1057,10 +1062,15 @@ impl Opened {
     }
 }
 
-pub(in crate::workflow) struct DisplayDraft<'a> {
+struct DisplayDraft<'a> {
     written: &'a crate::conversation::Turn,
+    root: Uuid,
+    revision: Uuid,
+}
+
+pub(in crate::workflow) struct WriterBoundary {
     pub root: Uuid,
-    pub revision: Uuid,
+    pub display: WriterDisplay,
 }
 
 fn show_writer_failure(
@@ -1070,7 +1080,7 @@ fn show_writer_failure(
     page: FirstAnswerPage,
     token: SelectionToken,
     exchange: Uuid,
-    (request, message): (&str, &str),
+    (request, message, boundary): (&str, &str, Option<WriterBoundary>),
 ) -> Result<()> {
     workflow.check_request_progress()?;
     let full = crate::workflow::resident_output::format_exchange(request, message);
@@ -1086,7 +1096,7 @@ fn show_writer_failure(
         page,
         token,
         exchange,
-        (&notice, None),
+        (&notice, boundary),
     )
 }
 
@@ -1110,7 +1120,13 @@ fn present_writer(
     let full = format_exchange(request, draft);
     let exchange = published.written.exchange;
     let output = if writer_text_fits(&page, &full)? {
-        (full.as_str(), Some(published))
+        (
+            full.as_str(),
+            Some(WriterBoundary {
+                root: published.root,
+                display: WriterDisplay::Draft(published.revision),
+            }),
+        )
     } else {
         (fallback.as_str(), None)
     };
@@ -1152,7 +1168,7 @@ fn render_writer(
     page: FirstAnswerPage,
     token: SelectionToken,
     exchange: Uuid,
-    (text, draft): (&str, Option<DisplayDraft<'_>>),
+    (text, boundary): (&str, Option<WriterBoundary>),
 ) -> Result<()> {
     let owner = workflow
         .resident_source
@@ -1185,7 +1201,7 @@ fn render_writer(
         health,
         page,
         text,
-        draft.map(|published| (reader, published)),
+        boundary.map(|published| (reader, published)),
         policy.deadline(),
         &mut |target| {
             ensure!(

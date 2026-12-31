@@ -4238,9 +4238,9 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         mut page: super::selected_resident_reader::bound::FirstAnswerPage,
         text: &str,
-        draft: Option<(
+        writer: Option<(
             &crate::conversation::SelectedAdmission,
-            super::selected_resident_reader::bound::DisplayDraft<'_>,
+            super::selected_resident_reader::bound::WriterBoundary,
         )>,
         end: Instant,
         start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<()>,
@@ -4251,7 +4251,7 @@ impl ResidentSourceOwner {
             super::resident_output::ResidentOutputText::WriterSourceDraft(text),
             end,
             &mut |target| start(target).map(|()| None),
-            draft,
+            writer,
         )
     }
 
@@ -4275,9 +4275,9 @@ impl ResidentSourceOwner {
         text: super::resident_output::ResidentOutputText<'_>,
         end: Instant,
         start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
-        draft: Option<(
+        writer: Option<(
             &crate::conversation::SelectedAdmission,
-            super::selected_resident_reader::bound::DisplayDraft<'_>,
+            super::selected_resident_reader::bound::WriterBoundary,
         )>,
     ) -> Result<()> {
         use super::resident_output::{exact, format_answer_after_question, ResidentOutputText};
@@ -4567,9 +4567,9 @@ impl ResidentSourceOwner {
                 "Writer draft acquired Reader delivery authority"
             );
             let mut progress = || admitted_progress(end, || self.progress(health));
-            // A later handwritten request needs the verified draft boundary
+            // A later handwritten request needs the verified input boundary
             // even without a typing shortcut. arm_selected checks it separately.
-            let saved = if draft.is_some() {
+            let saved = if writer.is_some() {
                 output
                     .watch
                     .confirm_writer_draft(&expected, end, &mut progress)?
@@ -4582,7 +4582,7 @@ impl ResidentSourceOwner {
             let observed = self.output_observe(health, end)?;
             self.foreground_interrupted |= observed != target;
             exact(&observed, &target)?;
-            if let (Some((reader, draft)), Some(save)) = (draft, saved) {
+            if let (Some((reader, result)), Some(save)) = (writer, saved) {
                 let observation = save.observation;
                 ensure!(
                     observation.document == receipt.observed_document
@@ -4597,13 +4597,13 @@ impl ResidentSourceOwner {
                     "Writer save differs from its render visit"
                 );
                 if let Some(page) = save.baseline {
-                    let armed = StockTypedBaseline::remember_shared_writer(
+                    let armed = StockTypedBaseline::remember_shared_writer_result(
                         reader,
                         observation,
                         binding,
-                        draft.root,
+                        result.root,
                         page,
-                        draft.revision,
+                        result.display,
                     )?;
                     self.editor.arm_selected(receipt.conversation, Some(armed));
                 }
@@ -7235,6 +7235,18 @@ pub(crate) mod tests {
             Err(error) => Err(error),
         };
         let finish = finish_selected_request(&mut workflow);
+        if writer_draft_only && result.is_ok() && finish.is_ok() {
+            if let Some(out) = notice {
+                out.replace(
+                    workflow
+                        .resident_source
+                        .as_ref()
+                        .unwrap()
+                        .editor
+                        .notice_fixture(),
+                );
+            }
+        }
         if (result.is_ok() || notice.is_some()) && finish.is_ok() && !writer_draft_only {
             if let Some(fixture) = first_answer.as_ref().filter(|fixture| {
                 let writes = fixture.writes.borrow();
