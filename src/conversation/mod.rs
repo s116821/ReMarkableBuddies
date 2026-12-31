@@ -2683,29 +2683,50 @@ impl Ledger {
         retained: bool,
         snapshot: &[Envelope],
     ) -> Result<Vec<Record>> {
-        let identity = conversation.to_string();
-        // Index all heads, including tombstones and heads that no longer name
-        // this conversation. Either can conflict with a visible record.
-        let mut unique_heads = BTreeMap::new();
-        for envelope in snapshot {
-            unique_heads
+        ConversationSnapshot::new(snapshot.iter()).inspect(conversation, retained)
+    }
+}
+
+// Keep the index tied to its borrowed snapshot. Cloning a slice iterator (or
+// its projection over captured records) never copies the stored payloads.
+struct ConversationSnapshot<'a, I> {
+    envelopes: I,
+    heads: BTreeMap<(Namespace, Uuid), Option<&'a Envelope>>,
+}
+
+impl<'a, I: Iterator<Item = &'a Envelope> + Clone> ConversationSnapshot<'a, I> {
+    fn new(envelopes: I) -> Self {
+        // Include tombstones and heads that no longer name this conversation.
+        // Either can conflict with a visible record.
+        let mut heads = BTreeMap::new();
+        for envelope in envelopes.clone() {
+            heads
                 .entry((envelope.namespace, envelope.record_id))
                 .and_modify(|head| *head = None)
                 .or_insert(Some(envelope));
         }
-        let root = unique_heads
-            .get(&(Namespace::Conversation, conversation))
-            .copied()
+        Self { envelopes, heads }
+    }
+
+    // A missing key is distinct from a key with conflicting heads.
+    fn head(&self, id: Uuid) -> Option<Option<&'a Envelope>> {
+        self.heads.get(&(Namespace::Conversation, id)).copied()
+    }
+
+    fn inspect(&self, conversation: Uuid, retained: bool) -> Result<Vec<Record>> {
+        let identity = conversation.to_string();
+        let root = self
+            .head(conversation)
             .flatten()
             .context("absent or conflicted conversation root")?;
         if !retained {
             ensure!(
-                matches!(Self::decode(root)?,Record::Root(r) if r.id==conversation),
+                matches!(Ledger::decode(root)?,Record::Root(r) if r.id==conversation),
                 "invalid root"
             );
         }
         let mut records = Vec::new();
-        for e in snapshot {
+        for e in self.envelopes.clone() {
             if e.kind == Kind::Tombstone {
                 continue;
             }
@@ -2717,10 +2738,10 @@ impl Ledger {
                 continue;
             }
             ensure!(
-                unique_heads[&(e.namespace, e.record_id)].is_some(),
+                self.heads[&(e.namespace, e.record_id)].is_some(),
                 "conflicted conversation descendant"
             );
-            records.push(Self::decode(e)?);
+            records.push(Ledger::decode(e)?);
         }
         let next_sequence = records.iter().find_map(|record| match record {
             Record::Root(root) => Some(root.next_sequence),
@@ -2750,6 +2771,9 @@ impl Ledger {
         });
         Ok(records)
     }
+}
+
+impl Ledger {
     pub fn context(
         &self,
         conversation: Uuid,

@@ -729,14 +729,10 @@ impl Ledger {
     ) -> Result<(Captured, Vec<Record>)> {
         self.complete_store()?;
         let capture = self.store.capture(conversation, matches)?;
-        let envelopes = capture
-            .records
-            .iter()
-            .map(|(e, _)| e.clone())
-            .collect::<Vec<_>>();
-        let records = Self::inspect_snapshot(conversation, false, &envelopes)?;
+        let snapshot = ConversationSnapshot::new(capture.records.iter().map(|(e, _)| e));
+        let records = snapshot.inspect(conversation, false)?;
         if frozen_evidence {
-            self.validate_snapshot_evidence(&records, &envelopes)?;
+            self.validate_snapshot_evidence(&records, &snapshot)?;
         } else {
             self.validate_evidence_records(&records)?;
         }
@@ -1187,22 +1183,17 @@ impl Ledger {
     /// Validate evidence against the caller's one captured head set. Only the
     /// immutable referenced objects and original transaction are read afterward;
     /// evidence/receipt heads must not be refreshed independently of that set.
-    pub(super) fn validate_snapshot_evidence(
+    pub(super) fn validate_snapshot_evidence<'a>(
         &self,
         records: &[Record],
-        snapshot: &[Envelope],
+        snapshot: &ConversationSnapshot<'a, impl Iterator<Item = &'a Envelope> + Clone>,
     ) -> Result<()> {
         let mut budget = ReadBudget::default();
-        let head = |id| -> Result<&Envelope> {
-            let mut matches = snapshot.iter().filter(|envelope| {
-                envelope.namespace == Namespace::Conversation && envelope.record_id == id
-            });
-            let envelope = matches.next().context("evidence snapshot head absent")?;
-            ensure!(
-                matches.next().is_none(),
-                "evidence snapshot head conflicted"
-            );
-            Ok(envelope)
+        let head = |id| {
+            snapshot
+                .head(id)
+                .context("evidence snapshot head absent")?
+                .context("evidence snapshot head conflicted")
         };
         for record in records {
             if let Record::RequestEvidence(fact) = record {
