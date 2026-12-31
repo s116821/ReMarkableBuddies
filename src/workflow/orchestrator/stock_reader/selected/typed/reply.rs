@@ -37,6 +37,7 @@ enum Route {
     Writer(TypedNote),
     Notice(&'static str),
     Failed(Box<(FailureReply, Uuid)>),
+    SessionLost(Box<(FailureReply, Uuid)>),
 }
 
 enum ActiveQuestion<'a> {
@@ -318,6 +319,12 @@ impl Workflow {
                                 (&request, note),
                             )
                         }
+                        Route::SessionLost(canceled) => {
+                            if let Some(armed) = waiting {
+                                scope.remember_canceled_input(armed, *canceled)?;
+                            }
+                            Err(RequestFailure(AttemptReason::Canceled).into())
+                        }
                         Route::Failed(failure) => Ok(displayed(
                             question.finish_failure(&scope, workflow, input, *failure, identity),
                         )),
@@ -556,6 +563,48 @@ impl SharedStockReader {
         Ok((engine, effective.model))
     }
 
+    // The verified question is still the last text written. Only refresh its
+    // local input hint. The lost editor cannot receive a notice or a retry.
+    fn remember_canceled_input(
+        &self,
+        armed: StockTypedBaseline,
+        (failure, revision): (FailureReply, Uuid),
+    ) -> Result<()> {
+        let saved = armed.observation();
+        let visit = self.submitted.visit();
+        ensure!(
+            failure.reason == AttemptReason::Canceled
+                && failure.locally_owned_binding
+                && failure.question == self.user().text
+                && armed.binding_revision == self.binding.binding_revision()
+                && armed.root_revision == Some(self.submitted.root().revision_id)
+                && saved.document == visit.document
+                && saved.page == visit.page
+                && saved.session == visit.session
+                && saved.visit == visit.visit,
+            "Canceled Submit no longer owns the saved question"
+        );
+        let current = bound_page(
+            &self.reader,
+            &failure.selection,
+            self.user().conversation,
+            saved,
+        )?;
+        ensure!(
+            current.binding_revision() == armed.binding_revision,
+            "Shared page changed after cancellation"
+        );
+        page::arm_unconfirmed(
+            self,
+            &current,
+            armed.observation,
+            armed.page,
+            revision,
+            true,
+        )?;
+        Ok(())
+    }
+
     fn keep_next_draft(
         &self,
         armed: StockTypedBaseline,
@@ -761,7 +810,7 @@ impl SharedStockReader {
             },
         );
         if composer && dispatched && session_lost {
-            self.submitted.retain_typed_failure(
+            let canceled = self.submitted.retain_typed_failure(
                 &self.reader,
                 &self.policy,
                 &self.binding,
@@ -769,7 +818,7 @@ impl SharedStockReader {
                 AttemptReason::Canceled.into(),
                 joined.map(|(_, view)| view),
             )?;
-            return Err(RequestFailure(AttemptReason::Canceled).into());
+            return Ok(Route::SessionLost(Box::new(canceled)));
         }
         let answer = match result {
             Ok(answer) => answer,
@@ -828,7 +877,9 @@ impl SharedStockReader {
         reopen: impl FnOnce() -> Result<(ReaderPreferences, SelectionToken)>,
     ) -> Result<()> {
         use super::super::super::tests::staged_question_scene;
-        use crate::conversation::selected_reviewed_save::submit_native_reader;
+        use crate::conversation::selected_reviewed_save::{
+            submit_native_after_writer, submit_native_reader, WriterDisplay,
+        };
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
         use std::{
             fs,
@@ -876,10 +927,10 @@ impl SharedStockReader {
                     self.submitted = true;
                     Ok(())
                 })?;
-                Ok(if self.payload["request"] == "double that" {
-                    "8"
-                } else {
-                    "2 × 2 = 4"
+                Ok(match self.payload["request"].as_str() {
+                    Some("double that") => "8",
+                    Some("double six") => "12",
+                    _ => "2 × 2 = 4",
                 }
                 .into())
             }
@@ -934,101 +985,128 @@ impl SharedStockReader {
                 Ok(())
             },
         );
-        if lose_session {
-            assert!(model.submitted && model.saw_global);
-            assert!(response.is_err_and(|error| error.is::<RequestFailure>()));
-            return Ok(());
-        }
-        let Route::Answer(reply) = response? else {
-            anyhow::bail!("First typed question did not reach Reader");
-        };
         assert!(model.submitted && model.saw_global);
         assert_eq!(question.len(), crate::conversation::MAX_REQUEST_BYTES);
         assert_eq!(model.payload["request"], question);
         assert_eq!(model.payload["history"], serde_json::json!([]));
-        let (accepted, generated) = *reply;
-        let edit = page::editor_answer(self, opened, &prefix, &generated)?
-            .context("Missing exact Shared answer insertion")?;
-        assert_eq!(edit.page, opened.facts.page());
-        assert_eq!(edit.before, format!("{heading}{prefix}"));
-        assert!(edit.after.is_empty());
-        let tail = edit.text;
-        assert_eq!(tail, "\nA: 2 × 2 = 4\n");
-        let (pin, pending) = page::claim_generation(self, &proof, &accepted, &generated)?;
-        fs::DirBuilder::new().mode(0o700).create(directory)?;
-        let path = directory.join("answer.rm");
-        let saved = staged_question_scene(&format!("{title}\ndouble that\n{prefix}{tail}"));
-        fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)?
-            .write_all(&saved)?;
-        let meta = fs::metadata(&path)?;
-        let (revision, page) = read_revision_at(
-            &path,
-            (meta.uid(), meta.gid()),
-            Some(&revision),
-            Some(&self.previous),
-            SavedText::SubmittedReply(&format!("{prefix}{tail}")),
-            false,
-            2,
-        )?
-        .context("First answer did not pass installed readback")?;
-        drop(pin);
-        assert_eq!(
-            page.text(),
-            format!("{heading}Q: {question}\n\nA: 2 × 2 = 4\n")
-        );
-        let baseline = page::saved_native_answer(&proof, &pending, revision.clone(), page)?;
-        let away = displayed_answer(Ok(Some(baseline.clone())), |_| false);
-        assert_eq!(away.delivery?, TypedReplyDelivery::Confirmed);
-        assert!(away.next.is_none(), "another notebook cannot accept Submit");
-        let same = displayed_answer(Ok(Some(baseline)), |seen| seen == revision);
-        let next = same.next.context("Original visit lost the listener")?;
-        crate::workflow::resident_source::editor::check_typed_listener(
-            &heading,
-            &format!("{prefix}{tail}"),
-            &next,
-        )?;
-        let (_, draft) = next
-            .clone()
-            .saved_draft(&saved)?
-            .context("Missing next draft")?;
-        assert_eq!(draft, "double that");
-        let math = crate::workflow::resident_output::format_question("24 ÷ 6");
-        let (edit, cursor) = page::editor_question(&next.page, opened, &math)?
-            .context("Missing Shared math question")?;
-        assert!(matches!(cursor, StockCursor::EditorOnly));
-        assert_eq!(edit.before, heading);
-        assert_eq!(edit.text, math);
-        assert_eq!(edit.after, format!("{prefix}{tail}"));
-        // The next edit must keep the first exchange intact even if a
-        // keyboard notice follows and the editor left the caret elsewhere.
-        let followup = crate::workflow::resident_output::format_question(&draft);
-        let (edit, cursor) = page::editor_question(&next.page, opened, &followup)?
-            .context("Missing Shared follow-up insertion")?;
-        assert_eq!(edit.after, format!("{prefix}{tail}"));
-        let StockCursor::AfterHeading(steps) = cursor else {
-            anyhow::bail!("Keyboard feedback would assume the editor caret");
+        let (saved, prior, draft) = if lose_session {
+            let Route::SessionLost(canceled) = response? else {
+                anyhow::bail!("Lost editor did not cancel the first question");
+            };
+            // Only the question was written before the editor disappeared.
+            let scene = staged_question_scene(&format!("{heading}{prefix}"));
+            let armed = StockTypedBaseline::saved_selected_reply(
+                shown,
+                self.binding.binding_revision(),
+                self.submitted.root().revision_id,
+                native_text::read(&scene)?,
+            )?;
+            self.remember_canceled_input(armed, *canceled)?;
+            let draft = "double six";
+            (
+                staged_question_scene(&format!("{title}\n{draft}\n{prefix}")),
+                prefix,
+                draft.to_owned(),
+            )
+        } else {
+            let Route::Answer(reply) = response? else {
+                anyhow::bail!("First typed question did not reach Reader");
+            };
+            let (accepted, generated) = *reply;
+            let edit = page::editor_answer(self, opened, &prefix, &generated)?
+                .context("Missing exact Shared answer insertion")?;
+            assert_eq!(edit.page, opened.facts.page());
+            assert_eq!(edit.before, format!("{heading}{prefix}"));
+            assert!(edit.after.is_empty());
+            let tail = edit.text;
+            assert_eq!(tail, "\nA: 2 × 2 = 4\n");
+            let (pin, pending) = page::claim_generation(self, &proof, &accepted, &generated)?;
+            fs::DirBuilder::new().mode(0o700).create(directory)?;
+            let path = directory.join("answer.rm");
+            let saved = staged_question_scene(&format!("{title}\ndouble that\n{prefix}{tail}"));
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?
+                .write_all(&saved)?;
+            let meta = fs::metadata(&path)?;
+            let (revision, page) = read_revision_at(
+                &path,
+                (meta.uid(), meta.gid()),
+                Some(&revision),
+                Some(&self.previous),
+                SavedText::SubmittedReply(&format!("{prefix}{tail}")),
+                false,
+                2,
+            )?
+            .context("First answer did not pass installed readback")?;
+            drop(pin);
+            assert_eq!(
+                page.text(),
+                format!("{heading}Q: {question}\n\nA: 2 × 2 = 4\n")
+            );
+            let baseline = page::saved_native_answer(&proof, &pending, revision.clone(), page)?;
+            let away = displayed_answer(Ok(Some(baseline.clone())), |_| false);
+            assert_eq!(away.delivery?, TypedReplyDelivery::Confirmed);
+            assert!(away.next.is_none(), "another notebook cannot accept Submit");
+            let same = displayed_answer(Ok(Some(baseline)), |seen| seen == revision);
+            let next = same.next.context("Original visit lost the listener")?;
+            crate::workflow::resident_source::editor::check_typed_listener(
+                &heading,
+                &format!("{prefix}{tail}"),
+                &next,
+            )?;
+            let (_, draft) = next
+                .clone()
+                .saved_draft(&saved)?
+                .context("Missing next draft")?;
+            assert_eq!(draft, "double that");
+            let math = crate::workflow::resident_output::format_question("24 ÷ 6");
+            let (edit, cursor) = page::editor_question(&next.page, opened, &math)?
+                .context("Missing Shared math question")?;
+            assert!(matches!(cursor, StockCursor::EditorOnly));
+            assert_eq!(edit.before, heading);
+            assert_eq!(edit.text, math);
+            assert_eq!(edit.after, format!("{prefix}{tail}"));
+            // The next edit must keep the first exchange intact even if a
+            // keyboard notice follows and the editor left the caret elsewhere.
+            let followup = crate::workflow::resident_output::format_question(&draft);
+            let (edit, cursor) = page::editor_question(&next.page, opened, &followup)?
+                .context("Missing Shared follow-up insertion")?;
+            assert_eq!(edit.after, format!("{prefix}{tail}"));
+            let StockCursor::AfterHeading(steps) = cursor else {
+                anyhow::bail!("Keyboard feedback would assume the editor caret");
+            };
+            let mut transcript = format!("{}{}{}", edit.before, edit.text, edit.after);
+            let offset = transcript
+                .char_indices()
+                .nth(steps)
+                .context("Missing history")?
+                .0;
+            let notice = format_answer_after_question(
+                crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+            );
+            transcript.insert_str(offset, &notice);
+            assert_eq!(
+                transcript,
+                format!("{heading}{followup}{notice}{prefix}{tail}")
+            );
+            (saved, format!("{prefix}{tail}"), draft)
         };
-        let mut transcript = format!("{}{}{}", edit.before, edit.text, edit.after);
-        let offset = transcript
-            .char_indices()
-            .nth(steps)
-            .context("Missing history")?
-            .0;
-        let notice =
-            format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE);
-        transcript.insert_str(offset, &notice);
-        assert_eq!(
-            transcript,
-            format!("{heading}{followup}{notice}{prefix}{tail}")
-        );
         let mut returned = live.clone();
-        returned.visit = "return-after-answer-save".into();
+        returned.visit = "return-after-first-question".into();
         returned.session = format!("{}:9000:1000", Uuid::new_v4());
-        returned.content_revision = Some(revision);
+        let changed = staged_question_scene(&format!("{title}\n{draft}\nChanged question\n"));
+        returned.content_revision = Some(digest(&changed));
+        assert!(StockTypedBaseline::reopen_shared(
+            &self.reader,
+            &returned,
+            &opened.order(),
+            &changed
+        )?
+        .is_none());
+        returned.content_revision = Some(digest(&saved));
         let (conversation, reopened) =
             StockTypedBaseline::reopen_shared(&self.reader, &returned, &opened.order(), &saved)?
                 .context("Missing original input after return")?;
@@ -1038,6 +1116,7 @@ impl SharedStockReader {
         // A new editor session must recover the conversation without turning
         // the notebook containing this blank chat into a document source.
         let previous = reopened.page.clone();
+        let display = reopened.writer_display;
         let (visit, recovered) = reopened
             .saved_draft(&saved)?
             .context("Lost draft on return")?;
@@ -1053,8 +1132,21 @@ impl SharedStockReader {
             Some(recovered.clone()),
         )?;
         user.id = crate::writer::stage(exchange, "composer-user");
-        let submitted =
-            submit_native_reader(&self.reader, &policy, &binding, &visit, user, &recovered)?;
+        let submitted = match display {
+            Some(display @ WriterDisplay::Notice(_)) if lose_session => submit_native_after_writer(
+                &self.reader,
+                &policy,
+                &binding,
+                &visit,
+                user,
+                &recovered,
+                display,
+            )?,
+            None if !lose_session => {
+                submit_native_reader(&self.reader, &policy, &binding, &visit, user, &recovered)?
+            }
+            _ => anyhow::bail!("Reopened chat did not match the stored outcome"),
+        };
         let mut opened = opened.clone();
         opened.visit.clone_from(&returned.visit);
         opened.session = "9000:1000".into();
@@ -1075,7 +1167,7 @@ impl SharedStockReader {
             Self::claimed_editor_question(&self.reader, policy, binding, submitted, &cleared)?;
         next.previous = previous;
         assert_eq!(request.source.bound_memory_document(visit.document), None);
-        let prior = format!("{prefix}{tail}");
+        let followup = crate::workflow::resident_output::format_question(&draft);
         let (asked, _) = page::editor_question(&next.previous, &opened, &followup)?
             .context("Missing reopened question")?;
         assert_eq!(asked.after, prior);
@@ -1100,16 +1192,24 @@ impl SharedStockReader {
         let history = model.payload["history"]
             .as_array()
             .context("Missing chat history")?;
-        assert_eq!(history.len(), 2);
-        assert_eq!(history[0]["text"], question);
-        assert_eq!(history[1]["text"], "2 × 2 = 4");
+        if lose_session {
+            assert!(
+                history.is_empty(),
+                "Canceled turns cannot supply chat history"
+            );
+        } else {
+            assert_eq!(history.len(), 2);
+            assert_eq!(history[0]["text"], question);
+            assert_eq!(history[1]["text"], "2 × 2 = 4");
+        }
         let (accepted, generated) = *reply;
         let edit = page::editor_answer(&next, &opened, &followup, &generated)?
             .context("Missing reopened answer")?;
         let transcript = format!("{}{}{}", edit.before, edit.text, edit.after);
+        let expected = if lose_session { "12" } else { "8" };
         assert_eq!(
             transcript,
-            format!("{heading}Q: double that\n\nA: 8\n{prior}")
+            format!("{heading}Q: {draft}\n\nA: {expected}\n{prior}")
         );
         let (pin, pending) = page::claim_generation(&next, &shown, &accepted, &generated)?;
         let saved = staged_question_scene(&transcript);
