@@ -3397,6 +3397,12 @@ fn check_installed_selected_first_page_using(
                 if let Some(events) = progress_events {
                     let events = events.borrow();
                     let current = &events[start..];
+                    if expected == 0 {
+                        assert!(
+                            !current.contains(&"ink inspected"),
+                            "inspected before dispatch"
+                        );
+                    }
                     assert_eq!(
                         current
                             .iter()
@@ -4175,17 +4181,22 @@ fn check_installed_selected_first_page_using(
                 .position(|event| *event == "progress requested")
                 .context("progress was not offered")?;
             let after = &current[pending + 1..];
+            assert!(
+                !after.contains(&"ink inspected"),
+                "inspected after the label"
+            );
             if follow_up {
+                assert!(
+                    !current.contains(&"ink inspected"),
+                    "inspected unmarked follow-up"
+                );
                 assert!(
                     after.starts_with(&["progress detached", "reconnect", "observe"]),
                     "{current:?}"
                 );
             } else {
                 assert!(!after.contains(&"progress requested"));
-                assert_eq!(
-                    after.contains(&"ink inspected"),
-                    !submit_after_save && !saved_answer
-                );
+                assert!(current[..pending].contains(&"ink inspected"), "{current:?}");
                 assert!(
                     after.contains(&"reconnect"),
                     "closed pending-label peer was reused"

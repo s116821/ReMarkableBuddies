@@ -279,6 +279,17 @@ while True:
                     (root.parent / "observed-source-after-removal").touch()
                 send(request[:202] + b"\x03" + digest + b"\x00" + facts)
                 continue
+            if mode.startswith("reconnect-source-handoff") and request[202:204] == b"\x02\x0f":
+                # The question belongs to the page immediately before the conversation.
+                facts = current_source_facts()
+                assert request[204:236] == facts[:32]
+                assert request[236:252] == source_page
+                assert source_page + facts[16:32] in facts[34:]
+                x, y, width, height = struct.unpack(">4H", request[252:])
+                # Report a contained line and a line crossing the left edge.
+                lines = struct.pack(">H8H", 2, x, y, width, height, x - 1, y, 2, 1)
+                send(request[:202] + b"\x03" + digest + b"\x12" + lines)
+                continue
             if request[202:204] in (b"\x02\x05", b"\x02\x06"):
                 # Independent owned PNG encoder, not a native Reader model.
                 visual = request[203] == 6

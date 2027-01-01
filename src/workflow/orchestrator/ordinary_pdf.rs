@@ -582,14 +582,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut result,
             head,
             marked.is_some(),
-        )?;
-        if let (Some(region), Some(owner)) = (
             marked_region.filter(|_| single_pass),
-            self.workflow.resident_source.as_mut(),
-        ) {
-            owner.attach_question_region(region, source.deadline);
-        }
-        Ok(())
+        )
     }
 
     fn preserve_ordinary_marked_question(
@@ -739,6 +733,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         result: &mut AnalysisResult,
         head: FollowupRequestHead,
         marked: bool,
+        marked_region: Option<[i32; 4]>,
     ) -> Result<()> {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)?
@@ -877,7 +872,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     if let (Some(owner), Some(health)) =
                         (&mut workflow.resident_source, &mut workflow.service_health)
                     {
-                        owner.show_reader_progress(health);
+                        owner.show_reader_progress(health, marked_region);
                     }
                 }
                 Ok(())

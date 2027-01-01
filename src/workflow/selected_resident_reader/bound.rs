@@ -669,7 +669,12 @@ impl Opened {
                 if let (Some(owner), Some(health)) =
                     (&mut workflow.resident_source, &mut workflow.service_health)
                 {
-                    owner.offer_reader_progress(health, self.target.page(), policy.deadline());
+                    owner.offer_reader_progress(
+                        health,
+                        self.target.page(),
+                        policy.deadline(),
+                        None,
+                    );
                 }
             }
             Ok(())

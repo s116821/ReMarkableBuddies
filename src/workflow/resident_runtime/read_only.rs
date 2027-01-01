@@ -193,12 +193,13 @@ impl ResidentRuntime {
         admission: &mut dyn ReadOnlyAdmission,
         fresh_capture_budget: bool,
     ) -> Result<Reply> {
-        if !fresh_capture_budget
-            && matches!(
-                &request,
-                ReadOnlyRequest::Observe | ReadOnlyRequest::CaptureSource(_)
-            )
-        {
+        let page_read = matches!(
+            &request,
+            ReadOnlyRequest::Observe | ReadOnlyRequest::CaptureSource(_)
+        );
+        #[cfg(feature = "installed-resident-output")]
+        let page_read = page_read || matches!(&request, ReadOnlyRequest::InspectPreviousInk { .. });
+        if !fresh_capture_budget && page_read {
             // The broker lookup only reads ownership. Poll cancellation and live
             // pins first, then sample both sides of the group check once, just
             // before dispatch. Never carry service state from a prior request.

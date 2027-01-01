@@ -648,7 +648,6 @@ struct ReaderSave {
     render_session: String,
     render_profile: String,
     pending: Option<ReaderSavePending>,
-    question_ink: Option<(Request, Instant)>,
     input: Option<RequestInput>,
 }
 
@@ -1264,7 +1263,7 @@ impl ResidentSourceOwner {
         {
             // The next release can arrive before the idle loop sees the save.
             // Drain a ready reply once, without waiting or writing more keys.
-            self.check_reader_save(None);
+            self.check_reader_save();
             self.reader_save = None;
             self.cancel_editor();
         }
@@ -1375,27 +1374,16 @@ impl ResidentSourceOwner {
     pub(super) fn progress_idle(&mut self, health: &mut ServiceHealth) -> Result<()> {
         self.progress(health)?;
         #[cfg(feature = "installed-resident-output")]
-        self.check_reader_save(Some(health));
+        self.check_reader_save();
         Ok(())
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn check_reader_save(&mut self, health: Option<&mut ServiceHealth>) {
+    fn check_reader_save(&mut self) {
         if let Some(mut save) = self.reader_save.take() {
             match self.observe_reader_save(&mut save) {
                 Ok(false) => self.reader_save = Some(save),
-                Ok(true) => {
-                    // The optional ink read would disconnect an early Submit
-                    // or delay starting the first listener on a fast save.
-                    if self.prioritize_saved_composer() {
-                        return;
-                    }
-                    if let (Some(health), Some(input), Some((request, end))) =
-                        (health, save.input.as_mut(), save.question_ink)
-                    {
-                        self.inspect_saved_question(health, input, request, end);
-                    }
-                }
+                Ok(true) => self.confirm_saved_composer(),
                 Err(_) => {
                     self.cancel_editor();
                     log::debug!("Resident Reader save could not be verified");
@@ -1459,9 +1447,8 @@ impl ResidentSourceOwner {
         );
         if !listen_here {
             // The saved text can settle the original operation, but its early
-            // listener and adjacent ink query belong to the departed visit.
+            // listener belongs to the departed visit.
             self.cancel_editor();
-            save.question_ink = None;
             self.editor.recheck_visit();
         }
         let ledger = crate::conversation::Ledger::new(self.store.clone());
@@ -2064,7 +2051,7 @@ impl ResidentSourceOwner {
                 // A save may already be ready. Verify it while the request still
                 // owns the input witness. Later saves are checked at idle.
                 save.input = self.input.take();
-                self.check_reader_save(Some(health));
+                self.check_reader_save();
             } else {
                 self.reader_save = None;
             }
@@ -2560,22 +2547,26 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn attach_question_region(&mut self, bounds: [i32; 4], deadline: Instant) {
-        let (Some(source), Some(save)) = (self.captured_source.as_ref(), self.reader_save.as_mut())
+    fn inspect_question_ink(
+        &mut self,
+        health: &mut ServiceHealth,
+        selected: remarkable_open_sdk::PageKey,
+        bounds: [i32; 4],
+        end: Instant,
+    ) {
+        let (Some(source), Some(region)) =
+            (self.captured_source.as_ref(), portrait_question(bounds))
         else {
-            return;
-        };
-        let Some(
-            ReaderSavePending::Ordinary(_) | ReaderSavePending::Selected(SelectedSave::Answer(_)),
-        ) = &save.pending
-        else {
-            return;
-        };
-        let (Some(selected), Some(region)) = (save.released_page, portrait_question(bounds)) else {
             return;
         };
         let previous = source.page();
-        if selected.document != previous.document {
+        if selected.document != previous.document || selected == previous {
+            return;
+        }
+        let (Some(session), Some(input)) = (&mut self.session, &mut self.input) else {
+            return;
+        };
+        if Instant::now() >= end || !session.supports_question_ink() {
             return;
         }
         let request = Request::InspectPreviousInk {
@@ -2583,48 +2574,19 @@ impl ResidentSourceOwner {
             previous: previous.page,
             region,
         };
-        save.question_ink = Some((request, deadline));
-    }
-
-    #[cfg(feature = "installed-resident-output")]
-    fn inspect_saved_question(
-        &mut self,
-        health: &mut ServiceHealth,
-        input: &mut RequestInput,
-        request: Request,
-        end: Instant,
-    ) {
-        let Request::InspectPreviousInk { region, .. } = request else {
-            return;
-        };
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        if Instant::now() >= end || !session.supports_question_ink() {
-            return;
-        }
         match input.poll() {
             Ok(InputProgress::Quiet) => {}
-            Ok(InputProgress::Canceled) => return,
+            Ok(InputProgress::Canceled) => {
+                self.foreground_interrupted = true;
+                return;
+            }
             Err(_) => {
                 self.fatal = true;
                 health.poison();
                 return;
             }
         }
-        // Reuse the resident read limit and the source deadline. A delayed
-        // save can arrive at idle, after the original socket was retired.
-        let end = end.min(Instant::now() + Duration::from_secs(10));
-        let result = (|| {
-            if self.reconnect {
-                session.reconnect(health, input, end)?;
-            }
-            session.request(health, input, operation(), request, end)
-        })();
-        if self.reconnect {
-            session.finish();
-        }
-        match result {
+        match session.request(health, input, operation(), request, end) {
             Ok(Reply::PreviousInk(lines)) => {
                 let crossing = lines
                     .iter()
@@ -2640,9 +2602,10 @@ impl ResidentSourceOwner {
                     lines.len()
                 );
             }
-            Err(error) if error.kind == FailureKind::Integrity => {
-                self.fatal = true;
-                health.poison();
+            Err(error) => {
+                // The transport retired its peer. Never reconnect for this read.
+                log::debug!("Reader question ink unavailable: {:?}", error.kind);
+                let _ = self.read_failure::<()>(health, error);
             }
             _ => log::info!("Reader question ink unavailable"),
         }
@@ -3334,6 +3297,7 @@ impl ResidentSourceOwner {
                     health,
                     opened.placement.target.page(),
                     opened.request_deadline,
+                    None,
                 );
             }
         }
@@ -3388,7 +3352,11 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn show_reader_progress(&mut self, health: &mut ServiceHealth) {
+    pub(super) fn show_reader_progress(
+        &mut self,
+        health: &mut ServiceHealth,
+        marked_region: Option<[i32; 4]>,
+    ) {
         if self.displayed_reader_question().is_none() {
             return;
         }
@@ -3397,6 +3365,7 @@ impl ResidentSourceOwner {
                 health,
                 opened.placement.target.page(),
                 opened.request_deadline,
+                marked_region,
             );
         }
     }
@@ -3407,16 +3376,26 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         page: remarkable_open_sdk::PageKey,
         deadline: Instant,
+        marked_region: Option<[i32; 4]>,
     ) {
         if self.canceled() || self.fatal || self.reconnect || self.pending_label {
             return;
         }
+        // A region arrives only after answer dispatch. Share one progress
+        // interval with the label before it or a Return listener owns the peer.
+        let deadline = deadline.min(Instant::now() + super::indicator::CADENCE);
+        if let Some(bounds) = marked_region {
+            if self.editor.composer_busy() {
+                return;
+            }
+            self.inspect_question_ink(health, page, bounds, deadline);
+            if self.canceled() || self.fatal || self.reconnect || Instant::now() >= deadline {
+                return;
+            }
+        }
         let (Some(session), Some(input)) = (&mut self.session, &mut self.input) else {
             return;
         };
-        // The display write is nonblocking, but its broker ownership checks
-        // can stall. Spend at most one existing provider progress interval.
-        let deadline = deadline.min(Instant::now() + super::indicator::CADENCE);
         let Some(result) = session.show_pending(health, page, input, deadline) else {
             return;
         };
@@ -4624,7 +4603,6 @@ impl ResidentSourceOwner {
                 render_session,
                 render_profile,
                 pending: Some(ReaderSavePending::Selected(pending)),
-                question_ink: None,
                 input: None,
             });
         }
@@ -5281,7 +5259,6 @@ impl ResidentSourceOwner {
                 pending: retained_root
                     .or_else(|| blank.as_ref().map(|binding| binding.root_revision()))
                     .map(ReaderSavePending::DraftBoundary),
-                question_ink: None,
                 input: None,
             });
         }
@@ -5862,31 +5839,20 @@ pub(crate) mod tests {
                 Request::Observe => ("observe", self.observe_file_change.as_ref()),
                 Request::CaptureSource(_) => ("capture", None),
                 #[cfg(feature = "installed-resident-output")]
-                Request::InspectPreviousInk {
-                    selected,
-                    previous,
-                    region,
-                } => {
-                    let (opened, _) = self._fixture.opened_page_probe();
-                    let (document, source): (ConversationId, ConversationId) =
-                        serde_json::from_slice(
-                            &std::fs::read(opened.with_file_name("declared-source.json")).unwrap(),
-                        )
-                        .unwrap();
-                    assert_eq!(selected.document.as_bytes(), document.as_bytes());
-                    assert_eq!(previous.as_bytes(), source.as_bytes());
-                    assert_eq!(
-                        selected.page,
-                        Uuid::parse(&std::fs::read_to_string(opened).unwrap()).unwrap()
-                    );
-                    assert_eq!(
-                        (region.x, region.y, region.width, region.height),
+                Request::InspectPreviousInk { region, .. } => {
+                    let events = self.events.borrow();
+                    let expected = if events.contains(&"local question") {
+                        (237, 63, 367, 93)
+                    } else {
                         (18, 18, 110, 56)
+                    };
+                    assert_eq!((region.x, region.y, region.width, region.height), expected);
+                    assert!(
+                        deadline.saturating_duration_since(Instant::now())
+                            <= super::super::indicator::CADENCE
                     );
-                    let mut events = self.events.borrow_mut();
                     assert!(!events.contains(&"ink inspected"));
-                    events.push("ink inspected");
-                    return Ok(Reply::PreviousInk(vec![]));
+                    ("ink inspected", None)
                 }
                 _ => panic!("effect request"),
             };
@@ -5904,6 +5870,12 @@ pub(crate) mod tests {
             );
             #[cfg(feature = "installed-resident-output")]
             {
+                if event == "ink inspected" {
+                    assert!(
+                        matches!(&result, Ok(Reply::PreviousInk(lines)) if lines.len() == 2),
+                        "{result:?}"
+                    );
+                }
                 let mut events = self.events.borrow_mut();
                 if let Some(index) = events
                     .iter()
@@ -7302,7 +7274,7 @@ pub(crate) mod tests {
                         } else if submit_after_save {
                             // Save before the first idle poll can open an early listener.
                             let save = owner.reader_save.as_ref().unwrap();
-                            assert!(save.question_ink.is_some() && save.released_page.is_some());
+                            assert!(save.released_page.is_some());
                             saved.replace(vec![fixture.writes.borrow().concat()]);
                             let owner = workflow.resident_source.as_mut().unwrap();
                             owner.progress_idle(workflow.service_health.as_mut().unwrap())?;

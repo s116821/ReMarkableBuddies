@@ -4920,6 +4920,11 @@ fn check_ordinary_submissions(
         let (mut workflow, events, _notify) =
             workflow_with_store(mode, vec![], Duration::ZERO, &store);
         let reading_progress = upgraded_binding.is_some();
+        if matches!(saved_readback, Some(SavedReadback::WithUnsentDraft { .. })) {
+            events
+                .borrow_mut()
+                .extend(["ink available", "local question"]);
+        }
         if reading_progress
             || long_order.is_some()
             || matches!(after_oversized, Some(OversizedObservation::EditorFullOrder))
@@ -7332,6 +7337,7 @@ fn check_ordinary_submissions(
             {
                 use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
+                assert_eq!(events.borrow().contains(&"ink inspected"), marked, "{case}");
                 // No new touch gesture or retained source capture is needed for a reply.
                 let idle = workflow.resident_source.as_ref().unwrap();
                 assert!(idle.input.is_none() && idle.captured_source.is_none());
