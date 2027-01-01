@@ -4883,6 +4883,12 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let initial_display = newly_created;
         if text.is_empty() && !initial_display {
+            // Blank Start retired the prior input listener. Reusing the same
+            // page produces no navigation event to validate the draft again.
+            #[cfg(feature = "installed-resident-output")]
+            if self.blank_start_requested() {
+                self.editor.recheck_visit();
+            }
             return Ok(Outcome::ReusedWithoutWrite);
         }
         let target_ready = Instant::now();
