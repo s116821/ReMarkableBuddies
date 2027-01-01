@@ -116,6 +116,10 @@ pub trait ReaderSaveObservation {
         self.observe_current_prefix(expected)
     }
 
+    /// The last foreground read may have consumed a save as the visit ended.
+    /// Check once on handoff, then rely on original-page events as usual.
+    fn recheck_on_handoff(&mut self) {}
+
     /// After the final key, verify the original file even if the user left.
     /// The boolean is true only while the original visit can still take input.
     /// A shared answer requires its own first-write or reused-page evidence.

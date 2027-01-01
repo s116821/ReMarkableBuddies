@@ -2662,7 +2662,9 @@ impl crate::LLMEngine for PageFirstModel {
                 assert!(writes[0]
                     .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
                 assert!(!writes[0].contains("\nA:"));
-                if !Rc::ptr_eq(&display.scene, &display.writes) {
+                if !Rc::ptr_eq(&display.scene, &display.writes)
+                    && !matches!(display.readback, Some(SavedReadback::LateQuestion { .. }))
+                {
                     let mut saved = scene_with_exchange(&display.previous, &writes[0]);
                     match display.readback {
                         Some(SavedReadback::EditedWhileAnswering) => {
@@ -3583,6 +3585,9 @@ enum SavedReadback {
     DuringRenderThenCleanup,
     FirstScene(FirstSceneSave),
     ConfirmedBeforeLeaving,
+    LateQuestion {
+        changed_history: bool,
+    },
     WithUnsentDraft {
         interrupt: bool,
         marked: bool,
@@ -3939,6 +3944,13 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
         false,
         Some(SavedReadback::DraftWhileAnswering),
     )?;
+    for changed_history in [false, true] {
+        check_ordinary_submissions(
+            [(None, Submission::Reader, true, true, None, None)],
+            false,
+            Some(SavedReadback::LateQuestion { changed_history }),
+        )?;
+    }
     check_ordinary_submissions(
         [
             (None, Submission::Reader, false, true, None, None),
@@ -4346,6 +4358,35 @@ fn seed_verified_reply(
     Ok(())
 }
 
+fn check_single_reader_return(
+    ledger: &Ledger,
+    binding: &crate::conversation::HistoricalPageAssociation,
+    expected_scene: &str,
+) -> Result<()> {
+    let returned = ledger
+        .unwritten_reader_reply(binding, expected_scene)?
+        .context("no retained reply for the unchanged saved page")?;
+    assert_eq!(returned.question, QUESTION);
+    assert_eq!(returned.answer, "Four.");
+    assert_eq!(returned.installed_about.as_deref(), Some("About: 24 / 6"));
+    // A lost acknowledgment after dispatch cannot repeat this edit.
+    let uncertain = ledger.try_write_reader_return(returned, false, |start| {
+        start()?;
+        anyhow::bail!("fixture lost editor acknowledgment")
+    });
+    assert_eq!(
+        uncertain
+            .err()
+            .context("expected uncertain edit")?
+            .to_string(),
+        "fixture lost editor acknowledgment"
+    );
+    assert!(ledger
+        .unwritten_reader_reply(binding, expected_scene)?
+        .is_none());
+    Ok(())
+}
+
 fn check_ordinary_submissions(
     cases: impl IntoIterator<Item = SubmissionCase>,
     edit_preference: bool,
@@ -4379,6 +4420,7 @@ fn check_ordinary_submissions(
         };
         let notice_readback = saved_readback == Some(SavedReadback::ReaderNotice);
         let writer_readback = saved_readback == Some(SavedReadback::WriterDraft);
+        let late_question = matches!(saved_readback, Some(SavedReadback::LateQuestion { .. }));
         let editing_question = matches!(
             saved_readback,
             Some(SavedReadback::EditedWhileAnswering | SavedReadback::DraftWhileAnswering)
@@ -5190,11 +5232,13 @@ fn check_ordinary_submissions(
                 || (reuse && (saved_readback == Some(SavedReadback::Exact) || missing_key))
                 || uncertain_answer,
             reader_switch: (leave_after_title
+                || late_question
                 || notice_readback
                 || writer_readback
                 || depart_before_save)
                 .then(|| switch.clone()),
             native_question_scene: submit_during_answer
+                || late_question
                 || saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving),
             saved_reader_procedure: match saved_readback {
                 Some(
@@ -5633,27 +5677,7 @@ fn check_ordinary_submissions(
                             &crate::storage::digest(b"changed scene")
                         )?
                         .is_none());
-                    let returned = ledger
-                        .unwritten_reader_reply(&binding, &expected_scene)?
-                        .context("no retained reply for the unchanged saved title")?;
-                    assert_eq!(returned.question, QUESTION);
-                    assert_eq!(returned.answer, "Four.");
-                    assert_eq!(returned.installed_about.as_deref(), Some("About: 24 / 6"));
-                    // A lost acknowledgment after dispatch cannot repeat this edit.
-                    let uncertain = ledger.try_write_reader_return(returned, false, |start| {
-                        start()?;
-                        anyhow::bail!("fixture lost editor acknowledgment")
-                    });
-                    assert_eq!(
-                        uncertain
-                            .err()
-                            .context("expected uncertain edit")?
-                            .to_string(),
-                        "fixture lost editor acknowledgment"
-                    );
-                    assert!(ledger
-                        .unwritten_reader_reply(&binding, &expected_scene)?
-                        .is_none());
+                    check_single_reader_return(&ledger, &binding, &expected_scene)?;
                     drop(service);
                 }
                 TitleSave::LateFailure => {
@@ -6806,7 +6830,7 @@ fn check_ordinary_submissions(
                             scene.borrow().last().unwrap()
                         ))
                     );
-                } else if saved_readback.is_none() || editing_question {
+                } else if saved_readback.is_none() || editing_question || late_question {
                     assert!(prewrite.is_none());
                 }
                 assert!(records
@@ -7014,6 +7038,42 @@ fn check_ordinary_submissions(
         }
         let mut workflow = service.into_workflow();
         let displayed_page = || scene_with_exchange(previous, &written.borrow().concat());
+        if let Some(SavedReadback::LateQuestion { changed_history }) = saved_readback {
+            let owner = workflow.resident_source.as_mut().unwrap();
+            let scene = scene.as_ref().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<[ConversationId; 2]>(&std::fs::read(&switch)?)?,
+                [other_document, other_page],
+            );
+            assert_eq!(scene.borrow().as_slice(), [EARLIER_SCENE]);
+            owner.check_late_question_save();
+            assert_eq!(ledger.inspect(conversation, false)?, records);
+
+            let exact = displayed_page();
+            let edited = exact.replace("Earlier answer", "Changed answer");
+            let seal = |text: &str| crate::storage::digest(&staged_question_scene(text));
+            let (expected_scene, changed_scene) = (seal(&exact), seal(&edited));
+            assert_ne!(expected_scene, changed_scene);
+            scene
+                .borrow_mut()
+                .push(if changed_history { edited } else { exact });
+            owner.check_late_question_save();
+            assert_eq!(written.borrow().len(), 1, "no input in the other notebook");
+            assert_eq!(steps.get(), 2, "no model replay");
+            let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                ledger.inspect_page_association(conversation, document, opened)?
+            else {
+                anyhow::bail!("lost the original binding after leaving");
+            };
+            assert!(ledger
+                .unwritten_reader_reply(&binding, &changed_scene)?
+                .is_none());
+            if changed_history {
+                assert_eq!(ledger.inspect(conversation, false)?, records);
+            } else {
+                check_single_reader_return(&ledger, &binding, &expected_scene)?;
+            }
+        }
         if editing_question {
             let owner = workflow.resident_source.as_ref().unwrap();
             let armed = owner.editor.question_fixture();
@@ -7353,6 +7413,7 @@ fn check_ordinary_submissions(
                     | SavedReadback::DuringRenderThenCleanup
                     | SavedReadback::FirstScene(_)
                     | SavedReadback::ConfirmedBeforeLeaving
+                    | SavedReadback::LateQuestion { .. }
                     | SavedReadback::EditedWhileAnswering
                     | SavedReadback::DraftWhileAnswering
                     | SavedReadback::DestinationDeleted

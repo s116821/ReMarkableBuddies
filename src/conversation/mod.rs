@@ -27,7 +27,7 @@ pub(crate) use pending::tests::{fixture_defer_pending_for_worker, fixture_pendin
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod reader_deferred;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-pub(crate) use reader_deferred::ReaderReadback;
+pub(crate) use reader_deferred::{PendingReaderQuestion, ReaderReadback};
 #[cfg(test)]
 mod reader_dispatch;
 pub(crate) mod reader_plan;
@@ -142,6 +142,8 @@ enum AdvanceReason {
     SavedResidentReaderOutput,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     NoTypedAnswerKeyAttempted,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    ConfirmLateReaderQuestion,
 }
 impl Ledger {
     pub(crate) fn has_deleted_root(store: &Store, conversation: Uuid) -> Result<bool> {
@@ -1906,6 +1908,10 @@ impl Ledger {
         let unwritten = matches!(&reason, Some(AdvanceReason::NoTypedAnswerKeyAttempted));
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let unwritten = false;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let late_question = matches!(&reason, Some(AdvanceReason::ConfirmLateReaderQuestion));
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let late_question = false;
         let preparation = match &reason {
             Some(AdvanceReason::ReaderFollowupPreparationFailed(message)) => Some(*message),
             _ => None,
@@ -1925,9 +1931,9 @@ impl Ledger {
                 Some(AttemptReason::NativeOutputUnavailable)
             }
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            AdvanceReason::SavedResidentReaderOutput | AdvanceReason::NoTypedAnswerKeyAttempted => {
-                None
-            }
+            AdvanceReason::SavedResidentReaderOutput
+            | AdvanceReason::NoTypedAnswerKeyAttempted
+            | AdvanceReason::ConfirmLateReaderQuestion => None,
         });
         let fingerprint = if let Some((frame, candidate)) = target {
             frame.check(self)?;
@@ -1972,6 +1978,8 @@ impl Ledger {
             Self::fingerprint(&(operation_kind, &turn, reason))?
         } else if unwritten {
             Self::fingerprint(&("no-typed-answer-key-attempted", &turn))?
+        } else if late_question {
+            Self::fingerprint(&("reader-late-question-save", &turn))?
         } else {
             Self::fingerprint(&("advance", &turn))?
         };
@@ -2083,6 +2091,26 @@ impl Ledger {
                 restored_page_refusal
             } else if saved {
                 saved_reader_completion
+            } else if late_question {
+                captured.is_some()
+                    && original.role == Role::Assistant
+                    && original.mode == Mode::Reader
+                    && matches!(
+                        (&original.outcome, &turn.outcome),
+                        (
+                            Outcome::AwaitingPage { document, page, prewrite: None },
+                            Outcome::AwaitingPage {
+                                document: confirmed_document,
+                                page: confirmed_page,
+                                prewrite: Some(_),
+                            }
+                        ) if document == confirmed_document
+                            && page == confirmed_page
+                            && root.binding == Some(Self::binding_id(*document, *page))
+                    )
+                    && original.text == turn.text
+                    && original.completion == turn.completion
+                    && original.updated_ms == turn.updated_ms
             } else if unwritten {
                 captured.is_some()
                     && original.role == Role::Assistant

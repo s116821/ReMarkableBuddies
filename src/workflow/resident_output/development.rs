@@ -3506,6 +3506,10 @@ pub(in crate::workflow) mod saved_reader {
             self.read_saved(SavedText::Exact(expected), SaveScope::OriginalPage)
         }
 
+        fn recheck_on_handoff(&mut self) {
+            self.scene.retry = true;
+        }
+
         fn observe_released(
             &mut self,
             expected: &str,
