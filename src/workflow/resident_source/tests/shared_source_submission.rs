@@ -2625,7 +2625,7 @@ impl crate::LLMEngine for PageFirstModel {
                     assert!(writes[1]
                         .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
                 }
-            } else if self.writer_readback && step == 0 {
+            } else if self.writer_readback && step == 0 && self.fresh_page {
                 assert_eq!(writes.as_slice(), ["ReMarkableBuddies\n\n"]);
                 display.scene.borrow_mut().push(writes.concat());
             } else if interpreting {
@@ -3451,10 +3451,16 @@ impl ResidentRenderer for SavedSceneOutput {
                 lease.reply_save,
                 super::super::ReplySavePhase::Typing
             ));
-            assert!(matches!(lease.cursor, StockCursor::AfterOwnedPrefix));
             assert_eq!(edit.before, "ReMarkableBuddies\n\n");
-            assert_eq!(self.output.text.borrow().as_slice(), [edit.before.as_str()]);
-            assert!(edit.after.is_empty());
+            if saved == edit.before {
+                assert!(matches!(lease.cursor, StockCursor::AfterOwnedPrefix));
+                assert_eq!(self.output.text.borrow().as_slice(), [edit.before.as_str()]);
+                assert!(edit.after.is_empty());
+            } else {
+                assert!(matches!(lease.cursor, StockCursor::AfterHeading(_)));
+                assert!(self.output.text.borrow().is_empty());
+                assert_eq!(edit.after, "Q: Earlier question\n\nA: Earlier answer\n");
+            }
             let note = long_writer_note();
             assert!(note.chars().count() > 512 && !note.is_ascii());
             assert_eq!(edit.text, format!("Q: {NOTE}\n\nA: {note}\n"));
@@ -4177,8 +4183,8 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         None,
     )?;
     check_ordinary_submissions(
-        [None, Some(Mode::Writer)]
-            .map(|mode| (mode, Submission::CurrentPage, false, false, None, None)),
+        [(None, false), (Some(Mode::Writer), false), (None, true)]
+            .map(|(mode, reuse)| (mode, Submission::CurrentPage, reuse, false, None, None)),
         false,
         Some(SavedReadback::WriterDraft),
     )
@@ -5260,12 +5266,13 @@ fn check_ordinary_submissions(
             report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
+        let with_history = upgraded_binding.is_some() || (writer_readback && reuse);
         let existing_conversation = if reuse {
             let conversation = ConversationId::new_v4();
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
             // This page already belonged to the conversation before this session started.
             backend.bind_opened_page(&ledger, conversation, &existing_facts, None)?;
-            if upgraded_binding.is_some() {
+            if with_history {
                 seed_verified_reply(&ledger, conversation, document, buddy, EARLIER_SCENE)?;
             }
             backend.early_source.as_mut().unwrap().0 = ReaderFacts::new(
@@ -5317,7 +5324,7 @@ fn check_ordinary_submissions(
                 guidance: None,
                 submission,
                 last_visible_text: None,
-                expect_reopened_history: upgraded_binding.is_some(),
+                expect_reopened_history: with_history,
                 steps: steps.clone(),
                 source: Rc::new(RefCell::new(None)),
                 images: vec![],
@@ -6446,7 +6453,7 @@ fn check_ordinary_submissions(
         } else {
             "Four."
         };
-        if upgraded_binding.is_some() {
+        if with_history {
             assert_eq!(Some(conversation), existing_conversation);
             assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
         }
@@ -6893,7 +6900,7 @@ fn check_ordinary_submissions(
             result.with_context(|| case.clone())?;
             assert_eq!(
                 write_count,
-                1 + usize::from(staged_question || writer_readback)
+                1 + usize::from(staged_question || (writer_readback && !reuse))
             );
             if submission == Submission::Reader {
                 assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
