@@ -7750,6 +7750,58 @@ fn check_blank_first_submit(
         })
         .collect();
     assert_eq!(turns, [submitted.turn()]);
+
+    // The editor saved the question before generation was canceled.
+    let mut canceled = submitted.turn().clone();
+    let conversation = canceled.conversation;
+    let HistoricalPageAssociationInspection::HistoricalCandidate(bound) =
+        ledger.inspect_page_association(conversation, visit.document, visit.page)?
+    else {
+        anyhow::bail!("missing Blank Start binding");
+    };
+    let question = crate::workflow::resident_output::format_question(draft);
+    let saved = staged_question_scene(&format!("{heading}{question}"));
+    let page = crate::device::native_text::read(&saved)?;
+    let mut shown = visit.clone();
+    shown.content_revision = Some(crate::storage::digest(&saved));
+    let (root, user) = submitted.heads();
+    canceled.outcome = Outcome::Canceled;
+    let receipt = ledger.record_attempt_outcome(
+        crate::writer::stage(canceled.exchange, "reader-failure"),
+        root,
+        user,
+        canceled,
+        crate::conversation::AttemptReason::Canceled,
+    )?;
+    assert!(reopen(&shown, &saved)?.is_none());
+    assert!(StockTypedBaseline::remember_native_reply(
+        ledger,
+        shown,
+        bound.binding_revision(),
+        receipt.historical.applied_root_revision,
+        page,
+    ));
+
+    let next = "What is ten plus two?";
+    let revisit = |history: &str| {
+        let bytes = staged_question_scene(&format!("{}{next}\n{history}", binding.before));
+        let mut current = visit.clone();
+        current.visit = "reopened-editor".into();
+        current.content_revision = Some(crate::storage::digest(&bytes));
+        reopen(&current, &bytes)
+    };
+    assert!(revisit(&question.replace(draft, "Changed question"))?.is_none());
+    let (resumed, scene) = revisit(&question)?.context("canceled question did not rearm")?;
+    let (_, recovered) = resumed
+        .clone()
+        .saved_draft(&scene)?
+        .context("missing new draft")?;
+    assert_eq!(recovered, next);
+    let fresh = resumed.retain_live(ledger, ConversationId::new_v4(), &recovered)?;
+    fresh.check_current(ledger)?;
+    let history =
+        Ledger::source_page_history(&ledger.inspect(conversation, false)?, bound.receipt())?;
+    assert_eq!(history.turns.as_slice(), std::slice::from_ref(fresh.turn()));
     Ok(())
 }
 

@@ -641,6 +641,11 @@ impl<'a> Dispatch<'a> {
                         failure.reason.clone(),
                     )?
                 };
+                if before.is_some() && failure.reason == AttemptReason::Canceled {
+                    return Err(error.context(typed_reader::SavedCancellation(
+                        saved.historical.applied_root_revision,
+                    )));
+                }
                 if saved.historical.records.contains(
                     &crate::conversation_feedback::opened_reply_id(admitted.operation),
                 ) {
