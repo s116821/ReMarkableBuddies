@@ -4,7 +4,7 @@ use super::memory::research::{
 };
 use crate::{
     config::inspection::strict_json,
-    llm::LLMEngine,
+    llm::{LLMEngine, ANSWER_BODY_BYTES, ANSWER_WITH_REFERENCES_BYTES},
     memory::Provenance,
     retrieval::IndexKey,
     storage::{digest, Uuid},
@@ -50,7 +50,7 @@ impl Default for AnswerOptions {
             max_input_bytes: 1024 * 1024,
             max_tokens: 128_000,
             max_response_bytes: 65536,
-            max_text_bytes: 16384,
+            max_text_bytes: ANSWER_BODY_BYTES,
             max_citations: 32,
             max_result_bytes: 131072,
         }
@@ -483,7 +483,8 @@ pub(crate) fn send_followup(
     };
     // The mixed composer may route to Writer, so it has no hosted tools.
     // Only an explicit Reader decision can request one more guarded handoff.
-    let result = submit(task, &response, web && !route_composer)?;
+    let direct_web = web && !route_composer;
+    let result = submit(task, &response, direct_web)?;
     if web
         && route_composer
         && result.trim_start().starts_with('{')
@@ -495,18 +496,34 @@ pub(crate) fn send_followup(
             OPTIONAL_WEB,
             true,
         )?;
-        return match parse_followup(answer, true, true)? {
+        return match parse_followup(answer, true, true, ANSWER_WITH_REFERENCES_BYTES)? {
             answer @ FollowupAnswer::ReaderAnswer { .. } => Ok(answer),
             _ => Err(AnswerRefusal::InvalidOutput.into()),
         };
     }
-    parse_followup(result, route_composer, reader_enabled)
+    parse_followup(
+        result,
+        route_composer,
+        reader_enabled,
+        reply_limit(direct_web, ANSWER_BODY_BYTES),
+    )
+}
+
+// Only an actual tool-enabled request can return adapter-appended links.
+// Preserve any tighter limit requested by the caller, including for web.
+fn reply_limit(web: bool, max_text_bytes: usize) -> usize {
+    if web && max_text_bytes == ANSWER_BODY_BYTES {
+        ANSWER_WITH_REFERENCES_BYTES
+    } else {
+        max_text_bytes
+    }
 }
 
 fn parse_followup(
     response: String,
     route_composer: bool,
     reader_enabled: bool,
+    max_text_bytes: usize,
 ) -> Result<FollowupAnswer> {
     // Reserve only a top-level kind for routing. Don't activate a command
     // quoted in a code block, or mistake a nested example for a command.
@@ -538,7 +555,7 @@ fn parse_followup(
     ensure!(
         reader_enabled
             && !text.is_empty()
-            && response.len() <= 16 * 1024
+            && response.len() <= max_text_bytes
             && !response.contains('\0'),
         AnswerRefusal::InvalidOutput
     );
@@ -812,7 +829,7 @@ fn answer_with_dispatch(
         (1..=1024 * 1024).contains(&options.max_input_bytes)
             && options.max_tokens > 0
             && (1..=65536).contains(&options.max_response_bytes)
-            && (1..=16384).contains(&options.max_text_bytes)
+            && (1..=ANSWER_BODY_BYTES).contains(&options.max_text_bytes)
             && options.max_citations <= 32
             && (1..=131072).contains(&options.max_result_bytes),
         AnswerRefusal::InvalidOptions
@@ -968,7 +985,7 @@ fn answer_with_dispatch(
     ensure!(
         !output.text.trim().is_empty()
             && !output.text.trim().eq_ignore_ascii_case("NONE")
-            && output.text.len() <= options.max_text_bytes
+            && output.text.len() <= reply_limit(web, options.max_text_bytes)
             && !output
                 .text
                 .chars()
@@ -1139,7 +1156,10 @@ pub(crate) fn render_references(draft: &AnswerDraft) -> Result<String> {
         text.push_str(REFERENCES_HEADING);
         for (_, reference) in references {
             text.push_str(&reference);
-            ensure!(text.len() <= 30 * 1024, "answer references exceed bound");
+            ensure!(
+                text.len() <= ANSWER_WITH_REFERENCES_BYTES,
+                "answer references exceed bound"
+            );
         }
     }
     Ok(text)
@@ -1156,10 +1176,13 @@ mod guarded_tests {
     use std::time::Duration;
 
     fn context() -> FrozenResearchContext {
+        context_with_policy(ResearchPolicy::Disabled)
+    }
+    fn context_with_policy(policy: ResearchPolicy) -> FrozenResearchContext {
         prior()
             .with_research(
                 research::ResearchInput {
-                    policy: research::ResearchPolicy::Disabled,
+                    policy,
                     directive: research::ResearchDirective::UsePolicy,
                     provider: None,
                     options: research::ResearchOptions {
@@ -1252,6 +1275,63 @@ mod guarded_tests {
             Ok(self.reply.clone())
         }
     }
+    #[test]
+    fn automatic_answers_keep_links_beyond_the_answer_body_budget() -> Result<()> {
+        let cited = format!(
+            "{}\n\nReferences:\nhttps://example.invalid/report\n",
+            "a".repeat(ANSWER_BODY_BYTES)
+        );
+        let mut engine = Engine::new("");
+        let preference = preference();
+        let receive = |max_text_bytes| {
+            answer_with_dispatch(
+                &context_with_policy(ResearchPolicy::Automatic),
+                &mut Engine::new(""),
+                AnswerOptions {
+                    max_text_bytes,
+                    ..AnswerOptions::default()
+                },
+                Some(&preference),
+                None,
+                |s| Ok(s.len()),
+                &mut |_| Ok(()),
+                |_, _, web| {
+                    assert!(web);
+                    Ok(cited.clone())
+                },
+            )
+        };
+        assert_eq!(render_references(&receive(ANSWER_BODY_BYTES)?)?, cited);
+        assert!(receive(ANSWER_BODY_BYTES - 1).is_err());
+
+        let images = super::super::images::Images::default();
+        for composer in [false, true] {
+            let typed = send_followup(
+                &mut engine,
+                ("Latest report?".into(), &images),
+                &preference,
+                FollowupPolicy::for_request(
+                    composer,
+                    true,
+                    ResearchPolicy::Automatic,
+                    "Latest report?",
+                ),
+                None,
+                &mut || Ok(()),
+                |_, _, web| {
+                    Ok(if web {
+                        cited.clone()
+                    } else {
+                        r#"{"kind":"reader-web"}"#.into()
+                    })
+                },
+            )?;
+            assert!(matches!(typed, FollowupAnswer::ReaderAnswer { text } if text == cited));
+        }
+        assert!(parse_followup(cited, true, true, ANSWER_BODY_BYTES).is_err());
+        Ok(())
+    }
+
     #[test]
     fn typed_web_is_off_for_writer_and_opt_out_and_only_follows_a_reader_choice() -> Result<()> {
         let mut engine = Engine::new("");
@@ -1458,7 +1538,12 @@ mod guarded_tests {
     #[test]
     fn typed_reader_keeps_plain_replies_separate_from_composer_controls() {
         assert!(matches!(
-            parse_followup(r#"{"k\u0069nd":"conversation-draft"}"#.into(), true, true),
+            parse_followup(
+                r#"{"k\u0069nd":"conversation-draft"}"#.into(),
+                true,
+                true,
+                ANSWER_BODY_BYTES
+            ),
             Ok(FollowupAnswer::ConversationDraft)
         ));
         for text in [
@@ -1469,7 +1554,7 @@ mod guarded_tests {
             r#"{"sample":{"kind":"word"}}"#,
         ] {
             assert!(
-                matches!(parse_followup(text.into(), true, true), Ok(FollowupAnswer::ReaderAnswer { text: answer }) if answer == text)
+                matches!(parse_followup(text.into(), true, true, ANSWER_BODY_BYTES), Ok(FollowupAnswer::ReaderAnswer { text: answer }) if answer == text)
             );
         }
         for invalid in [
@@ -1481,9 +1566,9 @@ mod guarded_tests {
             "```json\n{\"kind\":\"marked-draft\"}\n```",
             " ",
         ] {
-            assert!(parse_followup(invalid.into(), true, true).is_err());
+            assert!(parse_followup(invalid.into(), true, true, ANSWER_BODY_BYTES).is_err());
         }
-        assert!(parse_followup("8".into(), true, false).is_err());
+        assert!(parse_followup("8".into(), true, false, ANSWER_BODY_BYTES).is_err());
     }
 
     #[test]
