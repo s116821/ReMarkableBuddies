@@ -5839,24 +5839,8 @@ pub(crate) mod tests {
                 Request::Observe => ("observe", self.observe_file_change.as_ref()),
                 Request::CaptureSource(_) => ("capture", None),
                 #[cfg(feature = "installed-resident-output")]
-                Request::InspectPreviousInk {
-                    selected,
-                    previous,
-                    region,
-                } => {
-                    let (opened, _) = self._fixture.opened_page_probe();
-                    let (document, source): (ConversationId, ConversationId) =
-                        serde_json::from_slice(
-                            &std::fs::read(opened.with_file_name("declared-source.json")).unwrap(),
-                        )
-                        .unwrap();
-                    assert_eq!(selected.document.as_bytes(), document.as_bytes());
-                    assert_eq!(previous.as_bytes(), source.as_bytes());
-                    assert_eq!(
-                        selected.page,
-                        Uuid::parse(&std::fs::read_to_string(opened).unwrap()).unwrap()
-                    );
-                    let mut events = self.events.borrow_mut();
+                Request::InspectPreviousInk { region, .. } => {
+                    let events = self.events.borrow();
                     let expected = if events.contains(&"local question") {
                         (237, 63, 367, 93)
                     } else {
@@ -5868,8 +5852,7 @@ pub(crate) mod tests {
                             <= super::super::indicator::CADENCE
                     );
                     assert!(!events.contains(&"ink inspected"));
-                    events.push("ink inspected");
-                    return Ok(Reply::PreviousInk(vec![]));
+                    ("ink inspected", None)
                 }
                 _ => panic!("effect request"),
             };
@@ -5887,6 +5870,12 @@ pub(crate) mod tests {
             );
             #[cfg(feature = "installed-resident-output")]
             {
+                if event == "ink inspected" {
+                    assert!(
+                        matches!(&result, Ok(Reply::PreviousInk(lines)) if lines.len() == 2),
+                        "{result:?}"
+                    );
+                }
                 let mut events = self.events.borrow_mut();
                 if let Some(index) = events
                     .iter()
