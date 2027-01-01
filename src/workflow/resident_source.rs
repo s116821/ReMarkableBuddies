@@ -500,6 +500,40 @@ struct DisplayedReaderPrefix {
 }
 
 #[cfg(feature = "installed-resident-output")]
+struct LateQuestionSave {
+    pending: crate::conversation::PendingReaderQuestion,
+    watch: Box<dyn super::resident_output::ReaderSaveObservation>,
+    expected: String,
+    document: crate::storage::Uuid,
+    page: crate::storage::Uuid,
+    session: String,
+    profile: String,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl LateQuestionSave {
+    fn observe(&mut self) -> Result<Option<String>> {
+        let Some(saved) = self.watch.observe_original_prefix(&self.expected)? else {
+            return Ok(None);
+        };
+        let scene = saved.observation;
+        ensure!(
+            scene.document == self.document
+                && scene.page == self.page
+                && scene.session == self.session
+                && scene.capability_revision == self.profile
+                && !scene.visit.is_empty(),
+            "Late question save differs from its original page"
+        );
+        Ok(Some(
+            scene
+                .content_revision
+                .context("Missing question revision")?,
+        ))
+    }
+}
+
+#[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) const EDIT_BYTES: usize = 60_000;
 
 /// Reader prepends at the empty input boundary. Count the whole exchange
@@ -797,6 +831,8 @@ pub(super) struct ResidentSourceOwner {
     #[cfg(feature = "installed-resident-output")]
     reader_save: Option<ReaderSave>,
     #[cfg(feature = "installed-resident-output")]
+    late_question: Option<Box<LateQuestionSave>>,
+    #[cfg(feature = "installed-resident-output")]
     editor: editor::DraftInput,
     #[cfg(all(test, feature = "installed-resident-output"))]
     ordinary_pdf_fixture: Option<(std::path::PathBuf, std::path::PathBuf)>,
@@ -925,6 +961,8 @@ impl ResidentSourceOwner {
             pending_label: false,
             #[cfg(feature = "installed-resident-output")]
             reader_save: None,
+            #[cfg(feature = "installed-resident-output")]
+            late_question: None,
             #[cfg(feature = "installed-resident-output")]
             editor: editor::DraftInput::default(),
             #[cfg(all(test, feature = "installed-resident-output"))]
@@ -1267,6 +1305,7 @@ impl ResidentSourceOwner {
             // Drain a ready reply once, without waiting or writing more keys.
             self.check_reader_save();
             self.reader_save = None;
+            self.late_question = None;
             self.cancel_editor();
         }
         self.deadline = Some(released.released_at + acquisition);
@@ -3557,17 +3596,51 @@ impl ResidentSourceOwner {
 
         // A draft can be saved with the question, or be live in the editor
         // before a save. Neither is evidence that the answer was displayed.
-        if self.editor.enabled() && !opened.render_started {
-            if let Some(prefix) = opened
-                .prefix
-                .as_mut()
-                .filter(|prefix| prefix.question.is_some() && prefix.question == attempt.user.text)
-            {
-                if let Ok(Some(input)) = prefix.watch.question_input(&prefix.typed) {
-                    self.editor
-                        .resume_local_question(ledger, opened, root, input);
-                }
+        let Some(prefix) = opened.prefix.as_mut().filter(|prefix| {
+            !opened.render_started
+                && prefix.question.is_some()
+                && prefix.question == attempt.user.text
+        }) else {
+            return Ok(());
+        };
+        if self.editor.enabled() {
+            if let Ok(Some(input)) = prefix.watch.question_input(&prefix.typed) {
+                self.editor
+                    .resume_local_question(ledger, opened, root, input);
+                return Ok(());
             }
+        }
+
+        // Only an acknowledged question with no attempted answer can still
+        // gain a save witness. A rejected readback stays rejected.
+        if self.foreground_interrupted
+            && !self.canceled
+            && !self.fatal
+            && matches!(prefix.prewrite, Ok(None))
+        {
+            let answer = attempt
+                .assistant
+                .as_ref()
+                .context("Missing retained answer")?;
+            let Ok(pending) =
+                ledger.pending_reader_question(answer, &attempt.user, &opened.association, root)
+            else {
+                log::warn!("Could not verify the retained answer for a late question save");
+                return Ok(());
+            };
+            let receipt = opened.association.receipt();
+            let mut prefix = opened.prefix.take().context("Question watch missing")?;
+            prefix.watch.recheck_on_handoff();
+            self.late_question = Some(Box::new(LateQuestionSave {
+                pending,
+                watch: prefix.watch,
+                expected: prefix.typed,
+                document: receipt.observed_document,
+                page: receipt.observed_page,
+                session: runtime_session(&opened.placement.runtime),
+                profile: runtime_fingerprint(&opened.placement.runtime.profile_sha256),
+            }));
+            log::info!("Watching for the original question save after leaving");
         }
         Ok(())
     }

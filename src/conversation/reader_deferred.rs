@@ -42,6 +42,49 @@ pub(crate) enum ReaderReadback {
     Baseline(Uuid),
 }
 
+/// In-memory witness for a submitted handwritten question whose save is
+/// still pending. It is never reconstructed during page reopening.
+pub(crate) struct PendingReaderQuestion {
+    captured: Captured,
+    answer: Turn,
+    root: Uuid,
+    binding: Uuid,
+    question: Uuid,
+}
+
+impl PendingReaderQuestion {
+    pub(crate) fn confirm(self, ledger: &Ledger, scene_sha256: &str) -> Result<()> {
+        ensure!(
+            crate::storage::valid_digest(scene_sha256),
+            "invalid saved question digest"
+        );
+        let mut answer = self.answer;
+        let revision = reader_head(&self.captured, answer.id)?.revision_id;
+        let Outcome::AwaitingPage { prewrite, .. } = &mut answer.outcome else {
+            bail!("Reader answer no longer awaiting a page");
+        };
+        *prewrite = Some(Box::new(ReaderPrewrite {
+            binding_revision: self.binding,
+            question: self.question,
+            question_revision: reader_head(&self.captured, self.question)?.revision_id,
+            scene_sha256: scene_sha256.to_owned(),
+        }));
+        ledger.advance_with_capture(
+            crate::writer::stage(answer.id, "reader-late-question-save"),
+            ExpectedHeads([self.root].into()),
+            ExpectedHeads([revision].into()),
+            answer,
+            Some(AdvanceReason::ConfirmLateReaderQuestion),
+            None,
+            None,
+            Some(&self.captured),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+}
+
 impl Ledger {
     /// Only a matching target record proves the first line is a separate
     /// source label. A literal answer can also begin with "About: ".
@@ -571,6 +614,62 @@ impl Ledger {
         self.save_reader_deferral(draft, opened, &original, proof)
     }
 
+    pub(crate) fn pending_reader_question(
+        &self,
+        answer: &Turn,
+        user: &Turn,
+        opened: &HistoricalPageAssociation,
+        retained_root: Uuid,
+    ) -> Result<PendingReaderQuestion> {
+        let receipt = opened.receipt();
+        ensure!(
+            opened.locally_installed()
+                && answer.conversation == receipt.conversation
+                && user.conversation == answer.conversation
+                && user.exchange == answer.exchange
+                && user.id != crate::writer::stage(user.exchange, "composer-user")
+                && user.role == Role::User
+                && user.mode == Mode::Reader
+                && user.outcome == Outcome::Interpreted
+                && user.text.as_ref().is_some_and(|text| !text.is_empty())
+                && answer.role == Role::Assistant
+                && answer.mode == Mode::Reader
+                && answer.completion.is_none()
+                && matches!(answer.outcome, Outcome::AwaitingPage { document, page, prewrite: None }
+                    if document == receipt.observed_document && page == receipt.observed_page),
+            "Reader question no longer has a pending original save"
+        );
+        let captured = self.capture_reader_exchange(user, opened, answer.id)?;
+        let question = reader_head(&captured, user.id)?;
+        let current_answer = reader_head(&captured, answer.id)?;
+        let operation = crate::writer::stage(answer.id, "reader-awaiting-page");
+        let retained = self
+            .replay(operation, &Self::fingerprint(&("advance", answer))?)?
+            .context("Reader deferral receipt absent")?;
+        ensure!(
+            reader_head(&captured, answer.conversation)?.revision_id == retained_root
+                && question.actor_id == self.store.actor_id
+                && current_answer.actor_id == self.store.actor_id
+                && matches!(Self::decode(current_answer)?, Record::Turn(current) if current == *answer)
+                && retained.historical.conversation == answer.conversation
+                && retained.historical.applied_root_revision == retained_root
+                && retained.historical.records == [answer.id]
+                && retained.historical.binding
+                    == Some(Self::binding_id(
+                        receipt.observed_document,
+                        receipt.observed_page
+                    )),
+            "Reader question or retained answer changed"
+        );
+        Ok(PendingReaderQuestion {
+            captured,
+            answer: answer.clone(),
+            root: retained_root,
+            binding: opened.binding_revision(),
+            question: user.id,
+        })
+    }
+
     fn reader_deferral_draft(&self, draft: &Turn) -> Result<Captured> {
         let original = self
             .store
@@ -753,11 +852,15 @@ mod tests {
         Revisit { installed: bool },
         Notice,
         NoticeInterrupted,
+        LateQuestion { stale: bool },
     }
 
     fn exercise_deferral(case: Case, fault: Fault) -> Result<()> {
         let revisit = matches!(case, Case::Revisit { .. });
-        let installed = matches!(case, Case::Revisit { installed: true });
+        let installed = matches!(
+            case,
+            Case::Revisit { installed: true } | Case::LateQuestion { .. }
+        );
         let stale_question = matches!(case, Case::Canceled);
         let path = std::env::temp_dir().join(format!("reader-deferral-{}", Uuid::new_v4()));
         let result = (|| {
@@ -769,7 +872,7 @@ mod tests {
             let ledger = Ledger::new(store.clone());
             let mut receipt: BindingReceipt =
                 serde_json::from_slice(include_bytes!("../../tests/fixtures/binding-v1.json"))?;
-            if revisit {
+            if revisit || installed {
                 receipt.evidence_origin = if installed {
                     "installed-native-guarded-v1"
                 } else {
@@ -856,6 +959,41 @@ mod tests {
                 )?;
                 Ok(())
             };
+            if let Case::LateQuestion { stale } = case {
+                let (retained, root) =
+                    ledger.defer_resident_reader_answer(draft, &user, &opened, None)?;
+                let pending = ledger.pending_reader_question(&retained, &user, &opened, root)?;
+                let scene = digest(b"saved question");
+                if stale {
+                    cancel()?;
+                    assert!(pending.confirm(&ledger, &scene).is_err());
+                    let saved = store.value(Namespace::Conversation, retained.id)?.unwrap();
+                    assert_eq!(Ledger::decode(&saved)?, Record::Turn(retained));
+                } else {
+                    pending.confirm(&ledger, &scene)?;
+                    let saved = store.value(Namespace::Conversation, retained.id)?.unwrap();
+                    let mut expected = retained.clone();
+                    expected.outcome = Outcome::AwaitingPage {
+                        document,
+                        page,
+                        prewrite: Some(Box::new(ReaderPrewrite {
+                            binding_revision: opened.binding_revision(),
+                            question: user.id,
+                            question_revision: reader_head(
+                                &ledger.capture_reader_exchange(&user, &opened, retained.id)?,
+                                user.id,
+                            )?
+                            .revision_id,
+                            scene_sha256: scene,
+                        })),
+                    };
+                    assert_eq!(Ledger::decode(&saved)?, Record::Turn(expected));
+                    assert!(ledger
+                        .pending_reader_question(&retained, &user, &opened, root)
+                        .is_err());
+                }
+                return Ok(());
+            }
             if unstaged {
                 let interrupted = matches!(case, Case::NoticeInterrupted);
                 let mut typed = false;
@@ -1038,5 +1176,11 @@ mod tests {
             exercise_deferral(Case::Revisit { installed }, Fault::None)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn late_saved_question_requires_the_exact_unclaimed_answer_and_question() -> Result<()> {
+        exercise_deferral(Case::LateQuestion { stale: false }, Fault::None)?;
+        exercise_deferral(Case::LateQuestion { stale: true }, Fault::None)
     }
 }

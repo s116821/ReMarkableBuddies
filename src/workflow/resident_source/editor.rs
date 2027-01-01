@@ -1162,12 +1162,38 @@ impl ResidentSourceOwner {
         self.wait_when_idle(idle, watching.is_some())
     }
 
+    // Observe saves independently of visits so an unfinished question in one
+    // notebook never prevents using another. Only a visit can deliver a reply.
+    pub(super) fn check_late_question_save(&mut self) {
+        let Some(mut question) = self.late_question.take() else {
+            return;
+        };
+        let result = match question.observe() {
+            Ok(None) => {
+                self.late_question = Some(question);
+                return;
+            }
+            Ok(Some(scene)) => question
+                .pending
+                .confirm(&Ledger::new(self.store.clone()), &scene),
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(()) => {
+                log::info!("Late question save confirmed. Answer awaits the original page.");
+                self.editor.visit_pending = true;
+            }
+            Err(_) => log::warn!("Late question save unconfirmed. Kept answer in history."),
+        }
+    }
+
     pub(in crate::workflow) fn check_editor(
         &mut self,
         health: &mut ServiceHealth,
         reader: bool,
         idle: Option<&crate::device::input_observer::InputObserver>,
     ) -> Result<()> {
+        self.check_late_question_save();
         self.check_visit(health, reader, None);
         if self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());

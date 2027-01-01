@@ -1335,7 +1335,7 @@ impl Attempt {
             _ if scene_sha256.is_some() => {
                 log::warn!("Reader answer retained in history only: page proof refused");
             }
-            _ => log::warn!("Reader answer retained in history only: no verified page save"),
+            _ => log::info!("Reader answer retained without a confirmed page save"),
         }
         self.assistant = Some(retained);
         Ok(root)
