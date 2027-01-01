@@ -6307,7 +6307,36 @@ fn check_ordinary_submissions(
 
                 scene.borrow_mut().push(saved);
                 assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
+                // Repeat Blank Start on the same page with no navigation
+                // signal. Reuse must schedule a fresh check of the saved edit.
+                let owner = workflow.resident_source.as_mut().unwrap();
+                assert!(owner.blank_start_requested());
+                owner.editor.enable_shortcut_fixture();
+                let crate::workflow::AcquiredEvidence::ResidentHistorical(capture) =
+                    workflow.acquire_reader_evidence()?
+                else {
+                    anyhow::bail!("missing resident page");
+                };
+                let bound = ledger
+                    .resident_answer_association(&capture)?
+                    .context("missing Blank Start binding")?;
+                assert_eq!(bound.receipt().observed_page, opened);
+                assert!(matches!(
+                    workflow.render_resident_answer(
+                        &ledger,
+                        conversation,
+                        ResidentOutputText::Plain(""),
+                        Some(&bound),
+                        &mut || anyhow::bail!("reuse must not modify the page"),
+                    )?,
+                    ResidentOutputOutcome::ReusedWithoutWrite
+                ));
                 workflow.finish_request()?;
+                let owner = workflow.resident_source.as_mut().unwrap();
+                assert!(owner.next_visit().is_some());
+                assert!(owner.next_visit().is_none());
+                assert_eq!(written.borrow().as_slice(), &[heading.as_str()]);
+                assert_eq!(rendered_pages.borrow().as_slice(), &[target]);
                 assert_eq!(steps.get(), 0);
                 assert_eq!(
                     ledger.expected(Namespace::Conversation, conversation)?,

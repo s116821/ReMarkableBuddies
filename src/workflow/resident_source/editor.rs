@@ -1043,7 +1043,7 @@ impl ResidentSourceOwner {
             .context("Shared Reader keyboard absent")
     }
 
-    fn next_visit(&mut self) -> Option<RuntimeIdentity> {
+    pub(super) fn next_visit(&mut self) -> Option<RuntimeIdentity> {
         // A navigation signal can precede the old subscription's refusal.
         // Coalesce it until the editor and the previous save have both settled.
         if let Some(events) = &self.editor.visits {
