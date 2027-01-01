@@ -63,48 +63,14 @@ impl FrozenNotebookPayloads {
         context: PayloadContext<'_>,
         reducer_images: crate::conversation::receiving::images::Images,
     ) -> Result<Self> {
-        Self::new_with_memory(source, archive, context, reducer_images, None)
-    }
-
-    pub(crate) fn new_with_memory(
-        source: &ValidatedNotebook,
-        archive: &ArchivedNormalizedSource,
-        context: PayloadContext<'_>,
-        reducer_images: crate::conversation::receiving::images::Images,
-        memory: Option<crate::memory::receiving::OrdinarySnapshot>,
-    ) -> Result<Self> {
         Self::freeze(
             source,
             archive,
             context,
             reducer_images,
-            memory
-                .as_ref()
-                .and_then(|state| state.part())
-                .map(str::to_owned),
             None,
-        )
-    }
-
-    /// Only the bound composer receiver supplies its already admitted prior turns.
-    pub(super) fn new_with_bound_history(
-        source: &ValidatedNotebook,
-        archive: &ArchivedNormalizedSource,
-        context: PayloadContext<'_>,
-        reducer_images: crate::conversation::receiving::images::Images,
-        memory: Option<crate::memory::receiving::OrdinarySnapshot>,
-        handwritten: &std::collections::BTreeSet<Uuid>,
-    ) -> Result<Self> {
-        Self::freeze(
-            source,
-            archive,
-            context,
-            reducer_images,
-            memory
-                .as_ref()
-                .and_then(|state| state.part())
-                .map(str::to_owned),
-            Some(handwritten),
+            &Default::default(),
+            false,
         )
     }
 
@@ -114,7 +80,8 @@ impl FrozenNotebookPayloads {
         context: PayloadContext<'_>,
         reducer_images: crate::conversation::receiving::images::Images,
         memory: Option<String>,
-        bound_history: Option<&std::collections::BTreeSet<Uuid>>,
+        handwritten: &std::collections::BTreeSet<Uuid>,
+        submitted: bool,
     ) -> Result<Self> {
         archive.validate_bytes(source.canonical_bytes())?;
         ensure!(
@@ -131,7 +98,7 @@ impl FrozenNotebookPayloads {
                 Outcome::Generated | Outcome::AwaitingPage { .. } | Outcome::ReconcileRequired,
                 Mode::Reader,
                 Role::Assistant,
-            ) => bound_history.is_some(),
+            ) => submitted,
             _ => false,
         };
         ensure!(
@@ -169,15 +136,12 @@ impl FrozenNotebookPayloads {
                 Ok((draft.id, revision.clone(), digest(text.as_bytes())))
             })
             .transpose()?;
-        let has_handwritten_history = bound_history.is_some_and(|turns| !turns.is_empty());
-        let model_history = if let Some(handwritten) = bound_history {
-            serde_json::to_value(crate::conversation::receiving::model_history_with_input(
-                context.history,
-                handwritten,
-            ))?
-        } else {
-            serde_json::to_value(context.history)?
-        };
+        let has_handwritten_history = context
+            .history
+            .iter()
+            .any(|turn| handwritten.contains(&turn.id));
+        let model_history =
+            crate::conversation::receiving::model_history_with_input(context.history, handwritten);
         let base = json!({"request":context.request,"explicit_guidance":archive.guidance,
             "history":model_history,"history_range":context.history_range,
             "selected_draft":context.prior.map(|(draft,_)|draft.text.as_deref()),
@@ -417,22 +381,55 @@ mod tests {
         .unwrap();
         let preference_part =
             crate::config::personalization::receiving_prompt_part(saved_preference);
-        let frozen = FrozenNotebookPayloads::new(
-            &source,
-            &archive,
-            PayloadContext {
-                operation: Uuid::new_v4(),
-                request: "Exact request Ã©\nline two",
-                personalization: &preference,
-                history: &[],
-                history_range: None,
-                prior: None,
-                max_model_calls: 2,
-            },
-        )
-        .unwrap();
+        let user = || crate::conversation::target_source::tests::user(archive.conversation);
+        let ink = Turn {
+            text: Some("Use glue ink".into()),
+            ..user()
+        };
+        let correction = Turn {
+            sequence: 1,
+            text: Some("Actually, I meant blue ink".into()),
+            ..user()
+        };
+        let freeze = |history: &[Turn]| {
+            FrozenNotebookPayloads::freeze(
+                &source,
+                &archive,
+                PayloadContext {
+                    operation: Uuid::new_v4(),
+                    request: "Exact request Ã©\nline two",
+                    personalization: &preference,
+                    history,
+                    history_range: None,
+                    prior: None,
+                    max_model_calls: 2,
+                },
+                Default::default(),
+                None,
+                &[ink.id].into(),
+                false,
+            )
+        };
+        // Identifying the handwriting does not admit unconfirmed replies.
+        let pending = Turn {
+            sequence: 1,
+            role: Role::Assistant,
+            outcome: Outcome::Generated,
+            ..user()
+        };
+        assert!(freeze(&[ink.clone(), pending]).is_err());
+        let frozen = freeze(&[ink.clone(), correction]).unwrap();
+        let check_history = |parts: &[String]| {
+            assert!(parts[0].contains("latest explicit user correction"));
+            let frame: Value = serde_json::from_str(parts.last().unwrap()).unwrap();
+            assert_eq!(frame["history"][0]["input"], "handwriting");
+            assert_eq!(frame["history"][0]["text"], "Use glue ink");
+            assert!(frame["history"][1].get("input").is_none());
+            assert_eq!(frame["history"][1]["text"], "Actually, I meant blue ink");
+        };
         assert_eq!(source.document().units.len(), 2);
         let parts = frozen.map_parts(0).unwrap();
+        check_history(parts);
         assert_eq!(parts.len(), 3);
         assert_eq!(parts[1], preference_part);
         assert!(!parts.join("\n").contains("UNSELECTED PRIVATE UNIT"));
@@ -456,6 +453,7 @@ mod tests {
                 text,
             };
             let parts = frozen.reducer_parts(&[result]).unwrap();
+            check_history(&parts);
             assert_eq!(parts.len(), 3);
             assert_eq!(parts[1], preference_part);
             assert!(

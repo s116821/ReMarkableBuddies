@@ -1310,6 +1310,8 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         direct_save: bool,
         fail_draft: bool,
         regional_instruction: bool,
+        correction_instruction: bool,
+        payload: serde_json::Value,
         images: Vec<String>,
         source: Vec<u8>,
         masks: &'a RefCell<Vec<(String, String)>>,
@@ -1322,12 +1324,20 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         fn add_text_content(&mut self, text: &str) {
             self.regional_instruction |=
                 text.contains("Use only the supplied regional transcription");
+            self.correction_instruction |= text.contains("latest explicit user correction");
+            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(text) {
+                if payload.get("history").is_some() {
+                    self.payload = payload;
+                }
+            }
         }
         fn add_image_content(&mut self, image: &str) {
             self.images.push(image.to_owned());
         }
         fn clear_content(&mut self) {
             self.regional_instruction = false;
+            self.correction_instruction = false;
+            self.payload = serde_json::Value::Null;
             self.images.clear();
         }
         fn execute(&mut self) -> Result<String> {
@@ -1423,6 +1433,24 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 (2, circled) => {
                     assert!(self.images.is_empty());
                     assert_eq!(self.regional_instruction, circled.is_some());
+                    if self.direct_save && circled.is_none() && !self.fail_draft {
+                        assert!(self.correction_instruction);
+                        assert_eq!(self.payload["request"], DIRECT_SAVE[1]);
+                        let history = self.payload["history"]
+                            .as_array()
+                            .context("Shared handwritten Writer history missing")?;
+                        let [prior_request, prior_draft] = history.as_slice() else {
+                            anyhow::bail!("expected only the prior request and visible draft");
+                        };
+                        assert_eq!(prior_request["text"], SAVE_HIGHLIGHT);
+                        assert_eq!(prior_request["input"], "handwriting");
+                        assert_eq!(prior_request["outcome"], "interpreted");
+                        assert_eq!(prior_draft["outcome"], "generated");
+                        assert!(prior_draft["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("x = 7")));
+                        assert!(history.iter().all(|turn| turn["completion"].is_null()));
+                    }
                     if self.fail_draft {
                         anyhow::bail!("private provider diagnostic");
                     }
@@ -1536,6 +1564,8 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 direct_save,
                 fail_draft: fails(i),
                 regional_instruction: false,
+                correction_instruction: false,
+                payload: serde_json::Value::Null,
                 images: Vec::new(),
                 source: Vec::new(),
                 masks: &masks,

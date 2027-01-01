@@ -456,6 +456,7 @@ struct SubmissionModel {
 pub(in crate::workflow) fn diagram_draft_model(
     png: &[u8],
     readable: bool,
+    expect_reopened_history: bool,
 ) -> (impl crate::LLMEngine, &'static str, Option<&'static str>) {
     // The caller already routed this request. Start at displayed-page recognition.
     let case = if readable {
@@ -463,7 +464,8 @@ pub(in crate::workflow) fn diagram_draft_model(
     } else {
         PageVisual::Unreadable
     };
-    let model = routed_draft_model(png, Submission::PageVisual(case));
+    let mut model = routed_draft_model(png, Submission::PageVisual(case));
+    model.expect_reopened_history = expect_reopened_history;
     (model, case.request(), case.draft())
 }
 
@@ -899,6 +901,19 @@ impl SubmissionModel {
                 } else {
                     assert_eq!(input["request"], self.submission.page_request());
                     if let Submission::PageVisual(case) = self.submission {
+                        if self.expect_reopened_history {
+                            let prior = input["history"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|turn| turn["text"] == case.request())
+                                .context("missing earlier handwritten note request")?;
+                            assert_eq!(prior["input"], "handwriting");
+                            assert!(self
+                                .text
+                                .iter()
+                                .any(|part| part.contains("latest explicit user correction")));
+                        }
                         assert_eq!(
                             input["source_provenance"]["selection"],
                             serde_json::json!({"scope":"page","page":1})

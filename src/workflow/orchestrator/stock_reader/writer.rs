@@ -276,13 +276,13 @@ mod tests {
         let before = ledger.expected(Namespace::Conversation, conversation)?;
         let (source, answer_page) = bind(&ledger, conversation)?;
         let png = DIAGRAM;
-        let (model, request, markdown) = diagram_draft_model(png, true);
+        let (model, request, markdown) = diagram_draft_model(png, true, false);
         let operation = Uuid::new_v4();
-        let mut input = DraftInput {
+        let input = |operation, expected_root| DraftInput {
             conversation,
             operation,
             answer_page,
-            expected_root: before,
+            expected_root,
             source: &source,
             page_number: 1,
             png: png.to_vec(),
@@ -290,30 +290,32 @@ mod tests {
             guidance: None,
             handwriting: None,
         };
-        assert!(input.retain_source(&ledger).is_err());
-        input.expected_root = ledger.expected(Namespace::Conversation, conversation)?;
+        assert!(input(operation, before).retain_source(&ledger).is_err());
         let config = crate::config::Config {
             paths: ledger.store().paths.clone(),
             ..Default::default()
         };
-        let mut dispatch =
-            Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let destination = Arc::new(crate::writer_flow::tests::Destination::default());
-        dispatch.test_note_destination = Some(destination.clone());
-        let workflow =
-            Workflow::with_device(Box::new(RefusingBackend::with_owned_fixture()), false);
-        let mut orchestrator = Orchestrator::new(workflow, model, ledger);
-        let selected = generate(
-            &mut orchestrator,
-            &dispatch,
-            input,
-            Instant::now() + Duration::from_secs(30),
-        )?;
+        let run = |ledger: Ledger, model, operation| {
+            let mut dispatch =
+                Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
+            dispatch.test_note_destination = Some(destination.clone());
+            let workflow =
+                Workflow::with_device(Box::new(RefusingBackend::with_owned_fixture()), false);
+            let expected = ledger.expected(Namespace::Conversation, conversation)?;
+            generate(
+                &mut Orchestrator::new(workflow, model, ledger),
+                &dispatch,
+                input(operation, expected),
+                Instant::now() + Duration::from_secs(30),
+            )
+        };
+        let selected = run(ledger, model, operation)?;
         let (draft, document, _) = selected.presentation()?;
         assert_eq!(draft.id, writer::stage(operation, "draft"));
         assert_eq!(document, source.document);
         assert_eq!(destination.counts(), (0, 0, 0));
-        drop((selected, orchestrator, dispatch));
+        drop(selected);
 
         let ledger = Ledger::new(Arc::new(Store::open_source_target_startup(&config)?));
         let persisted = ledger.writer_turn(draft.id, conversation)?;
@@ -350,10 +352,7 @@ mod tests {
             max_turns: 64,
             provider_token_limit: Some(16 * 1024),
         };
-        let context =
-            ledger.reader_prior_context(conversation, None, None, None, &budget, |turns| {
-                Ok(turns.len())
-            })?;
+        let context = ledger.context(conversation, &budget, |turns| Ok(turns.len()))?;
         assert_eq!(
             context.handwritten,
             std::collections::BTreeSet::from([original.id])
@@ -376,6 +375,9 @@ mod tests {
                 .as_slice(),
             png
         );
+        let (next, _, _) = diagram_draft_model(png, true, true);
+        run(ledger, next, Uuid::new_v4())?;
+        assert_eq!(destination.counts(), (0, 0, 0));
         Ok(())
     }
 
@@ -390,7 +392,7 @@ mod tests {
         };
         let dispatch =
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
-        let (model, request, _) = diagram_draft_model(DIAGRAM, false);
+        let (model, request, _) = diagram_draft_model(DIAGRAM, false, false);
         let workflow =
             Workflow::with_device(Box::new(RefusingBackend::with_owned_fixture()), false);
         let mut orchestrator = Orchestrator::new(workflow, model, ledger);
