@@ -1,4 +1,5 @@
 use super::{ProviderRefused, PNG_DATA_PREFIX};
+use crate::llm::{ANSWER_BODY_BYTES, ANSWER_WITH_REFERENCES_BYTES};
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -170,7 +171,7 @@ pub(super) fn parse(body: &str) -> Result<String> {
         ensure!(part["type"] == "output_text", INVALID);
         let text = part["text"].as_str().context(INVALID)?;
         ensure!(
-            answer.len().saturating_add(text.len()) <= 16 * 1024 && !text.contains('\0'),
+            answer.len().saturating_add(text.len()) <= ANSWER_BODY_BYTES && !text.contains('\0'),
             INVALID
         );
         answer.push_str(text);
@@ -213,7 +214,10 @@ pub(super) fn parse(body: &str) -> Result<String> {
     for url in references {
         suffix.push_str(url);
         suffix.push('\n');
-        ensure!(answer.len() + suffix.len() <= 30 * 1024, INVALID);
+        ensure!(
+            answer.len() + suffix.len() <= ANSWER_WITH_REFERENCES_BYTES,
+            INVALID
+        );
     }
     answer.push_str(&suffix);
     Ok(answer)
@@ -270,6 +274,16 @@ mod tests {
             parse(&response(vec![search.clone(), answer(text, annotations)])).unwrap(),
             format!("{text}\n\nReferences:\n{link}\n")
         );
+        let full = "a".repeat(ANSWER_BODY_BYTES);
+        assert_eq!(
+            parse(&response(vec![
+                search.clone(),
+                answer(&full, vec![citation(link)])
+            ]))
+            .unwrap(),
+            format!("{full}\n\nReferences:\n{link}\n")
+        );
+        assert!(parse(&response(vec![answer(&format!("{full}a"), vec![])])).is_err());
         for bad in [
             "http://example.invalid/result",
             "https://private@invalid.example/result",

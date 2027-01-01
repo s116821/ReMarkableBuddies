@@ -2,6 +2,9 @@ pub mod openai;
 
 use anyhow::Result;
 
+pub(crate) const ANSWER_BODY_BYTES: usize = 16 * 1024;
+pub(crate) const ANSWER_WITH_REFERENCES_BYTES: usize = 30 * 1024;
+
 /// A definite provider response declining the submitted request. The error
 /// carries no upstream body, status details, or request data.
 #[derive(Debug)]
@@ -68,6 +71,8 @@ pub trait LLMEngine {
         false
     }
 
+    /// Bound the model's answer to 16 KiB before appending verified citation
+    /// links. The complete plain-text result, including links, may use 30 KiB.
     fn execute_with_optional_web(
         &mut self,
         _progress: &mut dyn FnMut() -> Result<()>,
