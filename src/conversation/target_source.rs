@@ -1085,6 +1085,21 @@ pub(crate) mod tests {
             centers[0]["reader_target"]["normalized"],
             serde_json::json!([0.5, 0.25])
         );
+        let mut history = ContextView {
+            turns: context.turns.clone(),
+            resident_captures: crate::writer::conversation_overview(context.clone()),
+            ..Default::default()
+        };
+        let mut note = serde_json::json!({});
+        crate::writer::add_conversation_subject(&mut note, &history);
+        assert_eq!(
+            note["inferred_overview"]["subject"].as_str(),
+            expected_subject
+        );
+        let mut changed = context;
+        changed.targets[0].target.previous = Some(changed.targets[0].reference.clone());
+        history.resident_captures = crate::writer::conversation_overview(changed);
+        assert!(history.resident_captures.is_empty());
     }
 
     #[test]

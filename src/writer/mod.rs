@@ -741,6 +741,28 @@ pub(crate) fn submitted_refinement(
     Ok(Some(SubmittedRefinement::Inline(draft.id)))
 }
 
+/// The first target can describe the same overview. A revised target must
+/// never bring back the earlier reading.
+pub(crate) fn conversation_overview(
+    page: crate::conversation::ContextView,
+) -> Vec<crate::conversation::ResidentCaptureHistory> {
+    match (page.targets.as_slice(), page.resident_captures.as_slice()) {
+        ([], [_]) => page.resident_captures,
+        ([view], [capture])
+            if view.target.previous.is_none()
+                && view.target.introduced_by == capture.turn
+                && view.target.source.record.record == capture.id
+                && matches!(
+                    view.target.candidate.understanding,
+                    crate::conversation::target::Understanding::Interpreted
+                ) =>
+        {
+            page.resident_captures
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// Reuse the subject from the overview verified during routing.
 pub(crate) fn add_conversation_subject(
     payload: &mut serde_json::Value,
