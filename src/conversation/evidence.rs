@@ -276,6 +276,12 @@ impl FollowupRequestHead {
 }
 
 impl FollowupEvidence {
+    // Installed notebooks and PDFs share this persisted operation name.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn provider_failure_operation(exchange: Uuid) -> Uuid {
+        crate::writer::stage(exchange, "reader-pdf-provider-failure")
+    }
+
     pub(crate) fn with_current<T>(
         &self,
         ledger: &Ledger,
@@ -331,11 +337,11 @@ impl FollowupEvidence {
     pub(crate) fn record_provider_failure(
         &mut self,
         ledger: &Ledger,
-        operation: Uuid,
         mut user: Turn,
         timestamp: u64,
     ) -> Result<(Turn, super::OutcomeFact)> {
         ensure!(user.id == self.request, "Captured PDF request differs");
+        let operation = Self::provider_failure_operation(user.exchange);
         let (envelope, reference) = self
             .capture
             .records

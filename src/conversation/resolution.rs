@@ -79,7 +79,7 @@ impl Ledger {
         }
         let records = self.inspect(request.conversation, false)?;
         let missed = if request.id == crate::writer::stage(request.exchange, "composer-user") {
-            Self::handwritten_notice_before(&records, request.sequence)
+            Self::matching_handwritten_notice(&records, request.sequence, NoticeHistory::Local)
                 .map(|(question, _, _)| question.id)
         } else {
             None
@@ -101,6 +101,15 @@ impl Ledger {
     pub(super) fn handwritten_notice_before(
         records: &[Record],
         before: u64,
+    ) -> Option<(&Turn, &Turn, &super::OutcomeFact)> {
+        Self::matching_handwritten_notice(records, before, NoticeHistory::Shared)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn matching_handwritten_notice(
+        records: &[Record],
+        before: u64,
+        history: NoticeHistory,
     ) -> Option<(&Turn, &Turn, &super::OutcomeFact)> {
         // Subsequent typed turns still refer to the same image. A newer
         // handwritten request starts a different chain, even on the same page.
@@ -130,13 +139,27 @@ impl Ledger {
         }
         // A clarification is attached to the reply. A request that failed
         // before or after transcription records the failure on the question.
-        use super::AttemptReason;
+        use super::{evidence::FollowupEvidence, AttemptReason};
         let fact = records.iter().find_map(|record| {
             let Record::OutcomeFact(fact) = record else {
                 return None;
             };
             if fact.outcome != Outcome::Failed {
                 return None;
+            }
+            // A Local notebook can also contain earlier Shared exchanges.
+            // Only Local accepts the ordinary answer operation's receipt.
+            if matches!(history, NoticeHistory::Local)
+                && fact.reason == AttemptReason::ProviderFailure
+                && fact.turn == question.id
+                && question.outcome == Outcome::Failed
+                && fact.id
+                    == Self::attempt_outcome_id(FollowupEvidence::provider_failure_operation(
+                        question.exchange,
+                    ))
+            {
+                return crate::conversation_feedback::matches_saved_reason(notice, &fact.reason)
+                    .then_some(fact);
             }
             let matches = match fact.reason {
                 AttemptReason::NoSelection => {
@@ -424,6 +447,12 @@ impl Ledger {
             false,
         )
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+enum NoticeHistory {
+    Local,
+    Shared,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

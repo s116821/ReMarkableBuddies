@@ -242,6 +242,31 @@ fn requests_offline(words: &[&str]) -> bool {
     })
 }
 
+fn mentions_web(subject: &[&str]) -> bool {
+    subject
+        .windows(2)
+        .any(|pair| matches!(pair, ["external" | "outside", "sources" | "research"]))
+        || subject
+            .iter()
+            .position(|w| matches!(*w, "look" | "looking"))
+            .is_some_and(|j| subject[j + 1..].contains(&"up"))
+        || subject.iter().any(|w| {
+            matches!(
+                *w,
+                "web"
+                    | "internet"
+                    | "net"
+                    | "online"
+                    | "search"
+                    | "searching"
+                    | "browse"
+                    | "browsing"
+                    | "lookup"
+                    | "google"
+            )
+        })
+}
+
 fn declines_web(request: &str) -> bool {
     let normalized = request.to_ascii_lowercase().replace(['’', '\''], "");
     let mut words = Vec::new();
@@ -256,15 +281,18 @@ fn declines_web(request: &str) -> bool {
         if requests_offline(clause) {
             return true;
         }
-        // In "if you're not sure, look it up", the negation ends with
-        // "sure". Ignore just that word for the veto scan. Keep word
-        // positions and other vetoes, even across punctuation.
-        if let [.., negation, verb] = clause {
-            if matches!(
-                (*negation, *verb),
-                ("not", "sure" | "certain") | ("not" | "dont" | "never", "know" | "guess")
-            ) {
-                *negation = "";
+        // "If you don't know the price, look it up" negates knowing the
+        // price. Keep the veto if the uncertainty is about using the web.
+        let condition = clause.first() == Some(&"if") && !mentions_web(clause);
+        for i in 0..clause.len() {
+            let scoped = match &clause[i..] {
+                ["not", "sure" | "certain", rest @ ..]
+                | ["not" | "dont" | "never", "know", rest @ ..] => rest.is_empty() || condition,
+                ["not" | "dont" | "never", "guess"] => true,
+                _ => false,
+            };
+            if scoped {
+                clause[i] = "";
             }
         }
     }
@@ -281,31 +309,7 @@ fn declines_web(request: &str) -> bool {
         "only" => local_source_only(words, i),
         "web" | "internet" => words.get(i + 1) == Some(&"off"),
         "no" | "not" | "dont" | "without" | "never" | "avoid" | "skip" | "disable" | "off"
-        | "refrain" => {
-            let subject = &words[i + 1..words.len().min(i + 10)];
-            subject
-                .windows(2)
-                .any(|pair| matches!(pair, ["external" | "outside", "sources" | "research"]))
-                || subject
-                    .iter()
-                    .position(|w| matches!(*w, "look" | "looking"))
-                    .is_some_and(|j| subject[j + 1..].contains(&"up"))
-                || subject.iter().any(|w| {
-                    matches!(
-                        *w,
-                        "web"
-                            | "internet"
-                            | "net"
-                            | "online"
-                            | "search"
-                            | "searching"
-                            | "browse"
-                            | "browsing"
-                            | "lookup"
-                            | "google"
-                    )
-                })
-        }
+        | "refrain" => mentions_web(&words[i + 1..words.len().min(i + 10)]),
         _ => false,
     })
 }
@@ -1351,6 +1355,17 @@ mod guarded_tests {
                 &[false, true],
             ),
             (
+                "If you don’t know the current price, search the web.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            (
+                "If you're not certain of the date, look it up.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            ("If you do not know the answer, search online. Double 4.", "8", &[false]),
+            (
                 "I don't know. Search the web for the current version.",
                 r#"{"kind":"reader-web"}"#,
                 &[false, true],
@@ -1428,6 +1443,9 @@ mod guarded_tests {
             "don’t look online",
             "Do not look this up",
             "If you’re not sure, don’t look it up.",
+            "If you don't know the price, don't search the web.",
+            "Do not guess or search the web.",
+            "If you're not certain of the date, use only my notes.",
             "Don't guess, check online. No web search.",
             "Do not, under any circumstances, search the web.",
             "No, I meant today's price. Don't look it up.",
@@ -1435,6 +1453,7 @@ mod guarded_tests {
             "No, I meant use this page only.",
             "No, under no circumstances should you search the web.",
             "I'm not sure about using the internet.",
+            "If you're not sure about searching online, ask first.",
             "Use only the supplied material",
             "Answer using this page only",
             "Use page 2 only",

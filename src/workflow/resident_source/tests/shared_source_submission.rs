@@ -4234,16 +4234,12 @@ fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> 
         None,
     )?;
     check_ordinary_submissions(
-        [false, true].map(|reuse| {
-            (
-                None,
-                Submission::Reader,
-                reuse,
-                false,
-                Some(UnclearSelection),
-                None,
-            )
-        }),
+        [
+            (false, UnclearSelection),
+            (true, UnclearSelection),
+            (false, SubmissionFailure::Provider(1)),
+        ]
+        .map(|(reuse, failure)| (None, Submission::Reader, reuse, false, Some(failure), None)),
         false,
         Some(SavedReadback::ReaderNotice),
     )
@@ -6414,7 +6410,8 @@ fn check_ordinary_submissions(
             assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
         }
         let write_count = written.borrow().len();
-        let staged_question = !notice_readback
+        let saved_refusal = notice_readback && refuse_at == Some(1);
+        let staged_question = (!notice_readback || saved_refusal)
             && saved_readback.is_some()
             && submission == Submission::Reader
             && (failure.is_none()
@@ -6661,6 +6658,7 @@ fn check_ordinary_submissions(
                 && turn.role == Role::User
                 && turn.text.as_deref() == request));
             if refuse_at == Some(0)
+                || saved_refusal
                 || disabled_reader
                 || readback_fault.is_some()
                 || missing_outline
@@ -6676,6 +6674,9 @@ fn check_ordinary_submissions(
                 });
                 let user = users.next().context("routed user turn absent")?;
                 assert!(users.next().is_none(), "routing duplicated the user turn");
+                if saved_refusal {
+                    assert_eq!(user.outcome, Outcome::Failed);
+                }
                 let [source] = user.sources.as_slice() else {
                     anyhow::bail!("expected one captured source on the failed routing turn");
                 };
@@ -7063,6 +7064,8 @@ fn check_ordinary_submissions(
                 "Actually I meant summary, not note."
             } else if long_answer.is_some() {
                 "Shorten that.\n\n"
+            } else if saved_refusal {
+                "Please solve the circled expression.\n\n"
             } else {
                 "I meant 24/6\n\n"
             };
