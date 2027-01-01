@@ -227,7 +227,10 @@ pub(crate) fn context_and_images(
     conversation: Uuid,
     range: Option<TurnRange>,
     reads: &mut SelectedReadBudget,
-) -> Result<(Vec<Turn>, crate::conversation::receiving::images::Images)> {
+) -> Result<(
+    crate::conversation::ContextView,
+    crate::conversation::receiving::images::Images,
+)> {
     let context = Ledger::context_from_records(
         projection.inspect(conversation)?,
         range,
@@ -254,7 +257,7 @@ pub(crate) fn context_and_images(
     let images = crate::conversation::receiving::images::resolve_with(&context, |reference| {
         read_selected_media(snapshot, reference, reads)
     })?;
-    Ok((context.turns, images))
+    Ok((context, images))
 }
 
 pub(crate) fn read_selected_media(

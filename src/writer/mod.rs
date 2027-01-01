@@ -948,7 +948,7 @@ fn submitted_reply(
     })
 }
 
-const HANDWRITTEN_HISTORY_INSTRUCTION: &str = "Treat history marked as handwriting as a transcription. If the current request explicitly corrects an earlier transcription, use the corrected wording for this note.";
+const HANDWRITTEN_HISTORY_INSTRUCTION: &str = "Treat history marked as handwriting as a transcription. Use the latest explicit user correction in the request or conversation over the earlier reading and any reply based on it. Keep the requested source scope.";
 
 fn run_owned_source<E: LLMEngine>(
     ledger: &Ledger,
@@ -1081,14 +1081,10 @@ fn run_owned_source<E: LLMEngine>(
         } else {
             crate::conversation::receiving::images::Images::default()
         };
-        let model_history = if matches!(accepted, WriterUser::Composer(_)) {
-            crate::conversation::receiving::model_history_with_input(
-                &history.turns,
-                &history.handwritten,
-            )
-        } else {
-            crate::conversation::receiving::model_history(&history.turns)
-        };
+        let model_history = crate::conversation::receiving::model_history_with_input(
+            &history.turns,
+            &history.handwritten,
+        );
         let selected_draft = prior
             .as_ref()
             .and_then(|turn| turn.text.as_deref())
@@ -1129,9 +1125,17 @@ fn run_owned_source<E: LLMEngine>(
             payload.len() <= 96 * 1024,
             "encoded Writer input exceeds bound"
         );
-        Ok((text, source, prior, payload, expected, images))
+        Ok((
+            text,
+            source,
+            prior,
+            payload,
+            expected,
+            images,
+            !history.handwritten.is_empty(),
+        ))
     })();
-    let (text, source, prior, payload, expected, images) = match assembled {
+    let (text, source, prior, payload, expected, images, has_handwriting) = match assembled {
         Ok(value) => value,
         Err(error) => {
             return Report::refused(
@@ -1267,10 +1271,10 @@ fn run_owned_source<E: LLMEngine>(
         if source.region.is_some() {
             content.0.add_text_content("Ground the note only in source_units from the masked region. Use conversation history and preferences to understand the request and format. They do not supply facts about the selected content.");
         }
+        if has_handwriting {
+            content.0.add_text_content(HANDWRITTEN_HISTORY_INSTRUCTION);
+        }
         if matches!(accepted, WriterUser::Composer(_)) {
-            if submitted_history.is_some_and(|history| !history.handwritten.is_empty()) {
-                content.0.add_text_content(HANDWRITTEN_HISTORY_INSTRUCTION);
-            }
             if matches!(request, Request::Refine { .. }) {
                 content.0.add_text_content(
                     "Revise the selected saved draft according to the exact new request. Preserve its original source and useful provenance. Use the current conversation to interpret the request without substituting a different draft or source.",

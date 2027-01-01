@@ -113,6 +113,7 @@ struct Original {
     archive: ArchivedNormalizedSource,
     prior: Option<Turn>,
     history: Vec<Turn>,
+    handwritten: std::collections::BTreeSet<Uuid>,
     images: crate::conversation::receiving::images::Images,
 }
 
@@ -208,7 +209,7 @@ fn original(
                     == writer.scope().key_sha256,
                 "selected notebook document differs"
             );
-            let (history, images) = match selected.head {
+            let (history, handwritten, images) = match selected.head {
                 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                 NotebookHead::Submitted { context, .. } => {
                     // The editor already froze the history before this Submit.
@@ -221,15 +222,22 @@ fn original(
                         .filter(|turn| *turn != draft)
                         .cloned()
                         .collect();
-                    (history, context.images.clone())
+                    (
+                        history,
+                        context.context.handwritten.clone(),
+                        context.images.clone(),
+                    )
                 }
-                _ => context_and_images(
-                    &mut snapshot,
-                    &projection,
-                    request.conversation(),
-                    range,
-                    reads,
-                )?,
+                _ => {
+                    let (context, images) = context_and_images(
+                        &mut snapshot,
+                        &projection,
+                        request.conversation(),
+                        range,
+                        reads,
+                    )?;
+                    (context.turns, context.handwritten, images)
+                }
             };
             Ok(Original {
                 token: snapshot.token,
@@ -237,6 +245,7 @@ fn original(
                 archive,
                 prior,
                 history,
+                handwritten,
                 images,
             })
         },
@@ -545,11 +554,10 @@ fn run_prepared(
             .map(|view| crate::writer::selected::encode_memory(view, original.archive.document))
             .transpose()?
             .flatten();
-        let handwritten = match selected.head {
-            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            NotebookHead::Submitted { context, .. } => Some(&context.context.handwritten),
-            _ => None,
-        };
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let submitted = matches!(selected.head, NotebookHead::Submitted { .. });
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let submitted = false;
         let payloads = FrozenNotebookPayloads::freeze(
             &original.source,
             &original.archive,
@@ -568,7 +576,8 @@ fn run_prepared(
             },
             original.images,
             memory_part,
-            handwritten,
+            &original.handwritten,
+            submitted,
         )?;
         let memory = memory
             .zip(view.as_ref())

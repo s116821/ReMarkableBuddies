@@ -299,16 +299,26 @@ fn finish_prepared<E: LLMEngine>(
     let mut failure = None;
     let mut was_canceled = false;
     let response = (|| -> Result<String> {
-        let input = if let Some(image) = &image {
+        let mut input = if let Some(image) = &image {
             image.draft_input(writer, &prepared)?
         } else {
             writer.writer_input(&prepared)?
         };
         // Typed requests keep the bounded prior context captured before their
         // user turn was promoted to Writer.
-        let history = typed
-            .as_ref()
-            .map_or(input.history.as_slice(), |t| t.history);
+        let history = if let Some(typed) = &typed {
+            typed.history
+        } else {
+            // The preparation includes bookkeeping as well as conversation.
+            // Keep prior drafts and replies, including those awaiting display.
+            input.history.retain(|turn| {
+                !matches!(
+                    turn.outcome,
+                    Outcome::Prepared | Outcome::Failed | Outcome::Canceled
+                )
+            });
+            input.history.as_slice()
+        };
         // A typed refinement already carries the exact draft as selected_draft.
         // Budget the surrounding chat separately. The frozen conversation and
         // the serialized payload (including both copies) keep their own caps.
@@ -335,7 +345,10 @@ fn finish_prepared<E: LLMEngine>(
                 .map(|t| t.text.as_ref().map_or(0, String::len))
                 .sum())
         };
-        if typed.is_none() {
+        let origins;
+        let handwritten = if let Some(typed) = &typed {
+            typed.handwritten
+        } else {
             let view = if let Some(image) = &image {
                 image.draft_context(writer, &prepared, &context_budget, count)?
             } else {
@@ -351,16 +364,13 @@ fn finish_prepared<E: LLMEngine>(
                 view.missing_media.is_empty(),
                 "selected Writer history media missing"
             );
-        }
-        let prior = input.prior.as_ref().and_then(|turn| turn.text.as_deref());
-        let history_json = if let Some(typed) = &typed {
-            serde_json::to_value(crate::conversation::receiving::model_history_with_input(
-                history,
-                typed.handwritten,
-            ))?
-        } else {
-            serde_json::to_value(history)?
+            origins = view.handwritten;
+            &origins
         };
+        let prior = input.prior.as_ref().and_then(|turn| turn.text.as_deref());
+        let has_handwriting = history.iter().any(|turn| handwritten.contains(&turn.id));
+        let history_json =
+            crate::conversation::receiving::model_history_with_input(history, handwritten);
         let mut payload = serde_json::json!({"history":history_json,"request":text,"explicit_guidance":input.source.guidance,"source_provenance":{"document":input.source.document.document,"source_sha256":input.source.document.source_sha256,"extractor_revision":input.source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&input.source.document.units)?),"selection":input.source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":input.source.selected(),"selected_draft":prior});
         if let Some(typed) = &typed {
             typed.complete_payload(&mut payload, &input, prior)?;
@@ -424,10 +434,7 @@ fn finish_prepared<E: LLMEngine>(
         if let Some(part) = context {
             content.0.add_text_content(&part)
         }
-        if typed
-            .as_ref()
-            .is_some_and(|typed| !typed.handwritten.is_empty())
-        {
+        if has_handwriting {
             content
                 .0
                 .add_text_content(super::HANDWRITTEN_HISTORY_INSTRUCTION);

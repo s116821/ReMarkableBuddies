@@ -697,18 +697,18 @@ fn prepare_inner(
             .map(|(turn, revision, _)| (turn, revision.clone())),
         max_model_calls: calls,
     };
-    let payloads = if submitted.is_some() {
-        FrozenNotebookPayloads::new_with_bound_history(
-            &source,
-            &archive,
-            payload_context,
-            images,
-            memory,
-            &context.handwritten,
-        )?
-    } else {
-        FrozenNotebookPayloads::new_with_memory(&source, &archive, payload_context, images, memory)?
-    };
+    let payloads = FrozenNotebookPayloads::freeze(
+        &source,
+        &archive,
+        payload_context,
+        images,
+        memory
+            .as_ref()
+            .and_then(|state| state.part())
+            .map(str::to_owned),
+        &context.handwritten,
+        submitted.is_some(),
+    )?;
     let mut guards = Vec::new();
     for turn in &context.turns {
         let envelope = ledger

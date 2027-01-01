@@ -2914,7 +2914,7 @@ impl Ledger {
         let unconfirmed_outputs = binding
             .map(|binding| unconfirmed_reader_turns(&records, binding.receipt()))
             .unwrap_or_default();
-        let purpose = binding.map_or(ContextPurpose::Followup, |page| {
+        let purpose = binding.map_or(ContextPurpose::Model, |page| {
             ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs), None)
         });
         if !binding.is_some_and(HistoricalPageAssociation::uses_bound_followup_source) {
@@ -3114,7 +3114,7 @@ impl Ledger {
         let (turns, bytes) =
             Self::context_turns(&records, selection, budget, token_count, purpose)?;
         let handwritten = match purpose {
-            ContextPurpose::Followup | ContextPurpose::BoundReader(..) => {
+            ContextPurpose::Model | ContextPurpose::BoundReader(..) => {
                 receiving::handwritten_inputs(&turns, &records)
             }
             _ => BTreeSet::new(),
@@ -3444,8 +3444,6 @@ fn unconfirmed_reader_turns(records: &[Record], binding: &BindingReceipt) -> BTr
 #[derive(Clone, Copy)]
 enum ContextPurpose<'a> {
     Model,
-    /// Same eligible turns as Model, with input origins for a typed reply.
-    Followup,
     BoundReader(
         &'a BindingReceipt,
         Option<&'a BTreeSet<Uuid>>,
