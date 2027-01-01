@@ -935,12 +935,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 .map_err(|error| guard_failure(error, evidence.root()))?;
                 let (failed, fact) = evidence
-                    .record_provider_failure(
-                        ledger,
-                        crate::writer::stage(attempt.user.exchange, "reader-pdf-provider-failure"),
-                        attempt.user.clone(),
-                        timestamp,
-                    )
+                    .record_provider_failure(ledger, attempt.user.clone(), timestamp)
                     .map_err(|error| guard_failure(error, evidence.root()))?;
                 attempt.user = failed;
                 let current = &mut |ledger: &crate::conversation::Ledger| {
