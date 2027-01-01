@@ -114,6 +114,7 @@ struct AppendBatch {
 
 pub struct Ledger {
     store: Arc<Store>,
+    decoded_overviews: std::sync::Mutex<std::collections::VecDeque<Media>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -181,7 +182,10 @@ impl Ledger {
         Ok(())
     }
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self {
+            store,
+            decoded_overviews: Default::default(),
+        }
     }
     pub fn store(&self) -> &Arc<Store> {
         &self.store
