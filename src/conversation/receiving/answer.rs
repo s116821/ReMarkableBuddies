@@ -270,13 +270,17 @@ fn mentions_web(subject: &[&str]) -> bool {
 fn declines_web(request: &str) -> bool {
     let normalized = request.to_ascii_lowercase().replace(['’', '\''], "");
     let mut words = Vec::new();
-    for clause in normalized.split(['.', '!', '?', ';', ':', ',', '\n']) {
+    let mut first_sentence = None;
+    for clause in normalized.split_inclusive(['.', '!', '?', ';', ':', ',', '\n']) {
         let start = words.len();
         words.extend(
             clause
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty()),
         );
+        if first_sentence.is_none() && clause.ends_with(['.', '!', '?']) {
+            first_sentence = Some(words.len());
+        }
         let clause = &mut words[start..];
         if requests_offline(clause) {
             return true;
@@ -296,10 +300,14 @@ fn declines_web(request: &str) -> bool {
             }
         }
     }
-    // "No, I meant ..." corrects the previous turn. Skip only that opening
-    // "no" so restrictions in the correction itself still apply.
+    // "No, that's outdated. Check online." rejects the previous answer.
+    // Ignore just that opening word, never a restriction in either sentence.
+    let correction = normalized.trim_start().starts_with("no,")
+        && first_sentence
+            .is_some_and(|end| end > 1 && end < words.len() && !mentions_web(&words[..end]));
     let words = match words.as_slice() {
         ["no", "i", "mean" | "meant", ..] => &words[1..],
+        ["no", rest @ ..] if correction => rest,
         rest => rest,
     };
     // A conservative veto for common explicit instructions. A permitted
@@ -1406,6 +1414,11 @@ mod guarded_tests {
                 &[false, true],
             ),
             ("No, I mean double the first answer.", "8", &[false]),
+            (
+                "No, that's outdated. Check online for today's price.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
         ] {
             let mut calls = Vec::new();
             let result = send_followup(
@@ -1451,6 +1464,9 @@ mod guarded_tests {
             "No, I meant today's price. Don't look it up.",
             "No, I mean no web search.",
             "No, I meant use this page only.",
+            "No, that's outdated. Don't look it up.",
+            "No, especially web searches. What's today's price?",
+            "No, that's outdated. Use this page only.",
             "No, under no circumstances should you search the web.",
             "I'm not sure about using the internet.",
             "If you're not sure about searching online, ask first.",
