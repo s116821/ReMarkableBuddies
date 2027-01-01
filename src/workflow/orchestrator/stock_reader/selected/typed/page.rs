@@ -200,7 +200,7 @@ impl<'a> Question<'a> {
                 page,
             )?;
             ensure!(
-                !workflow.poll_next_submit(Some(armed))?,
+                !workflow.poll_next_submit(Some(armed), false)?,
                 "Unexpected pending Submit"
             );
         }

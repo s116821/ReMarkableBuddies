@@ -22,7 +22,9 @@ impl SharedEditor<'_> {
         let expected = armed.observation();
         let (reader, policy, token) = workflow.shared_composer(self.config_path, true)?;
         let binding = bound_page(&reader, &token, self.conversation, expected)?;
-        let (opened, current) = self.checked_edit(&binding, input, armed, text)?;
+        let Some((opened, current)) = self.checked_edit(&binding, input, armed, text)? else {
+            return Ok(keep_input(armed));
+        };
         let submitted = submit_native_save(
             &reader,
             &policy,
