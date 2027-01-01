@@ -2545,6 +2545,11 @@ impl crate::LLMEngine for PageFirstModel {
             let writes = display.writes.borrow();
             let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
             if interpreting {
+                assert_eq!(
+                    super::super::FULL_RENDER_INSPECTIONS.get(),
+                    usize::from(timing == TitleSave::DuringAnswer),
+                    "only a publication during heading setup requires another inspection"
+                );
                 assert!(
                     display.scene.borrow().is_empty(),
                     "recognition starts before the title saves"
@@ -2561,6 +2566,7 @@ impl crate::LLMEngine for PageFirstModel {
                 let mut saved = display.scene.borrow_mut();
                 match timing {
                     TitleSave::BeforeAnswer => {
+                        assert_eq!(super::super::FULL_RENDER_INSPECTIONS.get(), 1, "question");
                         assert_eq!(
                             writes.as_slice(),
                             [heading, format!("About: 24 / 6\nQ: {question}\n")]
@@ -4960,7 +4966,11 @@ fn check_ordinary_submissions(
             }
         }
         if let Some(timing) = title_save {
+            super::super::FULL_RENDER_INSPECTIONS.set(0);
             events.borrow_mut().push("progress available");
+            if timing == TitleSave::DuringAnswer {
+                events.borrow_mut().push("publish during heading");
+            }
             if timing == TitleSave::NoWatch {
                 events.borrow_mut().push("progress refused");
             }
@@ -5548,6 +5558,13 @@ fn check_ordinary_submissions(
                 TitleSave::BeforeAnswer | TitleSave::DuringAnswer | TitleSave::NoWatch => {
                     result?;
                     assert_eq!(steps.get(), 2);
+                    if timing == TitleSave::BeforeAnswer {
+                        assert_eq!(
+                            super::super::FULL_RENDER_INSPECTIONS.get(),
+                            2,
+                            "question and answer"
+                        );
+                    }
                     if timing != TitleSave::NoWatch {
                         let events = events.borrow();
                         let handoff = events
