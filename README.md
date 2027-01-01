@@ -32,6 +32,12 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 [API key on the tablet](#reader-shows-my-question-but-no-answer). By default,
 Buddy can answer directly or search the web when the question needs it.
 
+**In the combined preview**, [Writer](#using-writer-on-the-tablet) also
+accepts a single highlight without a circle. Highlight one passage and write
+“Make a note about only the highlighted passage” beside it. Check **About**
+to see what Buddy selected. To send it directly to a configured destination,
+write “Save a note about only the highlighted passage” instead.
+
 ### Handwritten question marks
 
 On a source page, a handwritten `?` anywhere in your question marks the
@@ -122,11 +128,11 @@ call. [Combined preview results](https://github.com/s116821/ReMarkableBuddies/pu
 
 For a local draft in the stock notebook preview, enable Writer with local
 storage. Enable Reader as well to ask reading questions. Write “Make a note
-from this page,” or highlight one passage and write “Make a note about only
-the highlighted part.” Use the same lower-right hold. Buddy saves the
-editable Markdown in the conversation and displays it on
+from this page,” or circle a passage or diagram
+and write “Make a note about only the circled part.” Use the same lower-right
+hold. Buddy saves the editable Markdown in the conversation and displays it on
 the adjacent page when it fits. Larger drafts get a short notice there. For a
-selection, check the **About** line to see what Buddy selected.
+circled request, check the **About** line to see what Buddy selected.
 To send a note from the whole current page, write “Save a note from this
 page” and use the same hold. Buddy keeps the draft and shows whether the
 configured destination confirmed the save. A later save from the same page
@@ -138,16 +144,14 @@ requests below. Enable Writer and set up a supported destination before saving.
 | Source | Draft for review | Save to the configured destination |
 | --- | --- | --- |
 | Open page | “Make a note from this page.” | “Save a note from this page.” |
-| One circle | “Make a note about the circled part.” | “Save a note about only the circled part.” |
-| One highlight | “Make a note about the highlighted passage.” | “Save a note about only the highlighted passage.” |
+| One selection | Circle it and write “Make a note about the circled part.” | Circle it and write “Save a note about only the circled part.” |
 | Entire notebook | “Make a note from this entire notebook.” | “Save a note from this entire notebook.” |
 
 Write the request on the open source page. Hold one finger in the
 **lower-right corner** for two seconds, then release. On a successful run,
 the adjacent Buddy page shows what Buddy read and the draft or save result.
-Check **About** to confirm the selection. A single highlight is enough.
-Keep the request outside the marked area. Ask to review the draft first
-if you want to decide whether to send it later. If
+Check the **About** line on a circled note to confirm the selection. Ask to
+review the draft first if you want to decide whether to send it later. If
 Buddy cannot match a selection to an earlier save, it keeps the draft and asks
 you to check the earlier note or request a separate one.
 
