@@ -8104,7 +8104,7 @@ pub(crate) mod tests {
         assert_eq!(answer.outcome, Outcome::Failed);
         let context = ledger
             .reader_prior_context(
-                capture.conversation,
+                ledger.inspect(capture.conversation, false)?,
                 None,
                 None,
                 None,

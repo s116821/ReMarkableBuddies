@@ -2923,7 +2923,7 @@ impl Ledger {
     /// obtains its eligible page source separately.
     pub(crate) fn reader_prior_context(
         &self,
-        conversation: Uuid,
+        mut records: Vec<Record>,
         selection: Option<TurnRange>,
         before: Option<u64>,
         binding: Option<&HistoricalPageAssociation>,
@@ -2931,7 +2931,6 @@ impl Ledger {
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<ContextView> {
         Self::context_token_limit(selection, budget)?;
-        let mut records = self.inspect(conversation, false)?;
         if let Some(before) = before {
             records
                 .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));

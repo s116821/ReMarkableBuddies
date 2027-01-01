@@ -94,6 +94,7 @@ enum ReaderInput<'a> {
         submission: Box<SubmittedUser>,
         preference: Option<crate::config::PersonalizationSnapshot>,
         route_composer: bool,
+        prior_page: Option<&'a super::exchange_history::PageState>,
     },
 }
 
@@ -412,6 +413,7 @@ impl<'a> Dispatch<'a> {
                 submission: Box::new(submission),
                 preference: None,
                 route_composer: false,
+                prior_page: None,
             },
             history_range,
             admitted,
@@ -500,8 +502,25 @@ impl<'a> Dispatch<'a> {
                     .map(|turn| turn.text.as_ref().map_or(0, String::len))
                     .sum())
             };
+            let records = ledger.inspect(admitted.conversation, false)?;
+            let draft = match &input {
+                ReaderInput::Submitted {
+                    submission,
+                    route_composer: true,
+                    prior_page: Some(shown),
+                    ..
+                } if page_binding.is_some() && history_range.is_none() => {
+                    typed_reader::reviewed_note::for_reader(
+                        ledger,
+                        &records,
+                        submission.turn(),
+                        shown,
+                    )?
+                }
+                _ => None,
+            };
             let context = ledger.reader_prior_context(
-                admitted.conversation,
+                records,
                 history_range,
                 before,
                 page_binding.as_deref(),
@@ -509,7 +528,7 @@ impl<'a> Dispatch<'a> {
                 count,
             )?;
             let installed_binding = page_binding.filter(|page| page.uses_bound_followup_source());
-            Ok((preference, installed_binding, context))
+            Ok((preference, installed_binding, context, draft))
         })();
         let preparation_failure = prepared
             .as_ref()
@@ -557,7 +576,7 @@ impl<'a> Dispatch<'a> {
                 .context(AnswerRefusal::ProgressFailed)
         };
         let answer = (|| -> Result<_> {
-            let (preference, installed_binding, context) = prepared?;
+            let (preference, installed_binding, mut context, draft) = prepared?;
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let bound_page = installed_binding
                 .as_ref()
@@ -574,6 +593,15 @@ impl<'a> Dispatch<'a> {
             let memory_document = bound_page
                 .as_ref()
                 .map_or(Some(document), |page| page.bound_memory_document(document));
+            // The bounded Writer draft accompanies the ordinary history in
+            // the Reader request. Writer already supplies it for refinement.
+            let inserted = draft.map(|draft| {
+                let at = context
+                    .turns
+                    .partition_point(|turn| turn.sequence < draft.sequence);
+                context.turns.insert(at, draft);
+                at
+            });
             let answer = crate::conversation::receiving::answer::follow_up(
                 ledger,
                 engine,
@@ -592,6 +620,9 @@ impl<'a> Dispatch<'a> {
                     .map(|provider| (provider, memory_document, persisted_user.created_ms)),
                 &mut progress,
             )?;
+            if let Some(at) = inserted {
+                context.turns.remove(at);
+            }
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let mark = bound_page
                 .as_ref()

@@ -203,6 +203,22 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
         assert!(conversation_layout::stock_draft_matches(
             &draft, "Note", &projected, &projected
         ));
+        // A failed export still leaves a readable note above an earlier
+        // handwritten exchange. A notice alone or an edited draft does not.
+        use conversation_layout::writer_draft::{matches_transcript, EXPORT_UNCERTAIN};
+        let prior = "About: arithmetic\nQ: What is this?\n\nA: 4\n";
+        let visible = |text: &str| format!("Q: Note\n\nA: {EXPORT_UNCERTAIN}\n\n{text}\n{prior}");
+        let readable = |text: &str| matches_transcript(text, "Note", &projected, &projected, true);
+        assert!(readable(&visible(&projected)));
+        assert!(readable(&format!("{draft}{prior}")));
+        assert!(!readable(&visible("Full draft saved in Buddy history.")));
+        assert!(!readable(&visible(&format!("{projected} edited"))));
+        assert!(!conversation_layout::stock_draft_matches(
+            &visible(&projected),
+            "Note",
+            &projected,
+            &projected
+        ));
         let edited = staged_question_scene(&format!("{title}\nrevise\n\n{draft}"));
         let writer = present(binding, &first, &edited)?;
         // The installed path uses the same writer and saved bytes, but its

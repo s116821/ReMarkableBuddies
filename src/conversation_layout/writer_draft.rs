@@ -16,14 +16,31 @@ pub(crate) fn writer_draft_text(markdown: &str, about: Option<&str>) -> Result<S
     Ok(plain_markdown(markdown))
 }
 
-/// Earlier stock exchanges are plain text. A reviewed Save needs the request
-/// and the complete draft together, even if newer exchanges precede them.
+pub(crate) const EXPORTED: &str = "Saved to your configured note destination.";
+pub(crate) const EXPORT_UNCERTAIN: &str =
+    "The destination may have received the note. Check the destination before retrying.";
+pub(crate) const EXPORT_LIMITED: &str =
+    "Your note destination reached a limit. Try exporting again later.";
+pub(crate) const EXPORT_UNVERIFIED: &str = "Draft saved. Export could not be verified.";
+
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) fn stock_draft_matches(
     history: &str,
     request: &str,
     rendered: &str,
     plain: &str,
+) -> bool {
+    matches_transcript(history, request, rendered, plain, false)
+}
+
+/// Earlier stock exchanges are plain text. A question can use a complete
+/// draft even after an uncertain export. Keep explicit Save selection unchanged.
+pub(crate) fn matches_transcript(
+    history: &str,
+    request: &str,
+    rendered: &str,
+    plain: &str,
+    reading: bool,
 ) -> bool {
     let question = format!("Q: {request}\n\nA: ");
     let answer = history.strip_prefix(&question).or_else(|| {
@@ -32,20 +49,38 @@ pub(crate) fn stock_draft_matches(
             .map(|(_, answer)| answer)
     });
     let Some(answer) = answer else { return false };
-    const RECEIPT: &str = "Saved to your configured note destination.";
     // The ordinary presentation puts the export status above the draft. Shared
     // presentation appends it after the draft.
-    let answer = answer
-        .strip_prefix(&format!("{RECEIPT}\n\n"))
+    let statuses: &[&str] = if reading {
+        &[
+            EXPORTED,
+            EXPORT_UNCERTAIN,
+            EXPORT_LIMITED,
+            EXPORT_UNVERIFIED,
+        ]
+    } else {
+        &[EXPORTED]
+    };
+    let answer = statuses
+        .iter()
+        .find_map(|status| answer.strip_prefix(*status)?.strip_prefix("\n\n"))
         .unwrap_or(answer);
     [rendered, plain]
         .into_iter()
         .filter_map(|text| answer.strip_prefix(text))
         .any(|suffix| {
             let suffix = suffix
-                .strip_prefix(&format!("\n\n{RECEIPT}"))
+                .strip_prefix(&format!("\n\n{EXPORTED}"))
                 .unwrap_or(suffix);
-            suffix == "\n" || suffix.starts_with("\nQ: ")
+            suffix == "\n"
+                || suffix.starts_with("\nQ: ")
+                || (reading
+                    && suffix
+                        .strip_prefix("\nAbout: ")
+                        .and_then(|rest| rest.split_once('\n'))
+                        .is_some_and(|(label, next)| {
+                            !label.trim().is_empty() && next.starts_with("Q: ")
+                        }))
         })
 }
 

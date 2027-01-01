@@ -1,5 +1,6 @@
-//! A fresh composer command can export the current Writer draft without regenerating it.
+//! Recognize the displayed Writer draft for questions and explicit Save commands.
 use super::*;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 use crate::{
     conversation::WriterSelection,
     workflow::{
@@ -8,6 +9,7 @@ use crate::{
     },
 };
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(super) fn save(
     dispatch: &Dispatch<'_>,
     ledger: &Ledger,
@@ -81,6 +83,7 @@ pub(super) fn save(
     })
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn select(
     ledger: &Ledger,
     submission: &SubmittedUser,
@@ -94,40 +97,91 @@ fn select(
     let selected =
         ledger.select_writer_for_flow(user.conversation, draft.id, submission.heads().0)?;
     let (_, _, about) = selected.presentation()?;
+    let matches = displayed(
+        shown,
+        &records,
+        draft,
+        about.as_deref(),
+        Purpose::Save(selected.draft_revision()),
+    )?;
+    Ok(matches.then_some(selected))
+}
+
+/// Read from the same conversation snapshot as the other messages. This
+/// supplies text only, without selecting any source or preparing an export.
+pub(in crate::workflow::conversation_dispatch) fn for_reader(
+    ledger: &Ledger,
+    records: &[Record],
+    user: &Turn,
+    shown: &PageState,
+) -> Result<Option<Turn>> {
+    let Some(draft) = writer::latest_draft(records, Some(user.sequence)) else {
+        return Ok(None);
+    };
+    let about = records.iter().find_map(|record| match record {
+        Record::RegionSource(region) if draft.sources == [region.id] => Some(region.about.as_str()),
+        _ => None,
+    });
+    let matches = displayed(shown, records, draft, about, Purpose::Read(ledger))?;
+    Ok(matches.then(|| draft.clone()))
+}
+
+enum Purpose<'a> {
+    Read(&'a Ledger),
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    Save(Uuid),
+}
+
+fn displayed(
+    shown: &PageState,
+    records: &[Record],
+    draft: &Turn,
+    about: Option<&str>,
+    purpose: Purpose<'_>,
+) -> Result<bool> {
     let markdown = draft
         .text
         .as_deref()
         .context("Saved Writer draft has no text")?;
-    let rendered = crate::conversation_layout::writer_draft_text(markdown, about.as_deref())?;
     let plain = crate::conversation_layout::writer_draft_text(markdown, None)?;
-    let matches = if let Some(turn) = shown
+    let rendered = about
+        .map(|about| crate::conversation_layout::writer_draft_text(markdown, Some(about)))
+        .transpose()?;
+    let rendered = rendered.as_deref().unwrap_or(&plain);
+    if let Some(turn) = shown
         .content
         .exchanges
         .iter()
         .flat_map(|exchange| &exchange.turns)
         .find(|turn| turn.id == draft.id)
     {
-        turn.revision == selected.draft_revision()
-            && [&rendered[..], &plain[..], markdown].contains(&turn.text.as_str())
-    } else {
-        let request = records.iter().find_map(|record| match record {
-            Record::Turn(turn)
-                if turn.role == Role::User
-                    && turn.exchange == draft.exchange
-                    && turn.outcome == Outcome::Interpreted =>
-            {
-                turn.text.as_deref()
+        let current = match purpose {
+            Purpose::Read(ledger) => {
+                let heads = ledger.expected(Namespace::Conversation, draft.id)?;
+                heads.0.len() == 1 && heads.0.contains(&turn.revision)
             }
-            _ => None,
-        });
-        request.is_some_and(|request| {
-            crate::conversation_layout::stock_draft_matches(
-                &shown.content.unrelated,
-                request,
-                &rendered,
-                &plain,
-            )
-        })
-    };
-    Ok(matches.then_some(selected))
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            Purpose::Save(revision) => turn.revision == revision,
+        };
+        return Ok(current && [rendered, plain.as_str(), markdown].contains(&turn.text.as_str()));
+    }
+    let request = records.iter().find_map(|record| match record {
+        Record::Turn(turn)
+            if turn.role == Role::User
+                && turn.exchange == draft.exchange
+                && turn.outcome == Outcome::Interpreted =>
+        {
+            turn.text.as_deref()
+        }
+        _ => None,
+    });
+    Ok(request.is_some_and(|request| {
+        crate::conversation_layout::writer_draft::matches_transcript(
+            &shown.content.unrelated,
+            request,
+            rendered,
+            &plain,
+            matches!(purpose, Purpose::Read(_)),
+        )
+    }))
 }

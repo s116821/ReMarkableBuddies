@@ -2533,6 +2533,7 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     let (conversation, owner, _, export, _) = seed(&ledger, 1)?;
     let config = Config::default();
     let mut initial_page = modeled_note_page(&ledger, conversation, owner.clone())?;
+    let original_exchange = initial_page.state.content.exchanges[0].clone();
     initial_page.supports_answer = Some(|action, projected| {
         action == EditAction::PresentAnswer
             && projected.starts_with("Cabinet\n\n")
@@ -2615,6 +2616,9 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
         .iter()
         .any(|entry| entry["text"] == "Make a note based on this conversation."));
     assert!(history.iter().all(|entry| entry["id"] != json!(user_id)));
+    assert!(history
+        .iter()
+        .all(|entry| entry["text"] != markdown.as_str()));
     assert_eq!(reopened_page.state.content.exchanges[1..], before);
     assert_eq!(reopened_page.state.content.unrelated, "owner annotation");
     assert_eq!(
@@ -2658,6 +2662,76 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     assert_eq!(
         records
             .iter()
+            .filter_map(|record| match record {
+                Record::Export(record) => Some(record.id),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [export]
+    );
+
+    // Keep the editor's actual projected reply across the Store reopen. The
+    // stock composer sees these previous exchanges as saved transcript text.
+    let mut transcript = String::new();
+    for exchange in std::mem::take(&mut reopened_page.state.content.exchanges) {
+        let [question, answer] = exchange.turns.as_slice() else {
+            anyhow::bail!("expected one visible question and answer per exchange");
+        };
+        let answer = answer.text.strip_prefix("# ").unwrap_or(&answer.text);
+        transcript.push_str(&format!("Q: {}\n\nA: {answer}\n", question.text));
+    }
+    reopened_page.state.content.unrelated = transcript.clone();
+    reopened_page.state.owner.visit = "modeled-return-to-refined-note".into();
+    let source = reopened_page.observe_source()?;
+    let request = scope(&ledger, conversation, &source)?;
+    let question = "What receipt does the shorter note mention?";
+    let answer = "The shorter note mentions receipt Juniper-49.";
+    let submitted = submit_typed_question(&ledger, &request, question)?;
+    let mut reader = Model {
+        replies: [answer.to_owned()].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        Dispatch::local(&config, &ledger)?.answer_typed_followup(
+            &ledger,
+            &mut reader,
+            submitted,
+            source,
+            &mut reopened_page,
+        )?,
+        TypedReplyDelivery::Confirmed
+    );
+    let [(parts, _)] = reader.seen.as_slice() else {
+        anyhow::bail!("expected one Reader request after the visible note");
+    };
+    let payload: Value = serde_json::from_str(parts.last().context("Reader input missing")?)?;
+    assert_eq!(payload["request"], question);
+    let history = payload["history"]
+        .as_array()
+        .context("Reader history missing")?;
+    assert_eq!(
+        history
+            .iter()
+            .filter(|turn| turn["text"] == SHORTER)
+            .count(),
+        1
+    );
+    assert!(history.iter().all(|turn| turn["id"] != json!(original_id)));
+    for original in original_exchange.turns {
+        assert!(history.iter().any(|turn| {
+            turn["id"] == json!(original.id) && turn["text"] == original.text.as_str()
+        }));
+    }
+    assert_eq!(reopened_page.state.content.unrelated, transcript);
+    assert_eq!(reopened_page.state.content.exchanges.len(), 1);
+    assert_eq!(
+        reopened_page.state.content.exchanges[0].turns[1].text,
+        answer
+    );
+    assert_eq!(
+        ledger
+            .inspect(conversation, false)?
+            .into_iter()
             .filter_map(|record| match record {
                 Record::Export(record) => Some(record.id),
                 _ => None,
@@ -4821,7 +4895,7 @@ fn exercise_typed_page(
                     .contains("could not be confirmed on the page"));
             }
             let context = reopened.reader_prior_context(
-                conversation,
+                reopened.inspect(conversation, false)?,
                 None,
                 None,
                 None,

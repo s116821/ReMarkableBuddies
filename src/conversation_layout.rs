@@ -6,7 +6,7 @@ use anyhow::{ensure, Result};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-mod writer_draft;
+pub(crate) mod writer_draft;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) use writer_draft::stock_draft_matches;
 pub(crate) use writer_draft::writer_draft_text;
