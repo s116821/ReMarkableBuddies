@@ -226,9 +226,17 @@ impl Dispatch<'_> {
         // the input line still belongs to the verified question.
         let reply_root = match &received {
             Ok(super::ReceivedReply::Reader(output)) => output.root.0.first().copied(),
-            Err(error) => error
-                .downcast_ref::<SavedReaderFeedback>()
-                .map(|saved| saved.root),
+            Err(error) => {
+                if let (Some(saved), Some(_)) = (error.downcast_ref::<SavedCancellation>(), &shown)
+                {
+                    // A cancellation owns no reply or queued Submit. Recover
+                    // only the saved question before retiring the listener.
+                    page.remember_canceled_question(ledger, &binding, saved.0);
+                }
+                error
+                    .downcast_ref::<SavedReaderFeedback>()
+                    .map(|saved| saved.root)
+            }
             _ => None,
         };
         let queued = reply_root.map_or(Ok(()), |root| {
@@ -732,6 +740,15 @@ impl RequestScope {
             && current.session == original.session
             && current.capability_revision == original.capability_revision
             && current.evidence_procedure == original.evidence_procedure
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct SavedCancellation(pub(super) Uuid);
+
+impl std::fmt::Display for SavedCancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reader cancellation saved")
     }
 }
 

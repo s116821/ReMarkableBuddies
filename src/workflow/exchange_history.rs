@@ -174,6 +174,15 @@ pub trait SubmittedReaderPage: PageBackend {
         Ok(())
     }
 
+    /// Update the local input cache only. A canceled exchange grants no page edit.
+    fn remember_canceled_question(
+        &mut self,
+        _ledger: &Ledger,
+        _binding: &crate::conversation::HistoricalPageAssociation,
+        _canceled_root: Uuid,
+    ) {
+    }
+
     fn finish_answer_progress(&mut self) {}
 
     /// Observe before any answer write. Only a verified next draft on the

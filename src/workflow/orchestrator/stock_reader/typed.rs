@@ -888,6 +888,7 @@ struct StockTypedPage<'a> {
     prefix: String,
     readback: TypedReadback,
     question: Option<native_text::NativeText>,
+    listener_started: bool,
     waiting_question: Option<StockTypedBaseline>,
 }
 
@@ -1094,6 +1095,7 @@ impl<'a> StockTypedPage<'a> {
             prefix: String::new(),
             readback: TypedReadback::None,
             question: None,
+            listener_started: false,
             waiting_question: None,
         })
     }
@@ -1637,7 +1639,8 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
         if let TypedVisit::Native { config, .. } = self.visit {
             let question = self
                 .question
-                .take()
+                .as_ref()
+                .filter(|_| !self.listener_started)
                 .filter(|confirmed| {
                     self.state.matches_source(&current)
                         || (self.state.owner.matches_source(&current)
@@ -1654,8 +1657,11 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     writer_display: None,
                     retained_draft: None,
                     shared_history: None,
-                    page,
+                    // The listener can retire before the service reports a
+                    // cancellation. Keep the verified save with this request.
+                    page: page.clone(),
                 });
+            self.listener_started = true;
             self.workflow
                 .next_editor_message(ledger, &self.notebook, config, question, None)?;
         }
@@ -1690,6 +1696,30 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             self.waiting_question = Some(armed);
         }
         Ok(())
+    }
+
+    fn remember_canceled_question(
+        &mut self,
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+        canceled_root: Uuid,
+    ) {
+        let TypedVisit::Native { source, .. } = self.visit else {
+            return;
+        };
+        if let Some(page) = self.question.take() {
+            let mut saved = source.clone();
+            saved.content_revision = Some(self.state.seal.clone());
+            if !StockTypedBaseline::remember_native_reply(
+                ledger,
+                saved,
+                binding.binding_revision(),
+                canceled_root,
+                page,
+            ) {
+                log::warn!("Could not cache the canceled question for a later visit");
+            }
+        }
     }
 
     fn finish_answer_progress(&mut self) {
