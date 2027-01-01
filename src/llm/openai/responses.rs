@@ -145,6 +145,23 @@ pub(super) fn parse(body: &str) -> Result<String> {
                         && item["status"] == "completed",
                     INVALID
                 );
+                // A completed progress message can precede a tool call. Never
+                // publish it or treat a refusal as skippable progress.
+                if item["phase"] == "commentary" {
+                    let parts = item["content"].as_array().context(INVALID)?;
+                    ensure!(
+                        !parts.is_empty()
+                            && parts.iter().all(|part| {
+                                part["type"] == "output_text" && part["text"].is_string()
+                            }),
+                        INVALID
+                    );
+                    continue;
+                }
+                ensure!(
+                    item["phase"].is_null() || item["phase"] == "final_answer",
+                    INVALID
+                );
                 message = Some(item);
             }
             _ => anyhow::bail!(INVALID),
@@ -270,10 +287,19 @@ mod tests {
             citation(link),
             citation(link),
         ];
+        let mut update = answer(
+            "Checking sources.",
+            vec![citation("https://example.invalid/progress")],
+        );
+        update["phase"] = json!("commentary");
+        let mut final_reply = answer(text, annotations);
+        final_reply["phase"] = json!("final_answer");
         assert_eq!(
-            parse(&response(vec![search.clone(), answer(text, annotations)])).unwrap(),
+            parse(&response(vec![search.clone(), update.clone(), final_reply])).unwrap(),
             format!("{text}\n\nReferences:\n{link}\n")
         );
+        assert!(parse(&response(vec![update])).is_err());
+        assert!(parse(&response(vec![answer("4", vec![]), answer("5", vec![])])).is_err());
         let full = "a".repeat(ANSWER_BODY_BYTES);
         assert_eq!(
             parse(&response(vec![
@@ -304,9 +330,12 @@ mod tests {
         assert!(parse(&response(over_limit)).is_err());
         let refusal = json!({"type":"message","role":"assistant","status":"completed",
             "content":[{"type":"refusal","refusal":"private upstream diagnostic"}]});
-        assert!(parse(&response(vec![refusal]))
+        assert!(parse(&response(vec![refusal.clone()]))
             .unwrap_err()
             .is::<ProviderRefused>());
+        let mut refused_update = refusal;
+        refused_update["phase"] = json!("commentary");
+        assert!(parse(&response(vec![refused_update, answer("4", vec![])])).is_err());
         assert!(
             !format!("{:#}", parse("private invalid response").unwrap_err()).contains("private")
         );
@@ -392,7 +421,9 @@ mod tests {
                     {"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo=",
                      "detail":"high"}])
             );
-            let answer = response(vec![answer("4", vec![])]);
+            let mut update = answer("Reading the question.", vec![]);
+            update["phase"] = json!("commentary");
+            let answer = response(vec![update, answer("4", vec![])]);
             write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
