@@ -108,7 +108,7 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
         SourceIntent::MissingCircledTarget { request } => Ok(Routed::Note {
             request,
             guidance: None,
-            action: NoteAction::Clarify("I couldn't tell which part to use. Circle the part you want in the note and try again."),
+            action: NoteAction::Clarify("I couldn't tell which part to use. Circle or highlight the part you want in the note and try again."),
         }),
         SourceIntent::ClarifyExport { request } => Ok(Routed::Note {
             request, guidance: None, action: NoteAction::Clarify(EXPORT_CLARIFICATION),
@@ -195,56 +195,80 @@ mod tests {
     }
 
     #[test]
-    fn circled_note_keeps_one_outline_or_asks_for_clarification() -> Result<()> {
+    fn marked_note_keeps_one_region_or_asks_for_clarification() -> Result<()> {
         use serde_json::json;
-        let wording = "Make a note about only the circled part.";
-        let polygon = json!([
-            [100000, 100000],
-            [600000, 100000],
-            [600000, 900000],
-            [100000, 900000]
-        ]);
-        let mut reply = json!({
-            "intent": "writer-circled",
-            "request": wording,
-            "target": { "subject": "bridge diagram", "geometry": { "components": [&polygon] },
-                        "understanding": { "status": "interpreted" } },
-            "guidance": { "marker": "inscribed-triangle", "origin": "handwriting", "text": "Keep the labels." }
-        });
-        assert!(matches!(parse(&reply.to_string())?,
-            Routed::Note { request, guidance: Some(guidance), action: NoteAction::Circled { target: outline, export: None } }
-            if request == wording && guidance == "Keep the labels." && outline.subject == "bridge diagram"
-        ));
-        reply["intent"] = json!("writer-export-circled");
-        for separate in [false, true] {
-            reply["separate_note"] = json!(separate);
-            assert!(matches!(parse(&reply.to_string())?,
-                Routed::Note { action: NoteAction::Circled { target, export: Some(export) }, .. }
-                if target.subject == "bridge diagram" && matches!(export, NoteExport::Separate) == separate));
-        }
-        let mut missing = reply.clone();
-        missing["target"]["geometry"] = serde_json::Value::Null;
-        assert!(matches!(parse(&missing.to_string())?,
-            Routed::Note { request, action: NoteAction::Clarify(_), .. } if request == wording));
-        missing.as_object_mut().unwrap().remove("target");
-        assert!(matches!(parse(&missing.to_string())?,
-            Routed::Note { request, action: NoteAction::Clarify(_), .. } if request == wording));
-        reply["intent"] = json!("writer-circled");
-        reply.as_object_mut().unwrap().remove("separate_note");
-        for components in [
-            json!([
-                &polygon,
-                [[710000, 100000], [950000, 200000], [710000, 800000]]
-            ]),
-            json!([[[0, 0], [1000000, 0], [1000000, 1000000], [0, 1000000]]]),
+        for (mark, subject, bottom) in [
+            ("circled part", "bridge diagram", 900000),
+            ("highlighted passage", "load limit", 125000),
         ] {
-            reply["target"]["geometry"]["components"] = components;
-            assert!(matches!(parse(&reply.to_string())?,
-                Routed::Note { request, guidance: None, action: NoteAction::Clarify(_) } if request == wording));
+            let polygon = json!([
+                [100000, 100000],
+                [600000, 100000],
+                [600000, bottom],
+                [100000, bottom]
+            ]);
+            for (action, separate) in [
+                ("Make a note", None),
+                ("Save a note", Some(false)),
+                ("Save a separate note", Some(true)),
+            ] {
+                let wording = format!("{action} about only the {mark}.");
+                let mut reply = json!({
+                    "intent": "writer-circled",
+                    "request": wording,
+                    "target": { "subject": subject, "geometry": { "components": [&polygon] },
+                                "understanding": { "status": "interpreted" } },
+                    "guidance": { "marker": "inscribed-triangle", "origin": "handwriting", "text": "Keep the labels." }
+                });
+                if let Some(choice) = separate {
+                    reply["intent"] = json!("writer-export-circled");
+                    reply["separate_note"] = json!(choice);
+                }
+                let Routed::Note {
+                    request,
+                    guidance,
+                    action: NoteAction::Circled { target, export },
+                } = parse(&reply.to_string())?
+                else {
+                    anyhow::bail!("lost the {mark}");
+                };
+                assert_eq!(request, wording);
+                assert_eq!(guidance.as_deref(), Some("Keep the labels."));
+                assert_eq!(target.subject, subject);
+                assert_eq!(
+                    serde_json::to_value(target.geometry)?,
+                    reply["target"]["geometry"]
+                );
+                assert_eq!(
+                    export.map(|choice| matches!(choice, NoteExport::Separate)),
+                    separate
+                );
+
+                let clarify = |candidate: &serde_json::Value| -> Result<()> {
+                    assert!(matches!(parse(&candidate.to_string())?,
+                        Routed::Note { request, guidance: None, action: NoteAction::Clarify(message) }
+                        if request == wording && message.contains("Circle or highlight")));
+                    Ok(())
+                };
+                for components in [
+                    json!([
+                        &polygon,
+                        [[710000, 100000], [950000, 200000], [710000, 800000]]
+                    ]),
+                    json!([[[0, 0], [1000000, 0], [1000000, 1000000], [0, 1000000]]]),
+                ] {
+                    reply["target"]["geometry"]["components"] = components;
+                    clarify(&reply)?;
+                }
+                reply["target"]["geometry"] = serde_json::Value::Null;
+                clarify(&reply)?;
+                reply["target"]["understanding"] =
+                    json!({"status":"uncertain","reason":"Only printed shading is visible."});
+                clarify(&reply)?;
+                reply.as_object_mut().unwrap().remove("target");
+                clarify(&reply)?;
+            }
         }
-        reply.as_object_mut().unwrap().remove("target");
-        assert!(matches!(parse(&reply.to_string())?,
-            Routed::Note { request, action: NoteAction::Clarify(_), .. } if request == wording));
         Ok(())
     }
 }

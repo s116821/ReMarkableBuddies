@@ -824,7 +824,10 @@ impl Opened {
                     "selected Reader interpretation absent"
                 )))
             }
-            // Never widen a missing outline to a whole page or turn Save into a draft.
+            SourceIntent::MissingCircledTarget { .. } if report_reading => {
+                return Err(super::feedback::RequestFailure(AttemptReason::NoSelection).into());
+            }
+            // Never widen a missing mark to a whole page or turn Save into a draft.
             _ => {
                 return Err(unreadable(anyhow::anyhow!(
                     "selected handwritten intent is unavailable"

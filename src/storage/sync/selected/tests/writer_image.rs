@@ -1296,6 +1296,8 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         "Save a note from the circle",
         "Save a separate note from this page",
     ];
+    const HIGHLIGHT: &str = "Draft another note from the highlighted passage";
+    const SAVE_HIGHLIGHT: &str = "Save a note from the highlighted passage";
 
     struct WriterModel<'a> {
         observed: PathBuf,
@@ -1350,10 +1352,20 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 Ok(())
             })?;
             assert_eq!(self.writes.borrow().len(), self.prior_writes);
+            let highlighted = matches!(self.circled, Some(HIGHLIGHT | SAVE_HIGHLIGHT));
             Ok(match (call, self.circled) {
                 (0, Some(request)) => {
                     self.source = STANDARD.decode(self.images.last().context("missing source")?)?;
-                    let reading = reader_metadata_fixture(request, true);
+                    let mut reading = reader_metadata_fixture(request, true);
+                    if highlighted {
+                        // One highlighted line on the 192 x 128 capture, distinct from the circle.
+                        reading["target"]["geometry"]["components"] = json!([[
+                            [125000, 156250],
+                            [500000, 156250],
+                            [500000, 218750],
+                            [125000, 218750]
+                        ]]);
+                    }
                     if self.direct_save {
                         json!({
                             "intent": "writer-export-circled", "request": request,
@@ -1390,6 +1402,17 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                         assert!(pixels.pixels().any(|pixel| pixel.0 != [255; 3]));
                         assert_eq!(pixels.get_pixel(32, 24), original.get_pixel(32, 24));
                         assert_eq!(pixels.get_pixel(150, 24).0, [255; 3]);
+                        if highlighted {
+                            for (x, y, pixel) in pixels.enumerate_pixels() {
+                                let inside = (24..96).contains(&x) && (20..28).contains(&y);
+                                let expected = if inside {
+                                    original.get_pixel(x, y).0
+                                } else {
+                                    [255; 3]
+                                };
+                                assert_eq!(pixel.0, expected, "highlight mask at {x},{y}");
+                            }
+                        }
                         assert!(pixels != original);
                         self.masks
                             .borrow_mut()
@@ -1421,10 +1444,10 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
         );
         let fails = |i: usize| failed_second && i == 1;
         let requests: &[&str] = match case {
-            FirstDraft::Circled | FirstDraft::CircledFailure | FirstDraft::CircledOversized => {
-                &CIRCLED
-            }
-            FirstDraft::DirectSave | FirstDraft::DirectSaveFailure => &DIRECT_SAVE,
+            FirstDraft::Circled => &[CIRCLED[0], HIGHLIGHT],
+            FirstDraft::CircledFailure | FirstDraft::CircledOversized => &CIRCLED,
+            FirstDraft::DirectSave => &[SAVE_HIGHLIGHT, DIRECT_SAVE[1]],
+            FirstDraft::DirectSaveFailure => &DIRECT_SAVE,
             _ => &[REQUEST],
         };
         let reuse = requests.len() > 1;
@@ -5507,6 +5530,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         SessionLost,
         Local,
         NoSelection,
+        NoWriterSelection(&'static str),
         Unreadable(&'static str),
         Oversized,
         InvalidWebEvidence,
@@ -5590,7 +5614,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                             json!({"intent":"reader","reading":{"status":"none"}}).to_string()
                         );
                     }
-                    Failure::Unreadable(raw) => return Ok(raw.to_owned()),
+                    Failure::NoWriterSelection(raw) | Failure::Unreadable(raw) => {
+                        return Ok(raw.to_owned())
+                    }
                     Failure::Oversized => {
                         return Ok(format!(
                             "{}{}",
@@ -5663,8 +5689,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             1,
             false,
             false,
-            Failure::Unreadable(
-                r#"{"intent":"writer-circled","request":"Make a note","target":null}"#,
+            Failure::NoWriterSelection(
+                r#"{"intent":"writer-circled","request":"Make a note from the circle","target":null}"#,
             ),
             false,
         ),
@@ -5672,8 +5698,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             1,
             false,
             false,
-            Failure::Unreadable(
-                r#"{"intent":"writer-circled","request":"Make a note","target":{"subject":"Two possible circles","geometry":null,"understanding":{"status":"uncertain","reason":"The circles overlap"}}}"#,
+            Failure::NoWriterSelection(
+                r#"{"intent":"writer-export-circled","request":"Save a note from the highlight","separate_note":false,"target":{"subject":"Two highlighted passages","geometry":null,"understanding":{"status":"uncertain","reason":"Two separate highlights"}}}"#,
             ),
             false,
         ),
@@ -5681,8 +5707,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (1, false, false, Failure::InvalidWebEvidence, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
-        let circled_note =
-            matches!(failure, Failure::Unreadable(raw) if raw.contains("writer-circled"));
+        let circled_note = matches!(failure, Failure::NoWriterSelection(_));
         let during_lookup = failure == Failure::SupersededDuringLookup;
         let drafted = failure == Failure::DraftAfterGeneration;
         let after_generation = drafted || failure == Failure::SupersededAfterGeneration;
@@ -5978,7 +6003,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         assert_eq!(user.text.as_deref(), (fail_at == 2).then_some("24 / 6"));
         let (reason, message) = match failure {
             Failure::SessionLost => (AttemptReason::Canceled, "This request was canceled."),
-            Failure::NoSelection => (
+            Failure::NoSelection | Failure::NoWriterSelection(_) => (
                 AttemptReason::NoSelection,
                 "No usable source selection was found.",
             ),

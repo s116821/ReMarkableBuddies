@@ -70,9 +70,10 @@ notice for this typed request.
 
 With the queue empty, the combined preview interprets the handwritten request on
 the open source page. A reading question goes to Reader when Reader is enabled.
-With Writer enabled, a note request can use the current page or just the content
-inside a clear circle. Both work on a fresh notebook page. An ambiguous circle
-stops the circled request. See [using Writer on the tablet](../README.md#using-writer-on-the-tablet).
+For a note on part of a page, circle the subject or highlight a single passage
+and name that mark in the request. If the mark is missing or ambiguous,
+Writer stops before drafting or saving. Printed shading alone does not select
+a passage. See [using Writer on the tablet](../README.md#using-writer-on-the-tablet).
 
 ## Explicit target changes
 
