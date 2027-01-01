@@ -2194,6 +2194,7 @@ fn matches_native_binding(
 fn fresh_opening_conversation(
     ledger: &crate::conversation::Ledger,
     backend: &dyn super::resident_output::ResidentOutputBackend,
+    attempts: &[super::resident_client::HistoricalAttempt],
     source: &ReaderFacts,
     mut conversation: crate::storage::Uuid,
     progress: &mut dyn FnMut() -> Result<()>,
@@ -2268,7 +2269,7 @@ fn fresh_opening_conversation(
             );
         } else {
             ensure!(
-                super::resident_client::attempts(ledger.store())?
+                attempts
                     .iter()
                     .any(|attempt| matches_native_binding(&receipt, attempt)),
                 "historical native insertion has no matching acknowledgment"
@@ -2293,6 +2294,7 @@ struct ReaderOpening<'a> {
 
 fn inspect_output_insertion(
     ledger: &crate::conversation::Ledger,
+    attempts: &[super::resident_client::HistoricalAttempt],
     facts: &remarkable_open_sdk::native_adapter::ReaderFacts,
     conversation: crate::storage::Uuid,
     reader_boot: Option<Uuid>,
@@ -2305,7 +2307,7 @@ fn inspect_output_insertion(
     let document = StoredUuid::from_bytes(*page.document.as_bytes());
     #[cfg(feature = "installed-resident-output")]
     let mut fence = None;
-    for attempt in super::resident_client::attempts(ledger.store())? {
+    for attempt in attempts {
         let Some(insertion) = attempt.possible_insertion() else {
             continue;
         };
@@ -2344,7 +2346,7 @@ fn inspect_output_insertion(
                         .is_some_and(|binding| {
                             !binding.replacement_restored
                                 && binding.receipt.acquisition.is_inserted()
-                                && matches_native_binding(&binding.receipt, &attempt)
+                                && matches_native_binding(&binding.receipt, attempt)
                         })
                     && backend.confirms_notebook_page_deleted(
                         facts,
@@ -2366,7 +2368,7 @@ fn inspect_output_insertion(
                 .is_some_and(|binding| {
                     binding.locally_installed()
                         && binding.receipt().acquisition.is_inserted()
-                        && matches_native_binding(binding.receipt(), &attempt)
+                        && matches_native_binding(binding.receipt(), attempt)
                 })
         {
             fence = Some(InsertionFence::ConfirmedNeighbor(insertion.target));
@@ -2400,7 +2402,7 @@ fn inspect_output_insertion(
                     )
                 )
             {
-                fence = Some(InsertionFence::Recover(Box::new(attempt)));
+                fence = Some(InsertionFence::Recover(Box::new(attempt.clone())));
                 continue;
             }
         }
@@ -3830,6 +3832,11 @@ impl ResidentSourceOwner {
         );
         #[cfg(not(feature = "installed-resident-output"))]
         let recover_confirmed = false;
+        // The profile's append capability is fixed for this placement. Check
+        // the profile again just before committing to an insertion below.
+        #[cfg(feature = "installed-resident-output")]
+        let stock_append_only =
+            (recover_confirmed || association.is_none()) && backend.requires_stock_append()?;
         // CaptureSource already bracketed the pixels with the exact source and
         // order. Plan on that same connection. The ledger only returns a
         // binding for this page or its immediate successor. Keep the current
@@ -3846,7 +3853,7 @@ impl ResidentSourceOwner {
                 .session
                 .as_ref()
                 .is_some_and(|s| s.supports_editor_order())
-            && !backend.requires_stock_append()?
+            && !stock_append_only
             && (original.order().last() == Some(&original.page().page)
                 || backend.uses_stock_notebook_navigation()?);
         #[cfg(not(feature = "installed-resident-output"))]
@@ -3867,8 +3874,12 @@ impl ResidentSourceOwner {
                 )
             ))
         .then_some(runtime.boot);
+        // Use one validated journal for the placement decision and any earlier
+        // acknowledged insertions. A new reservation still reads under lock.
+        let attempts = super::resident_client::attempts(ledger.store())?;
         let fence = inspect_output_insertion(
             ledger,
+            &attempts,
             &original,
             conversation,
             reader_boot,
@@ -3903,15 +3914,20 @@ impl ResidentSourceOwner {
         let (conversation, after_deleted) = if recovering.is_none()
             && recover_confirmed
             && association.is_none()
-            && (!backend.requires_stock_append()?
-                || original.order().last() == Some(&original.page().page))
+            && (!stock_append_only || original.order().last() == Some(&original.page().page))
         {
-            fresh_opening_conversation(ledger, backend, &original, conversation, &mut || {
-                admitted_progress(end, || self.progress(health))
-            })?
+            fresh_opening_conversation(
+                ledger,
+                backend,
+                &attempts,
+                &original,
+                conversation,
+                &mut || admitted_progress(end, || self.progress(health)),
+            )?
         } else {
             (conversation, None)
         };
+        drop(attempts);
         #[cfg(feature = "installed-resident-output")]
         let conversation = if let Some(attempt) = &recovering {
             attempt.conversation
@@ -4098,7 +4114,7 @@ impl ResidentSourceOwner {
                             Some(next)
                         }
                         Unresolved(BindingMissing) if association.is_none() => {
-                            if backend.requires_stock_append()? {
+                            if stock_append_only {
                                 return Ok(Err(Outcome::Unavailable));
                             }
                             if backend.saved_neighbor_is_ordinary(&next)? {

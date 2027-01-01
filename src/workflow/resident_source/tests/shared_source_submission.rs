@@ -4806,7 +4806,9 @@ fn check_ordinary_submissions(
             ))
             .write_to(&mut blank, image::ImageFormat::Png)?;
             let mut predecessor = None;
-            let count = if deletion == StockOpening::DeletedTwice {
+            // Replace twice so both earlier native receipts must match their
+            // own conversations before one new insertion beside the neighbor.
+            let count = if native_deleted || deletion == StockOpening::DeletedTwice {
                 2
             } else {
                 1
@@ -6936,6 +6938,11 @@ fn check_ordinary_submissions(
         let attempts = super::super::super::resident_client::attempts(&store)?;
         let expected_resident_insertions =
             usize::from(!reuse && (stock_assigned.is_none() || native_deleted));
+        let earlier_insertions = if native_deleted {
+            earlier_conversations.len()
+        } else {
+            0
+        };
         if let Some(replacement) = replacement_conversation {
             assert_eq!(conversation, replacement);
             if !native_deleted {
@@ -6989,7 +6996,7 @@ fn check_ordinary_submissions(
         }
         assert_eq!(
             attempts.len(),
-            expected_resident_insertions + usize::from(native_deleted)
+            expected_resident_insertions + earlier_insertions
         );
         assert_eq!(
             events
