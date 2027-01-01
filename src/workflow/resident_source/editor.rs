@@ -1419,12 +1419,16 @@ impl Workflow {
             .context("Shared editor closed")?
             .identity();
         crate::workflow::resident_request::before(policy.deadline(), "Reader request expired")?;
-        let retained = self.retain_shared_handwritten_submit(
+        let Some(retained) = self.retain_shared_handwritten_submit(
             policy.config_path(),
             &identity,
             &mut offer,
             active,
-        )?;
+        )?
+        else {
+            self.keep_shared_question(offer.armed);
+            return Ok(());
+        };
         // Only this live session can clear the draft. Keep it through finalization.
         let editor = &mut self
             .resident_source
@@ -1440,15 +1444,27 @@ impl Workflow {
         self.resident_source.as_mut()?.editor.offer.take()
     }
 
+    pub(in crate::workflow) fn keep_shared_question(&mut self, armed: StockTypedBaseline) {
+        if let Some(owner) = self.resident_source.as_mut() {
+            owner.retire_subscription();
+            owner.editor.stage(Some(armed));
+        }
+    }
+
     /// Use only the question just presented by the running request. A visit
     /// notification for a different page must never replace its listener.
     pub(in crate::workflow) fn poll_next_submit(
         &mut self,
         question: Option<StockTypedBaseline>,
+        queued_only: bool,
     ) -> Result<bool> {
         let Some(owner) = self.resident_source.as_mut().filter(|o| o.editor.enabled()) else {
             return Ok(false);
         };
+        // At commit only consume a ready offer on the existing peer.
+        if queued_only && owner.editor.subscription.is_none() {
+            return Ok(false);
+        }
         if owner.editor.offer.is_some() {
             return Err(Submitted.into());
         }
@@ -1472,16 +1488,7 @@ impl Workflow {
         question: Option<StockTypedBaseline>,
         generated: Option<(&HistoricalPageAssociation, Uuid)>,
     ) -> Result<()> {
-        // At commit only consume a ready offer on the existing peer.
-        if generated.is_some()
-            && !self
-                .resident_source
-                .as_ref()
-                .is_some_and(|owner| owner.editor.subscription.is_some())
-        {
-            return Ok(());
-        }
-        if self.poll_next_submit(question)? {
+        if self.poll_next_submit(question, generated.is_some())? {
             let owner = self
                 .resident_source
                 .as_mut()
@@ -1584,6 +1591,43 @@ impl Workflow {
         });
         reply?.finish(editor)
     }
+}
+
+#[cfg(test)]
+pub(in crate::workflow) fn check_shared_draft_rearm(
+    reader: &std::sync::Arc<SelectedAdmission>,
+    armed: StockTypedBaseline,
+    correction: &str,
+) -> Result<StockTypedBaseline> {
+    let mut workflow = Workflow::selected_owned_reader_fixture(reader.clone());
+    let mut owner = ResidentSourceOwner::new(
+        super::InstalledReaderSelection::fixture(),
+        reader.writer_store().clone(),
+    );
+    owner.editor.enable_shortcut_fixture();
+    owner.editor.subscription = Some(Subscription::Ordinary);
+    workflow.resident_source = Some(owner);
+    workflow.keep_shared_question(armed);
+    // An answer finishing now must not open a new wait or submit the edit.
+    assert!(!workflow.poll_next_submit(None, true)?);
+    assert!(workflow.take_editor_offer().is_none());
+    let owner = workflow.resident_source.as_mut().unwrap();
+    assert!(owner.editor.subscription.is_none());
+    owner.editor.subscription = Some(Subscription::Ordinary);
+    assert!(owner.receive_offer(
+        RequestInput::scripted(vec![Ok(vec![])]),
+        Some(Reply::DraftSubmitted {
+            draft: operation(),
+            revision: 2,
+            text: correction.into(),
+        }),
+    )?);
+    let fresh = workflow
+        .take_editor_offer()
+        .context("Lost corrected Return")?;
+    assert_eq!(fresh.text, correction);
+    assert!(fresh.retained.is_none() && workflow.take_editor_offer().is_none());
+    Ok(fresh.armed)
 }
 
 #[cfg(test)]

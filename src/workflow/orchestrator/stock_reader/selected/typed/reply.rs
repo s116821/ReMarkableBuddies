@@ -45,19 +45,20 @@ enum ActiveQuestion<'a> {
     Handwritten(LiveHandwrittenQuestion<'a>),
 }
 
-fn advance_queued_submit(
-    offer: &mut Offer,
-    question: Uuid,
-    generated: &SelectedReaderAcknowledgment,
-) -> Result<()> {
-    ensure!(
-        offer.armed.root_revision == Some(question),
-        "Queued Submit belongs to a different question"
-    );
-    // Only the store advanced. checked_edit still verifies the saved
-    // question, page and visit on the original listener.
-    offer.armed.root_revision = Some(generated.root.revision_id);
-    Ok(())
+// A save can still contain the previous edit. Never guess which draft is
+// newer. Only a change confined to the input line can keep Return available.
+fn matches_saved_draft(armed: &StockTypedBaseline, scene: &[u8], text: &str) -> Result<bool> {
+    use crate::workflow::resident_output::development::saved_reader::TopInsertion;
+
+    let page = native_text::read(scene)?;
+    Ok(page == armed.page || TopInsertion::Draft.read(&armed.page, &page)? == text)
+}
+
+fn keep_input(armed: &StockTypedBaseline) -> EditorReply {
+    EditorReply {
+        delivery: Ok(TypedReplyDelivery::AwaitingPage),
+        next: Some(armed.clone()),
+    }
 }
 
 impl Workflow {
@@ -67,7 +68,7 @@ impl Workflow {
         identity: &RuntimeIdentity,
         offer: &mut Offer,
         active: LiveHandwrittenQuestion<'_>,
-    ) -> Result<SharedStockReader> {
+    ) -> Result<Option<SharedStockReader>> {
         ensure!(
             offer.retained.is_none(),
             "Shared Reader cannot accept a local turn"
@@ -79,18 +80,7 @@ impl Workflow {
             notebook: &notebook,
             identity,
         };
-        if let Some((_, generated)) = active.answer {
-            advance_queued_submit(offer, active.root.revision_id, generated)?;
-        }
-        let (scope, _, _) = editor.retain(
-            self,
-            &mut offer.input,
-            &offer.armed,
-            offer.draft,
-            &offer.text,
-            Some(ActiveQuestion::Handwritten(active)),
-        )?;
-        Ok(scope)
+        editor.retain_successor(self, offer, ActiveQuestion::Handwritten(active))
     }
     /// Called on a verified clear event for an explicit shared Reader Submit.
     /// A stale observation leaves the submission pending for the correct event.
@@ -182,11 +172,15 @@ impl Workflow {
                             scope
                                 .policy
                                 .check_progress(&scope.reader, scope.submitted.token())?;
-                            let (opened, current) =
-                                editor.checked_edit(&scope.binding, input, &armed, &text)?;
+                            let (opened, current) = editor
+                                .checked_edit(&scope.binding, input, &armed, &text)?
+                                .context("Retained Shared Submit no longer matches the draft")?;
                             (scope, opened, current)
                         }
-                        None => editor.retain(workflow, input, &armed, draft, &text, None)?,
+                        None => match editor.retain(workflow, input, &armed, draft, &text, None)? {
+                            Some(submitted) => submitted,
+                            None => return Ok(keep_input(&armed)),
+                        },
                     };
                     let (cleared, scene) = workflow.confirm_native_clear(
                         &notebook,
@@ -397,34 +391,71 @@ impl SharedEditor<'_> {
         token: &SelectionToken,
         answer: Option<&(SelectionToken, SelectedReaderAcknowledgment)>,
     ) -> Result<Option<(Offer, SharedStockReader)>> {
-        if !workflow.poll_next_submit(None)? {
+        if !workflow.poll_next_submit(None, answer.is_some())? {
             return Ok(None);
         }
         let mut next = workflow
             .take_editor_offer()
             .context("Missing shared edit")?;
-        if let Some((_, generated)) = answer {
-            advance_queued_submit(&mut next, scope.submitted.root().revision_id, generated)?;
-        }
-        match self.retain(
+        match self.retain_successor(
             workflow,
-            &mut next.input,
-            &next.armed,
-            next.draft,
-            &next.text,
-            Some(ActiveQuestion::Typed(LiveReaderQuestion {
+            &mut next,
+            ActiveQuestion::Typed(LiveReaderQuestion {
                 request: &scope.submitted,
                 claim: token,
                 answer,
-            })),
+            }),
         ) {
-            Ok((saved, _, _)) => Ok(Some((next, saved))),
+            Ok(Some(saved)) => Ok(Some((next, saved))),
+            Ok(None) => {
+                workflow.keep_shared_question(next.armed);
+                Ok(None)
+            }
             Err(error) => {
                 workflow.end_next_message_wait();
                 log::warn!("Shared Reader follow-up was not accepted: {error:#}");
                 Ok(None)
             }
         }
+    }
+
+    fn retain_successor(
+        &self,
+        workflow: &Workflow,
+        offer: &mut Offer,
+        active: ActiveQuestion<'_>,
+    ) -> Result<Option<SharedStockReader>> {
+        let (question, answer) = match &active {
+            ActiveQuestion::Typed(prior) => (
+                prior.request.root().revision_id,
+                prior.answer.map(|(_, generated)| generated),
+            ),
+            ActiveQuestion::Handwritten(prior) => (
+                prior.root.revision_id,
+                prior.answer.map(|(_, generated)| generated),
+            ),
+        };
+        ensure!(
+            offer.armed.root_revision == Some(question),
+            "Queued Submit belongs to a different question"
+        );
+        if let Some(generated) = answer {
+            // Only the store advanced. Check the same saved question and visit.
+            offer.armed.root_revision = Some(generated.root.revision_id);
+        }
+        let retained = self.retain(
+            workflow,
+            &mut offer.input,
+            &offer.armed,
+            offer.draft,
+            &offer.text,
+            Some(active),
+        )?;
+        if retained.is_none() {
+            // The original question still owns the pending answer and draft.
+            offer.armed.root_revision = Some(question);
+        }
+        Ok(retained.map(|(scope, _, _)| scope))
     }
 
     fn user(&self, draft: OperationId, text: &str) -> Result<Turn> {
@@ -448,7 +479,7 @@ impl SharedEditor<'_> {
         draft: OperationId,
         text: &str,
         active: Option<ActiveQuestion<'_>>,
-    ) -> Result<(SharedStockReader, Selection, SourceObservation)> {
+    ) -> Result<Option<(SharedStockReader, Selection, SourceObservation)>> {
         use crate::conversation::selected_reviewed_save::{
             submit_handwritten_successor, submit_native_after_writer, submit_native_reader,
             submit_native_save_clarification, submit_native_successor, INSTALLED_SAVED_DRAFT,
@@ -457,7 +488,9 @@ impl SharedEditor<'_> {
         let expected = armed.observation();
         let (reader, policy, token) = workflow.shared_composer(self.config_path, true)?;
         let binding = bound_page(&reader, &token, self.conversation, expected)?;
-        let (opened, current) = self.checked_edit(&binding, input, armed, text)?;
+        let Some((opened, current)) = self.checked_edit(&binding, input, armed, text)? else {
+            return Ok(None);
+        };
         let user = self.user(draft, text)?;
         let submitted = match (active, armed.writer_display) {
             (Some(ActiveQuestion::Typed(prior)), _) => {
@@ -491,7 +524,7 @@ impl SharedEditor<'_> {
             submitted,
             previous: armed.page.clone(),
         };
-        Ok((scope, opened, current))
+        Ok(Some((scope, opened, current)))
     }
 
     fn checked_edit(
@@ -500,9 +533,7 @@ impl SharedEditor<'_> {
         input: &mut RequestInput,
         armed: &StockTypedBaseline,
         text: &str,
-    ) -> Result<(Selection, SourceObservation)> {
-        use crate::workflow::resident_output::development::saved_reader::TopInsertion;
-
+    ) -> Result<Option<(Selection, SourceObservation)>> {
         let expected = armed.observation();
         let opened = StockTypedBaseline::submitted_page(self.notebook, self.identity, expected)?;
         ensure!(
@@ -529,16 +560,9 @@ impl SharedEditor<'_> {
                 "Shared Reader page order changed"
             );
         }
-        let page = native_text::read(&current_scene)?;
-        if page != armed.page {
-            let edited = TopInsertion::Draft.read(&armed.page, &page)?;
-            ensure!(
-                edited == text,
-                "Shared Reader scene differs from the submitted draft"
-            );
-        }
+        let matches = matches_saved_draft(armed, &current_scene, text)?;
         input.require_quiet()?;
-        Ok((opened, current))
+        Ok(matches.then_some((opened, current)))
     }
 }
 
@@ -1432,8 +1456,19 @@ impl SharedStockReader {
         assert!(armed.protects_next_draft(&saved, &original, true)?);
         let changed = staged_question_scene(&format!("{title}\nAnother one?\nEdited."));
         saved.content_revision = Some(digest(&changed));
+        assert!(matches_saved_draft(&armed, &changed, "Another one?").is_err());
         assert!(keep(armed.clone(), &saved, &changed, true).is_err());
         let scene = staged_question_scene(&format!("{title}\nAnother one?\n{history}"));
+        let correction = "Actually, double that";
+        assert!(matches_saved_draft(&armed, &original, correction)?);
+        assert!(!matches_saved_draft(&armed, &scene, correction)?);
+        let armed = crate::workflow::resident_source::editor::check_shared_draft_rearm(
+            &self.reader,
+            armed,
+            correction,
+        )?;
+        let corrected = staged_question_scene(&format!("{title}\n{correction}\n{history}"));
+        assert!(matches_saved_draft(&armed, &corrected, correction)?);
         saved.content_revision = Some(digest(&scene));
         let held = keep(armed, &saved, &scene, false)?;
         assert_eq!(held.delivery?, TypedReplyDelivery::AwaitingPage);
