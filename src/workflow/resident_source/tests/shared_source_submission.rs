@@ -4845,6 +4845,12 @@ fn check_ordinary_submissions(
                 }
                 seed_verified_reply(&ledger, conversation, document, target, "Earlier answer")?;
                 if deletion == StockOpening::RemovedHistory {
+                    let HistoricalPageAssociationInspection::HistoricalCandidate(previous) =
+                        ledger.inspect_page_association(conversation, document, target)?
+                    else {
+                        anyhow::bail!("missing conversation before deletion");
+                    };
+                    ledger.check_render_setup(&previous, Some(previous.root_revision()))?;
                     ledger.delete(
                         conversation,
                         ConversationId::new_v4(),
@@ -4854,6 +4860,7 @@ fn check_ordinary_submissions(
                             Ledger::binding_id(document, target),
                         )?),
                     )?;
+                    assert!(ledger.check_render_setup(&previous, None).is_err());
                 }
                 earlier_conversations.push((
                     conversation,
@@ -6069,6 +6076,7 @@ fn check_ordinary_submissions(
                 std::fs::remove_file(&observed_open_page)?;
                 steps.set(usize::from(!writer_enabled));
                 super::super::REUSED_OPENING_LOOKUPS.set(0);
+                super::super::FULL_RENDER_INSPECTIONS.set(0);
                 service.run_iteration_with_trigger(true, Some(&dispatch), Some(&config))?;
                 assert_eq!(super::super::REUSED_OPENING_LOOKUPS.get(), 1);
                 assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
@@ -6089,6 +6097,16 @@ fn check_ordinary_submissions(
                     1
                 );
                 assert_eq!(written.borrow().len(), 3, "heading, question and answer");
+                assert_eq!(
+                    super::super::FULL_RENDER_INSPECTIONS.get(),
+                    written.borrow().len(),
+                    "one full binding inspection for each write"
+                );
+                // Same page, but the second answer advanced the conversation.
+                ledger.check_render_setup(&binding, None)?;
+                assert!(ledger
+                    .check_render_setup(&binding, Some(binding.root_revision()))
+                    .is_err());
                 assert!(!ledger.first_scene_output_available(&binding)?);
                 let after = ledger.inspect(conversation, false)?;
                 assert!(after
