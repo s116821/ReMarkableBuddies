@@ -366,6 +366,8 @@ impl Factory for InstalledFactory {
 pub(crate) enum ResidentReply<'a> {
     Text(super::resident_output::ResidentOutputText<'a>),
     #[cfg(feature = "installed-resident-output")]
+    FreshHeading(&'a dyn Fn() -> Result<bool>),
+    #[cfg(feature = "installed-resident-output")]
     Retained {
         text: super::resident_output::ResidentOutputText<'a>,
         draft: Option<&'a str>,
@@ -3163,6 +3165,14 @@ impl ResidentSourceOwner {
         } else {
             admitted_progress(end, || self.progress(health))?;
         }
+        // Binding changes the index. Watch from before the full post-bind
+        // inspection through setup of this heading only.
+        let heading_index = (placement.newly_created
+            && !placement.recovered
+            && placement.selected_neighbor.is_none()
+            && heading_mode.is_some())
+        .then(|| ledger.store().watch_index())
+        .transpose()?;
         // A reused neighbor was just classified after verifying the live page and
         // order. Take that snapshot once, never the one from before the swipe.
         let target = placement.target.page();
@@ -3266,12 +3276,16 @@ impl ResidentSourceOwner {
         // Use the opening connection now, before preparing the recognition
         // request. The first append checks the save, so dispatch needn't wait.
         let _timing = crate::measurement::Span::new("resident.opening_heading");
+        let heading = match heading_index.as_ref() {
+            Some(current) if binding.opening_only() => ResidentReply::FreshHeading(current),
+            _ => ResidentReply::Text(super::resident_output::ResidentOutputText::Plain("")),
+        };
         let submitted = self.render_answer(
             health,
             backend,
             ledger,
             binding.receipt().conversation,
-            super::resident_output::ResidentOutputText::Plain(""),
+            heading,
             Some(&binding),
             &mut || Ok(()),
         );
@@ -4638,12 +4652,19 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let failure_notice = matches!(&reply, ResidentReply::FailureNotice { .. });
         #[cfg(feature = "installed-resident-output")]
+        let heading_index = match &reply {
+            ResidentReply::FreshHeading(current) => Some(*current),
+            _ => None,
+        };
+        #[cfg(feature = "installed-resident-output")]
         let writer_draft = match &reply {
             ResidentReply::Retained { draft, .. } => *draft,
             _ => None,
         };
         let (text, retained_root): (_, Option<crate::storage::Uuid>) = match reply {
             ResidentReply::Text(text) => (text, None),
+            #[cfg(feature = "installed-resident-output")]
+            ResidentReply::FreshHeading(_) => (ResidentOutputText::Plain(""), None),
             #[cfg(feature = "installed-resident-output")]
             ResidentReply::FailureNotice { body, root } => {
                 ensure!(
@@ -4813,8 +4834,8 @@ impl ResidentSourceOwner {
                     }),
                 "opened Buddy page belongs to another request"
             );
-            // Setup uses only the opened receipt for formatting. Verify the
-            // full history once, after prefix readback and before input.
+            // Setup uses only the opened receipt for formatting. Confirm the
+            // full inspection after prefix readback and before input.
             let binding = verified_binding.insert(if showing_title || showing_question || append {
                 #[cfg(feature = "installed-resident-output")]
                 ledger
@@ -5076,7 +5097,14 @@ impl ResidentSourceOwner {
         let prefix_ready =
             !append || self.confirm_displayed_prefix(health, end, !showing_question)?;
         if let Some(binding) = verified_binding.as_deref() {
-            self.check_opened_binding(ledger, binding, retained_root)?;
+            #[cfg(feature = "installed-resident-output")]
+            let still_current =
+                showing_title && heading_index.map_or(Ok(false), |current| current())?;
+            #[cfg(not(feature = "installed-resident-output"))]
+            let still_current = false;
+            if !still_current {
+                self.check_opened_binding(ledger, binding, retained_root)?;
+            }
         }
         #[cfg(feature = "installed-resident-output")]
         if append {
@@ -9159,6 +9187,9 @@ pub(crate) mod tests {
                 target.page().page.as_bytes()
             );
             if let Some(events) = &self.title_events {
+                if first_write && events.borrow().contains(&"publish during heading") {
+                    ledger.create(ConversationId::new_v4(), ConversationId::new_v4(), 1)?;
+                }
                 events.borrow_mut().push("opened renderer");
             }
             self.renderer(

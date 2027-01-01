@@ -27,6 +27,8 @@ pub struct HistoricalPageAssociation {
     root_revision: Uuid,
     binding_revision: Uuid,
     authored_here: bool,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    opening_only: bool,
     receipt: BindingReceipt,
 }
 
@@ -82,6 +84,11 @@ impl HistoricalPageAssociation {
     }
     pub fn receipt(&self) -> &BindingReceipt {
         &self.receipt
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn opening_only(&self) -> bool {
+        self.opening_only
     }
 
     pub(crate) fn locally_installed(&self) -> bool {
@@ -368,6 +375,17 @@ impl Ledger {
             root_revision: root_head.revision_id,
             binding_revision: binding_head.revision_id,
             authored_here: binding_head.actor_id == self.store.actor_id,
+            // A store index watch cannot detect changes to external evidence.
+            // Only the initial create and bind records can use it alone.
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            opening_only: root.next_sequence == 0
+                && records.iter().all(|record| match record {
+                    Record::Root(_) | Record::Binding(_) => true,
+                    Record::Receipt(receipt) => {
+                        receipt.marked_question.is_none() && receipt.admitted_intent.is_none()
+                    }
+                    _ => false,
+                }),
             receipt: binding.receipt,
         })))
     }
