@@ -1133,8 +1133,10 @@ impl<'a> StockTypedPage<'a> {
         // showed a notice. Recheck that save without masking the original error.
         let keep = match self.readback {
             TypedReadback::Feedback(..) => delivery.is_ok() || self.recheck_display().is_ok(),
+            // A protected question can also be followed by a saved provider
+            // failure. Keep its input boundary while reporting the error.
             TypedReadback::ProtectedDraft(_) => {
-                matches!(delivery, Ok(TypedReplyDelivery::AwaitingPage))
+                !matches!(delivery, Ok(TypedReplyDelivery::Confirmed))
             }
             TypedReadback::Answer(..) => matches!(delivery, Ok(TypedReplyDelivery::Confirmed)),
             TypedReadback::None => false,

@@ -325,9 +325,8 @@ impl Workflow {
                             }
                             Err(RequestFailure(AttemptReason::Canceled).into())
                         }
-                        Route::Failed(failure) => Ok(displayed(
-                            question.finish_failure(&scope, workflow, input, *failure, identity),
-                        )),
+                        Route::Failed(failure) => question
+                            .finish_failure(&scope, workflow, input, *failure, identity, waiting),
                         Route::Notice(message) => Ok(displayed(question.finish_notice(
                             &scope,
                             workflow,
@@ -367,7 +366,7 @@ fn displayed_answer(
     reply
 }
 
-fn displayed(result: Result<Option<StockTypedBaseline>>) -> EditorReply {
+pub(super) fn displayed(result: Result<Option<StockTypedBaseline>>) -> EditorReply {
     let next = result.unwrap_or_else(|error| {
         log::info!("Shared reply retained without confirmed native display: {error:#}");
         None
@@ -570,11 +569,46 @@ impl SharedStockReader {
         armed: StockTypedBaseline,
         (failure, revision): (FailureReply, Uuid),
     ) -> Result<()> {
+        ensure!(
+            failure.reason == AttemptReason::Canceled,
+            "Expected canceled Submit"
+        );
+        self.arm_failed_input(armed, &failure, revision)?;
+        Ok(())
+    }
+
+    pub(super) fn keep_failed_draft(
+        &self,
+        armed: StockTypedBaseline,
+        (failure, revision): (&FailureReply, Uuid),
+        live: &SourceObservation,
+        scene: &[u8],
+        interrupted: bool,
+    ) -> Result<EditorReply> {
+        ensure!(
+            matches!(
+                failure.reason,
+                AttemptReason::ProviderFailure | AttemptReason::RequestFailed
+            ) && armed.protects_next_draft(live, scene, interrupted)?,
+            "Unsent draft no longer matches the failed question"
+        );
+        let next = self.arm_failed_input(armed, failure, revision)?;
+        Ok(EditorReply {
+            delivery: Ok(TypedReplyDelivery::AwaitingPage),
+            next: Some(next),
+        })
+    }
+
+    fn arm_failed_input(
+        &self,
+        armed: StockTypedBaseline,
+        failure: &FailureReply,
+        revision: Uuid,
+    ) -> Result<StockTypedBaseline> {
         let saved = armed.observation();
         let visit = self.submitted.visit();
         ensure!(
-            failure.reason == AttemptReason::Canceled
-                && failure.locally_owned_binding
+            failure.locally_owned_binding
                 && failure.question == self.user().text
                 && armed.binding_revision == self.binding.binding_revision()
                 && armed.root_revision == Some(self.submitted.root().revision_id)
@@ -582,7 +616,7 @@ impl SharedStockReader {
                 && saved.page == visit.page
                 && saved.session == visit.session
                 && saved.visit == visit.visit,
-            "Canceled Submit no longer owns the saved question"
+            "Failed Submit no longer owns the saved question"
         );
         let current = bound_page(
             &self.reader,
@@ -592,7 +626,7 @@ impl SharedStockReader {
         )?;
         ensure!(
             current.binding_revision() == armed.binding_revision,
-            "Shared page changed after cancellation"
+            "Shared page changed after request failure"
         );
         page::arm_unconfirmed(
             self,
@@ -601,8 +635,7 @@ impl SharedStockReader {
             armed.page,
             revision,
             true,
-        )?;
-        Ok(())
+        )
     }
 
     fn keep_next_draft(
@@ -1321,12 +1354,20 @@ impl SharedStockReader {
             crate::conversation_layout::CONVERSATION_TITLE,
             crate::workflow::resident_output::format_question(question),
         );
-        let selected = reply.selection.clone();
+        let notice = self.check_notice(&reply.selection, revision, message)?;
+        let next = if expected == AttemptReason::ProviderFailure {
+            // Feed the protected draft into the fixture's next explicit Submit.
+            self.check_held_draft(revision, |armed, live, scene, interrupted| {
+                self.keep_failed_draft(armed, (&reply, revision), live, scene, interrupted)
+            })?
+        } else {
+            notice
+        };
         let deferred = self
             .failed_return(digest(&staged_question_scene(&heading)), reply, revision)?
             .context("Shared typed error was not eligible for return")?;
         deferred.check_tail(&heading, message)?;
-        self.check_notice(&selected, revision, message)
+        Ok(next)
     }
 
     #[cfg(test)]
@@ -1353,7 +1394,24 @@ impl SharedStockReader {
             (format_answer_after_question(message), true),
         );
         self.check_notice(&selected, generated.turn.revision_id, message)?;
+        self.check_held_draft(
+            generated.turn.revision_id,
+            |armed, live, scene, interrupted| {
+                self.keep_next_draft(armed, &selected, &generated, live, scene, interrupted)
+            },
+        )
+    }
 
+    #[cfg(test)]
+    fn check_held_draft(
+        &self,
+        revision: Uuid,
+        keep: impl Fn(StockTypedBaseline, &SourceObservation, &[u8], bool) -> Result<EditorReply>,
+    ) -> Result<(
+        SourceObservation,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+        String,
+    )> {
         // If the next draft got there first, the page ends at the question.
         // Continue from that boundary instead of the notice in the case above.
         use super::super::super::tests::staged_question_scene;
@@ -1370,18 +1428,19 @@ impl SharedStockReader {
             self.submitted.root().revision_id,
             native_text::read(&original)?,
         )?;
-        assert!(!armed.protects_next_draft(&saved, &original, false)?);
+        assert!(keep(armed.clone(), &saved, &original, false).is_err());
         assert!(armed.protects_next_draft(&saved, &original, true)?);
         let changed = staged_question_scene(&format!("{title}\nAnother one?\nEdited."));
         saved.content_revision = Some(digest(&changed));
-        assert!(armed.protects_next_draft(&saved, &changed, true).is_err());
+        assert!(keep(armed.clone(), &saved, &changed, true).is_err());
         let scene = staged_question_scene(&format!("{title}\nAnother one?\n{history}"));
         saved.content_revision = Some(digest(&scene));
-        let held = self.keep_next_draft(armed, &selected, &generated, &saved, &scene, false)?;
+        let held = keep(armed, &saved, &scene, false)?;
         assert_eq!(held.delivery?, TypedReplyDelivery::AwaitingPage);
         let next = held.next.context("Next draft lost its input")?;
         assert_eq!(next.history_boundary()?.1, history);
-        self.check_reopened_input(next, generated.turn.revision_id, &history)
+        assert_eq!(next.saved_notice_revision(), Some(revision));
+        self.check_reopened_input(next, revision, &history)
     }
 
     #[cfg(test)]

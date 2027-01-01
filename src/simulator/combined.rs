@@ -3443,6 +3443,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         UnknownWrite,
         SamePageSubmit,
         UnsentDraft,
+        FailedWithDraft,
         SubmitDuringCommit,
         SubmitBeforeSend,
         RejectedByEditor,
@@ -3459,6 +3460,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         departed: bool,
         event_ready: Rc<Cell<bool>>,
         next: Option<SubmittedUser>,
+        waiting_root: Option<Uuid>,
         progress_finished: usize,
         missed: Option<(Uuid, Uuid, Uuid)>,
     }
@@ -3544,7 +3546,10 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                 let content = &self.original.state.content;
                 assert_eq!(content.exchanges[0].turns.len(), 1);
                 assert_eq!(content.exchanges[0].turns[0].text, "24 / 6");
-                if self.departure == Departure::UnsentDraft {
+                if matches!(
+                    self.departure,
+                    Departure::UnsentDraft | Departure::FailedWithDraft
+                ) {
                     self.original.state.content.composer = "double that".into();
                     self.original.state.seal = crate::storage::digest(b"unsent draft");
                     return self.observe_source();
@@ -3576,6 +3581,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             binding: &HistoricalPageAssociation,
             root: Uuid,
         ) -> Result<()> {
+            self.waiting_root = Some(root);
             if self.departure == Departure::SubmitDuringCommit && self.progress_finished == 0 {
                 assert_ne!(root, binding.root_revision());
                 let current =
@@ -3592,7 +3598,11 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         }
 
         fn observe_answer_target(&mut self) -> Result<Option<SourceObservation>> {
-            if self.departure == Departure::UnsentDraft && self.progress_finished == 1 {
+            if matches!(
+                self.departure,
+                Departure::UnsentDraft | Departure::FailedWithDraft
+            ) && self.progress_finished == 1
+            {
                 assert_eq!(self.original.state.content.composer, "double that");
                 return Ok(None);
             }
@@ -3659,6 +3669,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                         self.departure,
                         Departure::SamePageSubmit
                             | Departure::UnsentDraft
+                            | Departure::FailedWithDraft
                             | Departure::SubmitDuringCommit
                             | Departure::SubmitBeforeSend
                     );
@@ -3675,6 +3686,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         Departure::UnknownWrite,
         Departure::SamePageSubmit,
         Departure::UnsentDraft,
+        Departure::FailedWithDraft,
         Departure::SubmitDuringCommit,
         Departure::SubmitBeforeSend,
         Departure::RejectedByEditor,
@@ -3686,7 +3698,9 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             departure,
             Departure::SubmitDuringCommit | Departure::SubmitBeforeSend | Departure::UnsentDraft
         );
-        let same_page_submit = departure == Departure::SamePageSubmit || generated;
+        let failed_with_draft = departure == Departure::FailedWithDraft;
+        let same_page_submit =
+            departure == Departure::SamePageSubmit || generated || failed_with_draft;
         let (conversation, owner, ..) = seed(&ledger, usize::from(!same_page_submit))?;
         let history = project(&ledger, conversation, &owner, "draft still open")?.exchanges;
         let original = PageState {
@@ -3724,6 +3738,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             departed: false,
             event_ready: Rc::new(Cell::new(false)),
             next: None,
+            waiting_root: None,
             progress_finished: 0,
             missed: None,
         };
@@ -3740,7 +3755,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         let failed_away = departure == Departure::ProviderFailedAway;
         let answer = "Try the next page.";
         let mut model = Model {
-            replies: if failed_away {
+            replies: if failed_away || failed_with_draft {
                 VecDeque::new()
             } else if generated {
                 ["4".into(), "8".into()].into()
@@ -3751,7 +3766,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             },
             after_execute: if matches!(
                 departure,
-                Departure::SamePageSubmit | Departure::UnsentDraft
+                Departure::SamePageSubmit | Departure::UnsentDraft | Departure::FailedWithDraft
             ) || failed_away
             {
                 let ready = page.event_ready.clone();
@@ -3770,14 +3785,24 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         let result =
             dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
         if same_page_submit {
-            if departure == Departure::UnsentDraft {
-                assert_eq!(result?, TypedReplyDelivery::AwaitingPage);
+            if departure == Departure::UnsentDraft || failed_with_draft {
+                if failed_with_draft {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "Reader provider failure saved"
+                    );
+                    assert!(page.missed.is_none());
+                    model.replies.push_back("8".into());
+                } else {
+                    assert_eq!(result?, TypedReplyDelivery::AwaitingPage);
+                }
                 assert!(page.next.is_none() && page.original_save.is_none());
                 assert_eq!(model.seen.len(), 1);
                 // Only the next explicit Submit consumes the preserved text.
                 let draft = std::mem::take(&mut page.original.state.content.composer);
                 assert_eq!(draft, "double that");
                 let request = scope(&ledger, conversation, &page.observe_source()?)?;
+                assert_eq!(page.waiting_root, request.root.0.first().copied());
                 page.next = Some(submit_typed_question(&ledger, &request, &draft)?);
             } else {
                 assert!(result.is_err());
@@ -3801,7 +3826,11 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             assert_eq!(model.seen.len(), 2);
             let payload: Value = serde_json::from_str(&model.seen[1].0[1])?;
             assert_eq!(payload["request"], "double that");
-            assert_eq!(payload["history"][0]["text"], "24 / 6");
+            if failed_with_draft {
+                assert_eq!(payload["history"], json!([]));
+            } else {
+                assert_eq!(payload["history"][0]["text"], "24 / 6");
+            }
             if generated {
                 assert_eq!(payload["history"][1]["role"], "assistant");
                 assert_eq!(payload["history"][1]["text"], "4");
@@ -3830,6 +3859,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             assert_eq!(new.turns[1].text, "8");
             assert_eq!(old.id, exchange);
             assert_eq!(old.turns.len(), 1);
+            assert_eq!(old.turns[0].text, question);
             assert_eq!(content.unrelated, "original ink");
             assert!(content.status.is_empty());
             continue;

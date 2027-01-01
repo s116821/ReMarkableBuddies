@@ -604,6 +604,25 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
             .is_none());
 
         let draft = "  double that again — please\n\n";
+        // A failed reply can leave only the verified question below the
+        // draft. Return must still target that input, never edited history.
+        let waiting = StockTypedBaseline {
+            observation: super::SourceObservation {
+                content_revision: Some(digest(&original)),
+                ..baseline.observation.clone()
+            },
+            page: previous.clone(),
+            ..baseline.clone()
+        };
+        let typed = scene(&format!("{title}\n{draft}\n{staged}{history}"));
+        let mut live = waiting.observation.clone();
+        live.content_revision = Some(digest(&typed));
+        assert!(waiting.protects_next_draft(&live, &typed, false)?);
+        crate::workflow::resident_source::editor::check_failed_reply_subscription(&waiting)?;
+        let changed = scene(&format!("{title}\n{draft}\n{staged}Edited."));
+        live.content_revision = Some(digest(&changed));
+        assert!(waiting.protects_next_draft(&live, &changed, true).is_err());
+
         let prior = baseline.page.text();
         let (_, old_history) = prior.split_once("\n\n").unwrap();
         let edited = scene(&format!("{title}\n{draft}\n{old_history}"));

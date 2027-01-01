@@ -222,11 +222,16 @@ impl Dispatch<'_> {
             &scope,
             &mut || page.observe_answer_progress(ledger, &binding),
         );
-        let generated_root = match &received {
+        // Both a generated answer and a saved failure advance the root while
+        // the input line still belongs to the verified question.
+        let reply_root = match &received {
             Ok(super::ReceivedReply::Reader(output)) => output.root.0.first().copied(),
+            Err(error) => error
+                .downcast_ref::<SavedReaderFeedback>()
+                .map(|saved| saved.root),
             _ => None,
         };
-        let queued = generated_root.map_or(Ok(()), |root| {
+        let queued = reply_root.map_or(Ok(()), |root| {
             page.check_queued_submit(ledger, &binding, root)
         });
         page.finish_answer_progress();
@@ -294,8 +299,11 @@ impl Dispatch<'_> {
                 }
                 let display = (|| {
                     scope.validate_source()?;
-                    let current =
-                        scope.submitted_foreground(composer_bound, page.observe_source())?;
+                    let Some(target) = page.observe_answer_target().transpose() else {
+                        // Leave the next draft and its question alone. No deferred write.
+                        return Ok(());
+                    };
+                    let current = scope.submitted_foreground(composer_bound, target)?;
                     if current.as_ref().is_none_or(|now| {
                         (now.document, now.page) != (scope.source.document, scope.source.page)
                             && scope.confirms_foreground_change(composer_bound, now)

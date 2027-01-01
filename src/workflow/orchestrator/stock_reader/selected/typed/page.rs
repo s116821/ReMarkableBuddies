@@ -12,7 +12,7 @@ use crate::{
         SelectedWriterAcknowledgment,
     },
     storage::selection::SelectedEffectPin,
-    workflow::resident_source::SelectedFirstOutputTarget,
+    workflow::resident_source::{editor::EditorReply, SelectedFirstOutputTarget},
 };
 use remarkable_open_sdk::native_adapter::{Reply, RuntimeIdentity, TextInsertion};
 
@@ -416,7 +416,8 @@ impl<'a> Question<'a> {
         input: &mut RequestInput,
         (reply, revision): (FailureReply, Uuid),
         identity: &RuntimeIdentity,
-    ) -> Result<Option<StockTypedBaseline>> {
+        waiting: Option<StockTypedBaseline>,
+    ) -> Result<EditorReply> {
         let target = self.target;
         let mut interrupted = None;
         let message = reply.message;
@@ -433,10 +434,10 @@ impl<'a> Question<'a> {
             self.write_confirmed_tail(scope, workflow, input, tail, identity, &proof)
         });
         let Some(scene) = interrupted else {
-            return result;
+            return Ok(reply::displayed(result));
         };
         workflow.check_request_progress()?;
-        input.poll()?;
+        let interrupted = input.poll()? == crate::device::request_input::InputProgress::Canceled;
         let opened = target.opened;
         let left = match target.notebook.submitted_scene(
             opened.document(),
@@ -444,18 +445,34 @@ impl<'a> Question<'a> {
             &opened.session,
             &opened.visit,
         ) {
+            Ok(Some((current, bytes))) if current == *opened => {
+                if let Some(armed) = waiting {
+                    // submitted_scene checked the original editor and visit on
+                    // both sides of this read. Only the scene may have changed.
+                    let mut live = scope.submitted.visit().clone();
+                    live.content_revision = Some(digest(&bytes));
+                    return scope.keep_failed_draft(
+                        armed,
+                        (&reply, revision),
+                        &live,
+                        &bytes,
+                        interrupted,
+                    );
+                }
+                false
+            }
             Ok(current) => current.is_none(),
             Err(err) => err
                 .downcast_ref::<crate::device::native_page::NoOpenDocument>()
                 .is_some_and(|closed| closed.session == opened.session),
         };
         if !left {
-            return result;
+            return Ok(reply::displayed(result));
         }
         if let Some(notice) = scope.failed_return(scene, reply, revision)? {
             workflow.defer_shared_answer(notice);
         }
-        Ok(None)
+        Ok(reply::displayed(Ok(None)))
     }
 
     pub(super) fn finish_notice(
@@ -623,7 +640,8 @@ fn arm_notice(
         current.binding_revision() == scope.binding.binding_revision(),
         "Conversation binding changed during notice"
     );
-    let cache = message == crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+    let cache = revision == scope.user_revision()
+        || message == crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
         || message == crate::conversation_feedback::HISTORY_LIMIT
         || [AttemptReason::ProviderFailure, AttemptReason::RequestFailed]
             .iter()
