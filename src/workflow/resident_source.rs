@@ -8175,6 +8175,21 @@ pub(crate) mod tests {
         assert!(images[1..]
             .iter()
             .all(|image| image.get("reader_target").is_none()));
+        // A new conversation note can use the same inferred subject without
+        // sending Writer any of the four images or rewriting the question.
+        let mut note = serde_json::json!({});
+        crate::writer::add_conversation_subject(&mut note, &context);
+        let expected = retained_subject.map(|subject| {
+            serde_json::json!({
+                "source": capture.id, "turn": question.id, "subject": subject
+            })
+        });
+        assert_eq!(note.get("inferred_overview"), expected.as_ref());
+        let mut excluded = context;
+        excluded.turns.clear();
+        let mut note = serde_json::json!({});
+        crate::writer::add_conversation_subject(&mut note, &excluded);
+        assert!(note.get("inferred_overview").is_none());
         drop(ledger);
         std::fs::remove_dir_all(base).unwrap();
     }

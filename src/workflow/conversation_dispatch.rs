@@ -633,6 +633,14 @@ impl<'a> Dispatch<'a> {
                 .and_then(inherited_mark);
             #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
             let mark: Option<crate::conversation::target::RecordRef> = None;
+            if matches!(answer, FollowupAnswer::ConversationDraft) {
+                // Keep only the overview already verified for this submission.
+                // An explicit target supersedes the inferred overview subject.
+                context.resident_captures = bound_page
+                    .filter(|page| page.targets.is_empty())
+                    .map(|page| page.resident_captures)
+                    .unwrap_or_default();
+            }
             Ok((answer, context, preference, mark))
         })();
         let (answer, history, preference, mark) = match answer {
