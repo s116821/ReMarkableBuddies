@@ -2104,6 +2104,7 @@ impl ResidentSourceOwner {
 #[cfg(all(test, feature = "installed-resident-output"))]
 thread_local! {
     static REUSED_OPENING_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_RENDER_INSPECTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 enum InsertionFence {
@@ -3322,6 +3323,8 @@ impl ResidentSourceOwner {
         retained_root: Option<crate::storage::Uuid>,
     ) -> Result<Box<crate::conversation::HistoricalPageAssociation>> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
+        #[cfg(all(test, feature = "installed-resident-output"))]
+        FULL_RENDER_INSPECTIONS.with(|count| count.set(count.get() + 1));
         let receipt = binding.receipt();
         match ledger.inspect_page_association(
             receipt.conversation,
@@ -4810,7 +4813,19 @@ impl ResidentSourceOwner {
                     }),
                 "opened Buddy page belongs to another request"
             );
-            verified_binding = Some(self.check_opened_binding(ledger, &binding, retained_root)?);
+            // Setup uses only the opened receipt for formatting. Verify the
+            // full history once, after prefix readback and before input.
+            let binding = verified_binding.insert(if showing_title || showing_question || append {
+                #[cfg(feature = "installed-resident-output")]
+                ledger
+                    .check_render_setup(&binding, retained_root)
+                    .inspect_err(|_| {
+                        self.foreground_interrupted = true;
+                    })?;
+                Box::new(binding)
+            } else {
+                self.check_opened_binding(ledger, &binding, retained_root)?
+            });
             #[cfg(feature = "installed-resident-output")]
             if matches!(text, ResidentOutputText::ReaderQuestion { .. })
                 && binding.receipt().source.evidence_procedure

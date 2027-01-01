@@ -457,14 +457,13 @@ impl Ledger {
             .is_empty())
     }
 
-    /// Retire the unwritten baseline before first input or when a scene is
-    /// already present. The active conversation root revision stays unchanged.
-    pub(crate) fn close_unwritten_scene(&self, binding: &HistoricalPageAssociation) -> Result<()> {
+    /// Read just the two current owners in one snapshot. This does not
+    /// validate earlier exchanges or authorize page input.
+    fn capture_opened_binding(
+        &self,
+        binding: &HistoricalPageAssociation,
+    ) -> Result<(Captured, Uuid)> {
         let receipt = binding.receipt();
-        ensure!(
-            receipt.acquisition.is_inserted(),
-            "first output requires an inserted page"
-        );
         let id = Self::binding_id(receipt.observed_document, receipt.observed_page);
         let captured = self.store.capture_values(
             [id, receipt.conversation]
@@ -477,17 +476,45 @@ impl Ledger {
                 .iter()
                 .find(|(_, reference)| reference.record == id)
                 .map(|(envelope, _)| envelope)
-                .context("first scene binding or conversation absent")
+                .context("opened page binding or conversation absent")
         };
         let current_binding = current(id)?;
         let root = current(receipt.conversation)?;
         ensure!(
             current_binding.revision_id == binding.binding_revision()
                 && matches!(Self::decode(current_binding)?, Record::Binding(current)
-                    if current.receipt == *receipt)
-                && matches!(Self::decode(root)?, Record::Root(current) if current.binding == Some(id)),
-            "first scene binding changed"
+                    if current.id == id && current.conversation == receipt.conversation && current.receipt == *receipt)
+                && matches!(Self::decode(root)?, Record::Root(current)
+                    if current.id == receipt.conversation && current.binding == Some(id)),
+            "opened page binding changed"
         );
+        let revision = root.revision_id;
+        Ok((captured, revision))
+    }
+
+    pub(crate) fn check_render_setup(
+        &self,
+        binding: &HistoricalPageAssociation,
+        retained_root: Option<Uuid>,
+    ) -> Result<()> {
+        let (_, current) = self.capture_opened_binding(binding)?;
+        ensure!(
+            retained_root.is_none_or(|expected| expected == current),
+            "opened conversation changed after saving the reply"
+        );
+        Ok(())
+    }
+
+    /// Retire the unwritten baseline before first input or when a scene is
+    /// already present. The active conversation root revision stays unchanged.
+    pub(crate) fn close_unwritten_scene(&self, binding: &HistoricalPageAssociation) -> Result<()> {
+        let receipt = binding.receipt();
+        ensure!(
+            receipt.acquisition.is_inserted(),
+            "first output requires an inserted page"
+        );
+        let (captured, root_revision) = self.capture_opened_binding(binding)?;
+        let id = Self::binding_id(receipt.observed_document, receipt.observed_page);
         let operation = Self::first_scene_operation(binding);
         let claim = self.envelope(
             Namespace::Conversation,
@@ -503,7 +530,7 @@ impl Ledger {
                     operation,
                     conversation: receipt.conversation,
                     records: vec![],
-                    applied_root_revision: root.revision_id,
+                    applied_root_revision: root_revision,
                     binding: Some(id),
                 },
                 admitted_intent: None,
