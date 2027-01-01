@@ -345,6 +345,18 @@ fn marked_question_receipt_retains_exact_original_projection_and_refuses_replay(
         assert_eq!(presented.id, user.id);
         assert_eq!(presented.revision, interpreted.revision_id);
         assert_eq!(presented.text, "G? unc. here");
+        // A new ledger decodes the saved image once across page recognition
+        // and history reads. It must still notice missing or unreadable bytes.
+        let reopened = Ledger::new(ledger.store().clone());
+        marked_question::OVERVIEW_DECODES.set(0);
+        let reopened_page = exchange_history::project(&reopened, conversation, &owner, "")?;
+        assert_eq!(reopened_page.exchanges, projection.exchanges);
+        assert_eq!(reopened.inspect(conversation, false)?, records);
+        assert_eq!(marked_question::OVERVIEW_DECODES.get(), 1);
+        reopened.store().set_fault(StorageFault::ReadObject)?;
+        assert!(reopened.inspect(conversation, false).is_err());
+        assert_eq!(reopened.inspect(conversation, false)?, records);
+        assert_eq!(marked_question::OVERVIEW_DECODES.get(), 1);
         assert!(records
             .iter()
             .all(|record| !matches!(record, Record::Turn(turn) if turn.role == Role::Assistant)));

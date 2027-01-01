@@ -685,6 +685,11 @@ fn capture_overview(capture: &Record, user: &Turn) -> Result<(SourceObservation,
     Ok((source, overview))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OVERVIEW_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn checked_overview(ledger: &Ledger, overview: &Media) -> Result<()> {
     ensure!(
         (1..=MAX_METADATA as u64).contains(&overview.bytes),
@@ -694,7 +699,27 @@ fn checked_overview(ledger: &Ledger, overview: &Media) -> Result<()> {
         sha256: overview.sha256.clone(),
         bytes: overview.bytes,
     })?;
-    Ledger::validate_image_bytes(overview, &bytes, 768, 1024)
+    // Store checks the length and digest on every read. Only the pixel
+    // check for this exact media type and fixed overview size is reusable.
+    // Keep descriptors only. A busy cache simply takes the normal path.
+    if ledger
+        .decoded_overviews
+        .try_lock()
+        .is_ok_and(|seen| seen.contains(overview))
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    OVERVIEW_DECODES.set(OVERVIEW_DECODES.get() + 1);
+    Ledger::validate_image_bytes(overview, &bytes, 768, 1024)?;
+    if let Ok(mut seen) = ledger.decoded_overviews.try_lock() {
+        const MAX_OVERVIEWS: usize = 64;
+        if seen.len() == MAX_OVERVIEWS {
+            seen.pop_front();
+        }
+        seen.push_back(overview.clone());
+    }
+    Ok(())
 }
 
 impl Ledger {
