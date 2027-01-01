@@ -268,11 +268,17 @@ fn declines_web(request: &str) -> bool {
             }
         }
     }
+    // "No, I meant ..." corrects the previous turn. Skip only that opening
+    // "no" so restrictions in the correction itself still apply.
+    let words = match words.as_slice() {
+        ["no", "i", "mean" | "meant", ..] => &words[1..],
+        rest => rest,
+    };
     // A conservative veto for common explicit instructions. A permitted
     // request still leaves the decision to the model, including free-form
     // directions in the current message.
     words.iter().enumerate().any(|(i, word)| match *word {
-        "only" => local_source_only(&words, i),
+        "only" => local_source_only(words, i),
         "web" | "internet" => words.get(i + 1) == Some(&"off"),
         "no" | "not" | "dont" | "without" | "never" | "avoid" | "skip" | "disable" | "off"
         | "refrain" => {
@@ -1299,6 +1305,12 @@ mod guarded_tests {
                 r#"{"kind":"reader-web"}"#,
                 &[false, true],
             ),
+            (
+                "No, I meant today's price. Look it up.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            ("No, I mean double the first answer.", "8", &[false]),
         ] {
             let mut calls = Vec::new();
             let result = send_followup(
@@ -1338,6 +1350,10 @@ mod guarded_tests {
             "If you’re not sure, don’t look it up.",
             "Don't guess, check online. No web search.",
             "Do not, under any circumstances, search the web.",
+            "No, I meant today's price. Don't look it up.",
+            "No, I mean no web search.",
+            "No, I meant use this page only.",
+            "No, under no circumstances should you search the web.",
             "I'm not sure about using the internet.",
             "Use only the supplied material",
             "Answer using this page only",
