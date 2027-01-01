@@ -654,6 +654,8 @@ impl SubmissionModel {
                 0 => {
                     assert_eq!(self.images.len(), 1);
                     assert!(self.text[0].contains("writer-export-circled"));
+                    assert!(self.text[0].contains("highlight needs no surrounding circle"));
+                    assert!(self.text[0].contains("Ignore printed shading"));
                     assert!(self.text[0].contains("before it is saved"));
                     *self.source.borrow_mut() = Some(self.images[0].clone());
                     let target = serde_json::json!({
