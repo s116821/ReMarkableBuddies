@@ -14,8 +14,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::time::{Duration, Instant};
-#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-mod reviewed_note;
+pub(super) mod reviewed_note;
 
 /// Whether the original conversation page confirmed an answer write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +209,17 @@ impl Dispatch<'_> {
             );
         }
 
+        let prior_page = shown.as_ref();
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let cleared = if composer_bound && prior_page.is_none() {
+            page.cleared_page()
+                .filter(|state| state.matches_source(&scope.source))
+                .cloned()
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let prior_page = prior_page.or(cleared.as_ref());
         let received = self.receive_reader(
             ledger,
             engine,
@@ -217,6 +227,7 @@ impl Dispatch<'_> {
                 submission: Box::new(submitted),
                 preference: Some(preference),
                 route_composer: composer_bound,
+                prior_page,
             },
             None,
             &scope,

@@ -714,15 +714,12 @@ fn export_to_destination(
     let limit_refused = report.export.is_some_and(|export| {
         export.status == ExportStatus::Refused && export.failure == Some(Failure::RateLimited)
     });
+    use crate::conversation_layout::writer_draft;
     let result = match report.status {
-        Status::Exported | Status::HistoricalExport => "Saved to your configured note destination.",
-        Status::ReconcileRequired => {
-            "The destination may have received the note. Check the destination before retrying."
-        }
-        Status::Refused if limit_refused => {
-            "Your note destination reached a limit. Try exporting again later."
-        }
-        _ => "Draft saved. Export could not be verified.",
+        Status::Exported | Status::HistoricalExport => writer_draft::EXPORTED,
+        Status::ReconcileRequired => writer_draft::EXPORT_UNCERTAIN,
+        Status::Refused if limit_refused => writer_draft::EXPORT_LIMITED,
+        _ => writer_draft::EXPORT_UNVERIFIED,
     };
     Ok((visible, result))
 }

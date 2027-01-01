@@ -7220,7 +7220,7 @@ fn check_ordinary_submissions(
                     };
                     let prior_turns = |before| {
                         ledger.reader_prior_context(
-                            conversation,
+                            ledger.inspect(conversation, false)?,
                             None,
                             before,
                             Some(&page),
@@ -8085,7 +8085,7 @@ fn check_reopened_replacement(
         anyhow::bail!("replacement conversation lost its binding");
     };
     let history = ledger.reader_prior_context(
-        conversation,
+        ledger.inspect(conversation, false)?,
         None,
         None,
         Some(&binding),
