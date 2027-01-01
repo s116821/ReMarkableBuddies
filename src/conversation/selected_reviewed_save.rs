@@ -1393,9 +1393,6 @@ fn commit<const SAVE: bool>(
                         if writer_source.is_none() && saved_writer.is_none() {
                             let selection_notice = handwritten_notice
                                 .is_some_and(|(_, notice, _)| notice.id == last.id);
-                            let composer = last.role == Role::User
-                                && last.id == crate::writer::stage(last.exchange, "composer-user")
-                                && last.outcome == Outcome::Interpreted;
                             let typed_writer = last.mode == Mode::Writer
                                 && p.head(
                                     Namespace::Conversation,
@@ -1409,8 +1406,7 @@ fn commit<const SAVE: bool>(
                                 p.current_reference(Namespace::Conversation, last.id)?
                                     .revision_id
                                     == revision
-                                    && (composer
-                                        || typed_reader_notice(last, previous)
+                                    && (typed_notice(last, previous)
                                         || failed
                                         || saved_source.is_some()),
                                 "Notice does not match its original turn"
@@ -1906,7 +1902,13 @@ pub(super) fn writer_failure_notice(
     .then_some(FollowupSource::NotebookNotice)
 }
 
-pub(super) fn typed_reader_notice(turn: &Turn, previous: Option<&Turn>) -> bool {
+// A clarification leaves the submitted message last. Both live input and
+// reopening require its exact local revision, never an older draft's.
+pub(super) fn typed_notice(turn: &Turn, previous: Option<&Turn>) -> bool {
+    if turn.role == Role::User {
+        return turn.id == crate::writer::stage(turn.exchange, "composer-user")
+            && turn.outcome == Outcome::Interpreted;
+    }
     turn.mode == Mode::Reader
         && turn.completion.is_none()
         && crate::conversation_feedback::is_opened_reply(turn)

@@ -226,7 +226,7 @@ impl SelectedAdmission {
                         return Ok(None);
                     };
                     let previous = turns.next();
-                    let typed = super::selected_reviewed_save::typed_reader_notice(last, previous);
+                    let typed = super::selected_reviewed_save::typed_notice(last, previous);
                     last.sequence.checked_add(1) == Some(root.next_sequence)
                         && (super::selected_reviewed_save::writer_failure_notice(
                             &projection,

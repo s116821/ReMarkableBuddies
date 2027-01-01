@@ -345,14 +345,17 @@ impl SharedStockReader {
         token: &SelectionToken,
         request: &SelectedReaderRequest,
         model: &mut impl LLMEngine,
-    ) -> Result<()> {
+    ) -> Result<(
+        SourceObservation,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+        String,
+    )> {
         let route = self.route(token, request, model, true, &mut || Ok(()), &mut || Ok(()))?;
         let Route::Notice(message) = route else {
             anyhow::bail!("Disabled Reader request did not produce a notice");
         };
         assert_eq!(message, "Reader is turned off.");
-        self.check_saved_notice(token, self.user_revision(), message, &mut String::new())?;
-        Ok(())
+        self.check_notice(token, self.user_revision(), message)
     }
 
     fn check_saved_notice(

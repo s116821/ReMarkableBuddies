@@ -385,6 +385,7 @@ pub(super) fn exercise(
     let revision = display
         .and_then(WriterDisplay::draft)
         .context("short draft should be visible")?;
+    let command = "save that note";
     if marked {
         let (policy, token) = open()?;
         let binding = bound(&token)?;
@@ -408,7 +409,8 @@ pub(super) fn exercise(
         )?;
         let (scope, prepared, claimed) =
             SharedStockReader::claimed_editor_question(reader, policy, binding, submitted, &proof)?;
-        scope.check_disabled_reader_notice(&claimed, &prepared, &mut model)?;
+        let (visit, notice, draft) =
+            scope.check_disabled_reader_notice(&claimed, &prepared, &mut model)?;
         assert_eq!(model.calls, 6);
         let current = reader
             .writer_store()
@@ -431,13 +433,40 @@ pub(super) fn exercise(
             turns.next().is_none(),
             "disabled Reader published an answer"
         );
+        // Reopening the notice restores input, not permission to save
+        // the older note. A fresh Submit consumes this exact boundary.
+        assert!(notice.draft().is_none());
+        let (policy, token) = open()?;
+        let binding = bound(&token)?;
+        assert!(submit_native_save(
+            reader,
+            &policy,
+            &binding,
+            &visit,
+            user(command),
+            command,
+            revision,
+        )
+        .is_err());
+        let next = submit_native_after_writer(
+            reader,
+            &policy,
+            &binding,
+            &visit,
+            user(&draft),
+            &draft,
+            notice,
+        )?;
+        assert_eq!(next.user().text.as_deref(), Some(draft.as_str()));
+        assert!(reader
+            .reopened_native_display(&visit, &receipt.observed_order, Some(notice))?
+            .is_none());
         return Ok(());
     }
     assert_eq!(model.calls, 4);
 
     let (policy, token) = open()?;
     let binding = bound(&token)?;
-    let command = "save that note";
     // Only a verified draft can authorize Save. A generated turn is never a failure notice.
     assert!(submit_native_after_writer(
         reader,
