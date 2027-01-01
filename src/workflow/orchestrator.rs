@@ -1745,7 +1745,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                                 .as_deref()
                                 .map(super::resident_output::ResidentOutputText::Plain)
                                 .unwrap_or(text);
-                            let rendered = owner.render_selected_first_output(
+                            owner.render_selected_first_output(
                                 health,
                                 &mut page,
                                 output,
@@ -1767,13 +1767,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                                     _pin = Some(effect);
                                     Ok(Some(save))
                                 },
-                            );
-                            if rendered.is_ok() && started && notice.is_none() {
-                                if let Some(region) = selected.saved_question_region() {
-                                    owner.attach_question_region(region, deadline);
-                                }
-                            }
-                            rendered
+                            )
                         };
                         // The user's draft may first appear during the final
                         // save check, before any answer write has begun.
@@ -2484,13 +2478,16 @@ impl<M: LLMEngine> Orchestrator<M> {
             let workflow = std::cell::RefCell::new(workflow);
             let started = |_deadline: std::time::Instant| {
                 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-                if let Some(page) = progress_page {
-                    answering.set(true);
+                if let Some(page) = progress_page.filter(|_| !answering.replace(true)) {
                     let workflow = &mut **workflow.borrow_mut();
                     if let (Some(owner), Some(health)) =
                         (&mut workflow.resident_source, &mut workflow.service_health)
                     {
-                        owner.offer_reader_progress(health, page, _deadline);
+                        let region = attempt
+                            .selected_first_answer()
+                            .ok()
+                            .and_then(|selected| selected.saved_question_region());
+                        owner.offer_reader_progress(health, page, _deadline, region);
                     }
                 }
             };

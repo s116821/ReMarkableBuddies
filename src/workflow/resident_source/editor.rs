@@ -221,6 +221,10 @@ impl DraftInput {
         self.corner.is_some()
     }
 
+    pub(super) fn composer_busy(&self) -> bool {
+        self.subscription.is_some() || self.offer.is_some() || self.baseline.is_some()
+    }
+
     pub(super) fn recheck_visit(&mut self) {
         self.visit_pending |= self.enabled();
     }
@@ -567,16 +571,14 @@ impl ResidentSourceOwner {
         self.editor.selected = None;
     }
 
-    pub(super) fn prioritize_saved_composer(&mut self) -> bool {
+    pub(super) fn confirm_saved_composer(&mut self) {
         if let Some(listener @ Subscription::WaitingForSave(_)) = self.editor.subscription.as_mut()
         {
-            if listener.confirm(self.editor.baseline.as_ref()) {
-                return true;
+            if !listener.confirm(self.editor.baseline.as_ref()) {
+                // Retire the stale offer but keep the new baseline for a normal wait.
+                self.retire_subscription();
             }
-            // Retire the stale offer but keep the new baseline for a normal wait.
-            self.retire_subscription();
         }
-        self.editor.enabled() && self.editor.baseline.is_some()
     }
 
     fn finish_typed_listener(&mut self, next: Option<&StockTypedBaseline>) {
