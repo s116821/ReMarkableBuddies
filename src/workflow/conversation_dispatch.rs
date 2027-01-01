@@ -633,6 +633,11 @@ impl<'a> Dispatch<'a> {
                 .and_then(inherited_mark);
             #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
             let mark: Option<crate::conversation::target::RecordRef> = None;
+            if matches!(answer, FollowupAnswer::ConversationDraft) {
+                context.resident_captures = bound_page
+                    .map(writer::conversation_overview)
+                    .unwrap_or_default();
+            }
             Ok((answer, context, preference, mark))
         })();
         let (answer, history, preference, mark) = match answer {
