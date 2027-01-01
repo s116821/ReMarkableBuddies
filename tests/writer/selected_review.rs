@@ -153,7 +153,12 @@ fn selected_writer_refines_imported_noncanonical_source_and_replays_after_reopen
 
 #[test]
 fn selected_writer_bounds_all_sent_history_variants_without_truncation() {
-    for excessive_turns in [true, false] {
+    enum Case {
+        Mixed,
+        TooMany,
+        TooLong,
+    }
+    for case in [Case::Mixed, Case::TooMany, Case::TooLong] {
         let f = Fixture::new();
         let mut engine = Engine::default();
         let first = selected::run(
@@ -186,20 +191,24 @@ fn selected_writer_bounds_all_sent_history_variants_without_truncation() {
             .clone();
         let start = root.payload["record"]["next_sequence"].as_u64().unwrap();
         let ms = root.payload["record"]["updated_ms"].as_u64().unwrap();
-        let count = if excessive_turns { 65 } else { 1 };
+        let count = match case {
+            Case::Mixed => 65,
+            Case::TooMany => 65 - start,
+            Case::TooLong => 1,
+        };
         let mut edits = Vec::new();
         let mut preserved = Vec::new();
         for index in 0..count {
-            let outcome = match index % 3 {
-                0 => Outcome::Generated,
-                1 => Outcome::Failed,
-                _ => Outcome::Canceled,
+            let outcome = match (&case, index % 3) {
+                (Case::Mixed, 1) => Outcome::Failed,
+                (Case::Mixed, 2) => Outcome::Canceled,
+                _ => Outcome::Generated,
             };
             let text = if outcome == Outcome::Generated {
-                Some(if excessive_turns {
-                    "x".into()
-                } else {
+                Some(if matches!(case, Case::TooLong) {
                     "x".repeat(16 * 1024 + 1)
+                } else {
+                    "x".into()
                 })
             } else {
                 None
@@ -262,10 +271,36 @@ fn selected_writer_bounds_all_sent_history_variants_without_truncation() {
             None,
             &mut || false,
         );
-        assert_eq!(result.report.status, Status::Failed);
-        assert_eq!(result.report.failure, Some(writer::Failure::TooLarge));
-        assert!(result.report.draft.is_none());
-        assert_eq!(engine.calls.len(), 1);
+        if matches!(case, Case::Mixed) {
+            assert_eq!(result.report.status, Status::Generated);
+            assert_eq!(engine.calls.len(), 2);
+            let input: serde_json::Value =
+                serde_json::from_str(engine.calls[1].last().unwrap()).unwrap();
+            let expected = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .chain(
+                    preserved
+                        .iter()
+                        .filter(|turn| turn.outcome == Outcome::Generated),
+                );
+            let ids: Vec<_> = expected.map(|turn| json!(turn.id)).collect();
+            let sent: Vec<_> = input["history"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|turn| turn["id"].clone())
+                .collect();
+            assert_eq!(sent, ids);
+        } else {
+            assert_eq!(result.report.status, Status::Failed);
+            assert_eq!(result.report.failure, Some(writer::Failure::TooLarge));
+            assert!(result.report.draft.is_none());
+            assert_eq!(engine.calls.len(), 1);
+        }
         let (_, after) = f.current();
         let records = after.inspect(conversation).unwrap();
         for expected in preserved {
