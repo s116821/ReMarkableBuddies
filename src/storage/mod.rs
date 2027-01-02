@@ -1226,6 +1226,7 @@ impl Store {
     ) -> Result<(usize, Vec<Envelope>)> {
         let mut result = Vec::new();
         let mut metadata_bytes = 0usize;
+        let mut encoded = Vec::new();
         for heads in selected {
             ensure!(
                 result
@@ -1240,8 +1241,10 @@ impl Store {
                     .get(revision)
                     .context("head record unavailable")?
                     .0;
+                encoded.clear();
+                serde_json::to_writer(&mut encoded, record)?;
                 metadata_bytes = metadata_bytes
-                    .checked_add(serde_json::to_vec(record)?.len())
+                    .checked_add(encoded.len())
                     .context("inspection byte overflow")?;
                 ensure!(
                     metadata_bytes <= MAX_METADATA,
@@ -1285,6 +1288,7 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
         let mut result = Vec::new();
         let mut metadata_bytes = 0usize;
+        let mut encoded = Vec::new();
         for (record, _) in inner.index.records.values() {
             if !namespaces.contains(&record.namespace) || !matches(record) {
                 continue;
@@ -1293,8 +1297,10 @@ impl Store {
                 result.len() < limit,
                 "retained inspection exceeds explicit bound"
             );
+            encoded.clear();
+            serde_json::to_writer(&mut encoded, record)?;
             metadata_bytes = metadata_bytes
-                .checked_add(serde_json::to_vec(record)?.len())
+                .checked_add(encoded.len())
                 .context("retained inspection byte overflow")?;
             ensure!(
                 metadata_bytes <= MAX_METADATA,
@@ -1366,8 +1372,7 @@ impl Store {
         let mut record_namespaces = BTreeMap::new();
         let mut descriptors = BTreeMap::new();
         for envelope in &records {
-            envelope.validate()?;
-            let bytes = serde_json::to_vec(envelope)?;
+            let bytes = envelope.validated_bytes()?;
             let sha256 = digest(&bytes);
             record_namespaces.insert(sha256.clone(), envelope.namespace);
             refs.push(ObjectRef {

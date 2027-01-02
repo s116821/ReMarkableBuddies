@@ -77,6 +77,10 @@ pub struct Envelope {
 }
 impl Envelope {
     pub fn validate(&self) -> Result<()> {
+        self.validated_bytes().map(drop)
+    }
+
+    pub(super) fn validated_bytes(&self) -> Result<Vec<u8>> {
         ensure!(
             self.envelope_version == FORMAT,
             "unsupported envelope version"
@@ -158,17 +162,15 @@ impl Envelope {
             media.validate()?;
             ensure!(seen.insert(&media.sha256), "duplicate media descriptor");
         }
-        ensure!(
-            serde_json::to_vec(self)?.len() <= MAX_RECORD,
-            "record exceeds bound"
-        );
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() <= MAX_RECORD, "record exceeds bound");
         if self.kind == Kind::Tombstone {
             ensure!(
                 self.payload.is_null() && self.media_descriptors.is_empty(),
                 "tombstone must not carry content"
             );
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 
