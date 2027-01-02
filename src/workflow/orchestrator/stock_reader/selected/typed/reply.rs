@@ -1536,8 +1536,14 @@ impl SharedStockReader {
         let draft = "Another one?";
         let scene = staged_question_scene(&format!("{title}\n{draft}\n{history}"));
         let order = &self.binding.receipt().observed_order;
-        let mut live = armed.observation().clone();
-        live.visit = Uuid::new_v4().to_string();
+        // Reopening reads a fresh draft scene, even after a confirmed answer.
+        let mut live = SourceObservation {
+            visit: Uuid::new_v4().to_string(),
+            evidence_procedure: crate::conversation::selected_reviewed_save::INSTALLED_SAVED_DRAFT
+                .into(),
+            order_revision: None,
+            ..armed.observation().clone()
+        };
         let edited = staged_question_scene(&format!("{title}\n{draft}\n{history}Edited."));
         live.content_revision = Some(digest(&edited));
         assert!(StockTypedBaseline::reopen_shared(&self.reader, &live, order, &edited)?.is_none());
