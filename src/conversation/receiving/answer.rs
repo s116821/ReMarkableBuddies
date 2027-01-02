@@ -278,20 +278,21 @@ fn declines_web(request: &str) -> bool {
                 .split(|c: char| !c.is_alphanumeric())
                 .filter(|w| !w.is_empty()),
         );
-        if first_sentence.is_none() && clause.ends_with(['.', '!', '?']) {
+        let ends_sentence = clause.ends_with(['.', '!', '?']);
+        if first_sentence.is_none() && ends_sentence {
             first_sentence = Some(words.len());
         }
         let clause = &mut words[start..];
         if requests_offline(clause) {
             return true;
         }
-        // "If you don't know the price, look it up" negates knowing the
-        // price. Keep the veto if the uncertainty is about using the web.
-        let condition = clause.first() == Some(&"if") && !mentions_web(clause);
+        // Uncertainty about an answer can precede a search request in an
+        // if-clause or a separate sentence. Keep doubts about web use intact.
+        let uncertainty = (ends_sentence || clause.first() == Some(&"if")) && !mentions_web(clause);
         for i in 0..clause.len() {
             let scoped = match &clause[i..] {
                 ["not", "sure" | "certain", rest @ ..]
-                | ["not" | "dont" | "never", "know", rest @ ..] => rest.is_empty() || condition,
+                | ["not" | "dont" | "never", "know", rest @ ..] => rest.is_empty() || uncertainty,
                 ["not" | "dont" | "never", "guess"] => true,
                 _ => false,
             };
@@ -1379,6 +1380,12 @@ mod guarded_tests {
                 &[false, true],
             ),
             (
+                "I don't know the answer. Search online.",
+                r#"{"kind":"reader-web"}"#,
+                &[false, true],
+            ),
+            ("I'm not sure of the answer. Double 4.", "8", &[false]),
+            (
                 "Don't guess, check online.",
                 r#"{"kind":"reader-web"}"#,
                 &[false, true],
@@ -1469,6 +1476,8 @@ mod guarded_tests {
             "No, that's outdated. Use this page only.",
             "No, under no circumstances should you search the web.",
             "I'm not sure about using the internet.",
+            "I don't know the answer. Don't look it up.",
+            "I'm not sure about using the internet. Search my notes.",
             "If you're not sure about searching online, ask first.",
             "Use only the supplied material",
             "Answer using this page only",
