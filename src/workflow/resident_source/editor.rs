@@ -941,13 +941,15 @@ impl ResidentSourceOwner {
                 question.content_revision.is_some()
                     && question.content_revision == saved.content_revision
             });
+        let root = generated.root.revision_id;
+        let revision = generated.turn.revision_id;
         let armed = StockTypedBaseline::remember_shared_question(
             reader,
             saved,
             &page.binding,
             scene,
-            generated.root.revision_id,
-            generated.turn.revision_id,
+            root,
+            revision,
         )?;
         // Arming Return on an empty draft blocks the pending visit.
         // Keep the saved boundary so a later draft can still reopen.
