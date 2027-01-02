@@ -86,7 +86,7 @@ pub use pending::{
 pub(crate) use pending::{ReaderContext, ReaderPreparation};
 pub use reader_plan::{ReaderEraseRectangle, ReaderHandoff, ReaderPlan, SmartEraseInput};
 pub use selected::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 pub use settlement::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -277,7 +277,7 @@ impl Ledger {
             "unsupported conversation schema"
         );
         ensure!(envelope.kind == Kind::Value, "deleted conversation record");
-        let record: Record = serde_json::from_value(envelope.payload.clone())?;
+        let record = Record::deserialize(&envelope.payload)?;
         let target_record = matches!(
             &record,
             Record::SourceTarget(_)
