@@ -39,6 +39,12 @@ allocation, source relationships and the original three-record transaction.
 Inspection and settled-history cleanup apply the same domain checks. Unsupported,
 missing, contradictory or corrupt required metadata refuses interpretation.
 
+An installed Reader submission from the original source can freeze a prior reply
+whose page delivery is unconfirmed. When that adds a turn to the ordinary
+history, the evidence uses version 2 and pins the original page binding and any
+required output facts. Readers that support version 2 also read the unchanged
+version 1 records. Earlier readers cannot open version 2 evidence.
+
 Ordinary complete export/restore preserves these facts. Metadata-only imports keep
 logical records and report omitted images. Imported envelope actors need not equal
 the receiving Store's actor. References identify original committed bytes, even

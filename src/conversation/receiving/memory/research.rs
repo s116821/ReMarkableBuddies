@@ -13,6 +13,7 @@ use std::{collections::BTreeSet, fmt};
 #[serde(rename_all = "kebab-case")]
 pub enum ResearchPolicy {
     #[default]
+    Automatic,
     Required,
     Disabled,
 }
@@ -26,6 +27,8 @@ pub enum ResearchDirective {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
+    /// Tool availability only; no search or evidence was recorded.
+    Offered,
     Disabled,
     CompleteEmpty,
     Complete,
@@ -174,7 +177,7 @@ impl ResearchReport {
 #[derive(Serialize)]
 struct ResearchFrame<'a> {
     schema: u32,
-    scope: &'static str,
+    scope: &'a str,
     context: CombinedFrame<'a>,
     research: Option<&'a ResearchReport>,
 }
@@ -283,7 +286,9 @@ impl FrozenSourceMemoryContext {
         } else {
             None
         };
-        if disabled_reason.is_none() {
+        let requires_provider =
+            disabled_reason.is_none() && input.policy == ResearchPolicy::Required;
+        if requires_provider {
             ensure!(
                 input.options.now_ms > 0
                     && (1..=4).contains(&input.options.max_queries)
@@ -294,10 +299,10 @@ impl FrozenSourceMemoryContext {
         }
         let mut frame = ResearchFrame {
             schema: 1,
-            scope: "ordinary-historical",
+            scope: &self.source.frame.scope,
             context: CombinedFrame {
                 schema: 1,
-                scope: "ordinary-historical",
+                scope: &self.source.frame.scope,
                 request_context: &self.source.frame,
                 memory: Some(&self.memory),
             },
@@ -308,7 +313,11 @@ impl FrozenSourceMemoryContext {
         let mut report = ResearchReport {
             policy: input.policy,
             directive: input.directive,
-            status: Status::Disabled,
+            status: if disabled_reason.is_some() {
+                Status::Disabled
+            } else {
+                Status::Offered
+            },
             disabled_reason,
             identity: None,
             basis: None,
@@ -317,7 +326,7 @@ impl FrozenSourceMemoryContext {
             sources: vec![],
             authority: "provider-asserted-unverified",
         };
-        if disabled_reason.is_none() {
+        if requires_provider {
             let provider = input.provider.ok_or(ResearchRefusal::Unavailable)?;
             let request = ResearchRequest {
                 identity: ResearchIdentity {

@@ -120,15 +120,7 @@ fn edit(store: &Store, old: &Envelope, change: impl FnOnce(&mut Envelope)) {
 fn context(turns: Vec<Turn>) -> ContextView {
     ContextView {
         turns,
-        sources: vec![],
-        captures: vec![],
-        normalized_text: vec![],
-        archived_sources: vec![],
-        legacy_captures: vec![],
-        development_captures: vec![],
-        resident_captures: vec![],
-        missing_media: vec![],
-        selection: None,
+        ..Default::default()
     }
 }
 fn identity(conversation: Uuid) -> PresentationIdentity {

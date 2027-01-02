@@ -89,6 +89,8 @@ fn check_metadata(
     Ok(())
 }
 
+pub(super) const NAVIGATION_SETTLE_LIMIT: Duration = Duration::from_secs(5);
+
 pub(super) fn navigate(
     io: &mut impl NavigationIo,
     direction: NavigationDirection,
@@ -137,7 +139,7 @@ pub(super) fn navigate(
         io.check_request()?;
         io.end_guard();
         io.swipe(direction, source.before.orientation)?;
-        let deadline = io.now().saturating_add(Duration::from_secs(5));
+        let deadline = io.now().saturating_add(NAVIGATION_SETTLE_LIMIT);
         io.begin_guard()?;
         let source_image = DynamicImage::ImageLuma8(source.image.clone());
         let mut target_visit = None;

@@ -30,7 +30,30 @@ src/
     └── renderer.rs      # Content rendering (placeholder)
 ```
 
-## Current Workflow (v0.1)
+## Marked questions and erasure
+
+The ordinary installed Reader observes a handwritten `?` in the same
+recognition pass that reads the associated fragment. A bounded region in the
+captured overview, its exact User interpretation, and the observed source
+identity are saved together in a marked-question receipt. Independent
+transcription and web-intent agreement still govern answering. When no answer
+can be produced, guarded resident placement can submit the saved User text by
+itself to the Buddy page. Its result remains submitted and unverified until
+durable tablet readback is available.
+
+The mark grants permission for question-only erasure after capture, without a
+separate user confirmation. Printed punctuation leaves ink intact. The current
+installed SDK lacks a bounded ink mutation with matching viewport, footprint
+and readback, so the standard Reader leaves source ink intact. The simulator
+covers modeled erasure and bound presentation. Physical source-ink preservation,
+durable Buddy readback and representative live handwriting recognition still
+require qualification. See the
+[active OpenSpec change](https://github.com/s116821/ReMarkableBuddiesDocs/pull/206).
+
+## Historical workflow (v0.1)
+
+This section records the earlier v0.1 design. See the [current Reader workflow](../README.md#how-it-works)
+for installed behavior.
 
 1. User outlines content (any closed shape)
 2. User writes question nearby
@@ -43,7 +66,7 @@ src/
 9. **Render Q&A** on new page with matching symbol
 10. **Navigate back** to original page to preserve reading context
 
-### Why Single LLM Call?
+### Why v0.1 used a single LLM call
 
 **Design Decision**: One vision API call handles everything (detection + OCR + answering) because:
 - **Simpler**: Less code, fewer edge cases
@@ -58,11 +81,55 @@ src/
 
 ### Device Detection
 
-Reads `/etc/hwrevision` to determine:
+Buddy reads `/etc/hwrevision` and checks for conflicting first-generation board identity.
+
+- reMarkable 1 (observation only) uses an ARMv7 processor and a 1404 × 1872 portrait RGB565 framebuffer.
 - reMarkable 2: `armv7`, 1872x1404, 16-bit grayscale
 - Paper Pro: `aarch64`, 1632x2154, 32-bit RGBA
 
-### Screenshot Capture
+### First-generation development observations
+
+On a dedicated, idle reMarkable 1 running 3.29.1.0, use the ARMv7 development examples in a private working directory with a disposable project page open. Neither example requires provider credentials or starts Reader.
+
+- `screenshot page.png --native` saves an opaque 1404 × 1872 PNG. Omitting the flag saves the 768 × 1024 overview. The reader checks the framebuffer mode before and after reading the visible part of each row of `/dev/fb0`. It skips eight bytes of padding per row. Both captures can include an incomplete redraw.
+- `observe_input 30` listens for 30 seconds. After the ready message, hold the lower-right corner with one finger for two seconds, then release. Expect one `Reader` decision after release. Verify that a short tap and a second finger do not trigger Reader. The observer inverts both axes on the 32-slot touch controller. It rejects the optional modifier probe on this model.
+- Keep captured pages private and remove temporary files after verification. A matching image or saved page number cannot establish the foreground page, refresh completion or permission to edit. Generic touch, pen and keyboard emission and installed Reader activation remain unavailable for this profile.
+
+For the actual Reader input handoff and saved notebook renderer, build the ARMv7 `reader-buddy` binary with the explicit `development-rm1-observation` feature. This is a development-only command. Keep other Reader processes stopped during a supervised check.
+
+1. Open a disposable portrait notebook at best fit on Blank paper with saved ink. Use `reader-buddy --rm1-preflight 0` to check an idle snapshot. A successful report names the trigger `snapshot`.
+2. Run `reader-buddy --rm1-preflight 30` and wait for `rm1-reader-ready` on standard error. Hold the lower-right corner for at least two seconds and lift. A successful report names the trigger `reader-release`.
+3. In a separate run, let the wait expire without touching the tablet. Expect an unsuccessful exit with no observation on standard output. The wait budget covers the gesture and handoff. Rendering follows the release.
+
+Both modes record the loaded editor, sync and broker owner before input and check them again around each saved scene read and the render. Service inspection and handoff also require separate invocations, an editor start before sync and zero automatic restarts on both units. A restarted editor can leave an older sync running with its broker name intact. A refusal requires investigation. Keep the stock services running. Only inspection and handoff also verify the pinned files.
+
+Both modes check the saved scene before and after preparing the first recognition request in memory. A successful report includes `"views":4` and `"prepared":["reader","shared"]`. Reader alone and the shared Reader/Writer route each receive their own prompt followed by the same overview and three detail strips. A local receiver checks the sequence and refuses execution. This requires no account, reads no history and sends no content. Neither report establishes the foreground view, visual completion, recognition quality or a successful model turn.
+
+Use `reader-buddy --rm1-inspect-buttons` separately while the tablet is idle. It checks the five-key controller behind `/dev/input/event1` and confirms the SDK's portrait mapping of Next to right (106) and Previous to left (105). The command checks for held keys and pending input on the retained observer. It never sends a key, reads a document or determines the current orientation. A successful report cannot authorize a later page turn.
+
+### Isolated RM1 resident observation
+
+The Linux `rm1_qt_observation` example requires `development-rm1-observation` and the reviewed [ARM Qt fixture](https://github.com/s116821/ReMarkableOpenSDK/tree/d2a547c7b49d92476cceef2422e70692b0e9a599/native/rm1_qt_fixture). It is a supervised development check on 3.29.1.0. Keep it out of installed packages.
+
+Use a new private mode-0700 directory named `/home/root/rem62-qt-` followed by 20 random lowercase hexadecimal digits. Stage the example, `fixture`, `profile.json` and `generic/libbuddyobserve.so` with the reviewed hashes. Run the example without arguments. It creates its own store and Qt session under `work`, verifies both protocol and application readiness, requests one synthetic observation, checks all 20 pages and asks the child to verify its selection before closing. A successful report identifies synthetic page 18 and a clean exit. A timeout, a different artifact or an uncertain exit fails the check. Never reuse the working directory.
+
+Verify the original screen, documents and stock processes independently and confirm the owned processes have exited before removing the private stage. The example cannot establish the stock reader's foreground page, device input or service recovery.
+
+### RM1 service health and restart safety
+
+Run `reader-buddy --rm1-inspect-services` only as a read-only development check. On the measured RM1, the editor has a separate failure handler that can reboot the tablet even though its direct failure action is disabled. Both this check and the original-pair verification below report `"restart":"blocked"` with `"reason":"vendor-failure-handler"` alongside successful identification. Unknown or changing policy prevents a successful observation. A previous report without a restart field supplied no restart authority.
+
+Leave the original services running. The check reads the two loaded units only. It never follows the failure dependency, modifies the vendor policy, starts sync independently or requests a job. The hosted recovery fixture models admission, actor loss and interrupted editor restoration without operating services. That fixture cannot establish independent recovery on a tablet.
+
+### RM1 original service handoff
+
+The development example `rm1_pair_handoff` checks whether a second process can recognize the same running editor, sync companion and broker after the recorder exits. It cannot start or stop a unit. Use a fresh, root-owned mode-0700 directory named `/home/root/rem62-pair-` followed by 20 random lowercase hexadecimal digits. Place the verified example there under its original name.
+
+1. Run `./rm1_pair_handoff capture` once. Keep the returned SHA-256 with the supervising host. The example creates a private `pair.json` in that directory. Do not copy the record into logs.
+2. After the first process exits, run `./rm1_pair_handoff verify DIGEST` with the original digest. Both process observations must fit within three minutes from capture start. A different boot, service incarnation, group, policy, owner, file or record prevents success.
+3. Verify the original services and project documents independently. Confirm both commands have exited before removing the private stage. Never reuse a previous record or infer permission to restart the tablet from this result.
+
+### Screenshot Capture on reMarkable 2 and Paper Pro
 
 - Finds `xochitl` process PID
 - Reads framebuffer from `/proc/{pid}/mem`
@@ -78,7 +145,7 @@ Reads `/etc/hwrevision` to determine:
 ### Touch Detection
 
 - Monitors `/dev/input/event2` (RM2) or `/dev/input/event3` (RMPP)
-- 68x68 pixel trigger zones in corners
+- Hold one finger in the selected corner for two seconds, then lift. The target extends 88 units along each edge of the 768 × 1024 virtual screen. Small movements within it are fine.
 - Default: Lower-right (LR)
 
 ### Virtual Keyboard
@@ -87,7 +154,7 @@ Reads `/etc/hwrevision` to determine:
 - Maps characters to key events
 - Supports Ctrl commands for text formatting
 
-## Implemented Features (v0.1)
+## Historical implementation notes (v0.1)
 
 ### ✅ Page Management System
 
@@ -98,7 +165,7 @@ Reads `/etc/hwrevision` to determine:
 - Methods: `create_page_right()`, `next_page()`, `previous_page()`
 - **File**: `src/workflow/page_manager.rs`
 
-### ✅ Outline Preservation
+### Outline preservation
 
 **Implementation**: LLM returns separate bounding boxes
 - `QUESTION_BOX`: Location of question text (erased)
@@ -106,7 +173,7 @@ Reads `/etc/hwrevision` to determine:
 - Only the question region is erased, outline remains visible
 - **File**: `src/workflow/orchestrator.rs` (parse_bounding_box)
 
-### ✅ Symbol Pool Implementation
+### Symbol pool
 
 **Implementation**: Persistent symbol cycling
 - Pool of 10 symbols: ①②③④⑤⑥⑦⑧⑨⑩
@@ -115,7 +182,7 @@ Reads `/etc/hwrevision` to determine:
 - Automatically loads on startup
 - **File**: `src/workflow/symbol_pool.rs`
 
-### ✅ Question Erasure
+### Bounding-box erasure
 
 **Implementation**: Uses erase_region() with bounding box
 - Erases only the question text region
@@ -123,7 +190,7 @@ Reads `/etc/hwrevision` to determine:
 - Falls back gracefully if no bounding box provided
 - **File**: `src/workflow/orchestrator.rs` (render_answer)
 
-### ✅ Dual Symbol Placement
+### Dual symbol placement
 
 **Implementation**: Symbol appears on both pages
 - Drawn on original page at question location
@@ -131,11 +198,13 @@ Reads `/etc/hwrevision` to determine:
 - Same symbol used for linking
 - **File**: `src/workflow/orchestrator.rs` (render_answer)
 
-## Remaining TODOs
+## Historical follow-ups (v0.1)
+
+These notes record the proposals for the earlier workflow.
 
 ### 🔧 Symbol Rendering Enhancement
 
-**Current**: Simple geometric circle
+**v0.1 approach**: Simple geometric circle
 **Goal**: Render actual ①②③④⑤ glyphs
 
 **Options to explore**:
@@ -147,7 +216,7 @@ Reads `/etc/hwrevision` to determine:
 
 ### 🔧 Improved Bounding Box Accuracy
 
-**Current**: LLM provides approximate boxes
+**v0.1 approach**: LLM provides approximate boxes
 **Goal**: More precise regions for better erasure
 
 **Approaches**:
@@ -157,7 +226,7 @@ Reads `/etc/hwrevision` to determine:
 
 ### 🔧 White Erasure Testing
 
-**Current**: Uses pen drawing for erasure
+**v0.1 approach**: Used pen drawing for erasure
 **Goal**: Ensure it actually erases on device
 
 **Testing Needed**:
@@ -238,7 +307,7 @@ separate from emulator/package integration. Canonical requirements live in Docs.
 - Pen drawing: Depends on complexity
 - Future: Local CV could reduce LLM calls
 
-## Known Limitations (v0.1)
+## Historical limitations (v0.1)
 
 1. Single outline-question pair per trigger
 2. No page creation (renders to current page)

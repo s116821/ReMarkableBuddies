@@ -581,24 +581,6 @@ mod tests {
     }
 
     #[test]
-    fn sdk_rejects_nonadjacent_receipt_request_without_dispatch() {
-        let p = MockPlatform::new(id(1), id(2), vec![id(3), id(4), id(5)], id(3));
-        let original = p.observe_page().unwrap();
-        assert!(NavigationRequest::new(
-            OperationId(id(10)),
-            original.clone(),
-            LogicalDirection::Next,
-            PageKey {
-                document: id(2),
-                page: id(5)
-            }
-        )
-        .is_err());
-        assert_eq!(p.observe_page().unwrap(), original);
-        assert_eq!(p.gesture_count(), 0);
-    }
-
-    #[test]
     fn missing_binding_cannot_authorize_reuse() {
         let original = platform().observe_page().unwrap();
         let lookup = Lookup::new(AssociationState::Missing);
@@ -675,10 +657,11 @@ mod tests {
 
     #[test]
     fn successor_reuse_or_plan_preserves_original_and_has_zero_policy_effects() {
-        let mut p = platform();
+        let mut p = MockPlatform::new(id(1), id(2), vec![id(3), id(4), id(5)], id(3));
         let original = p.observe_page().unwrap();
         let plan = anchor(&original);
         assert_eq!(plan.original_source(), original.page());
+        assert_eq!(plan.neighbor().page, id(4));
         let receipt = navigate(
             &mut p,
             &original,
@@ -709,7 +692,7 @@ mod tests {
         assert_eq!(placement.expected_order(), original.order());
         assert_eq!(p.observe_page().unwrap(), fresh);
         assert_eq!(p.gesture_count(), count);
-        assert_eq!(p.pages(), &[id(3), id(4)]);
+        assert_eq!(p.pages(), &[id(3), id(4), id(5)]);
         // SDK API-limit fixture only: product policy never constructs/dispatches it.
         let stale = CreationRequest::new(
             OperationId(id(11)),
@@ -720,7 +703,7 @@ mod tests {
             p.create_after(&stale, false),
             CreationOutcome::RejectedWithoutMutation { .. }
         ));
-        assert_eq!(p.pages(), &[id(3), id(4)]);
+        assert_eq!(p.pages(), &[id(3), id(4), id(5)]);
     }
 
     #[test]

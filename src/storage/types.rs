@@ -31,6 +31,7 @@ pub enum Namespace {
     SubjectMemory,
     Handwriting,
     UnassociatedFeedback,
+    PortableConfiguration,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +77,10 @@ pub struct Envelope {
 }
 impl Envelope {
     pub fn validate(&self) -> Result<()> {
+        self.validated_bytes().map(drop)
+    }
+
+    pub(super) fn validated_bytes(&self) -> Result<Vec<u8>> {
         ensure!(
             self.envelope_version == FORMAT,
             "unsupported envelope version"
@@ -96,6 +101,31 @@ impl Envelope {
                             self.payload["record_kind"].as_str(),
                             Some("notebook-plan" | "notebook-stage")
                         ),
+                        _ => false,
+                    })
+                || (self.domain_schema_version == 4
+                    && self.kind == Kind::Value
+                    && match self.namespace {
+                        Namespace::Source => matches!(
+                            self.payload["record_kind"].as_str(),
+                            Some("source-target" | "region-source")
+                        ),
+                        Namespace::Conversation => matches!(
+                            self.payload["record_kind"].as_str(),
+                            Some("target-use" | "target-state")
+                        ),
+                        _ => false,
+                    })
+                || (self.domain_schema_version == 5
+                    && self.namespace == Namespace::Conversation
+                    && self.kind == Kind::Value
+                    && self.parents.is_empty()
+                    && self.payload["record_kind"] == "receipt"
+                    && match self.media_descriptors.as_slice() {
+                        [] => true,
+                        [overview] =>
+                            self.payload["record"]["marked_question"]["overview"]
+                                == serde_json::to_value(overview)?,
                         _ => false,
                     }),
             "unsupported domain schema version for namespace"
@@ -119,22 +149,28 @@ impl Envelope {
             self.media_descriptors.len() <= MAX_ITEMS,
             "too many media descriptors"
         );
+        if self.namespace == Namespace::PortableConfiguration {
+            ensure!(
+                self.domain_schema_version == 1
+                    && self.kind == Kind::Value
+                    && self.media_descriptors.is_empty(),
+                "unsupported portable configuration envelope"
+            );
+        }
         let mut seen = BTreeSet::new();
         for media in &self.media_descriptors {
             media.validate()?;
             ensure!(seen.insert(&media.sha256), "duplicate media descriptor");
         }
-        ensure!(
-            serde_json::to_vec(self)?.len() <= MAX_RECORD,
-            "record exceeds bound"
-        );
+        let bytes = serde_json::to_vec(self)?;
+        ensure!(bytes.len() <= MAX_RECORD, "record exceeds bound");
         if self.kind == Kind::Tombstone {
             ensure!(
                 self.payload.is_null() && self.media_descriptors.is_empty(),
                 "tombstone must not carry content"
             );
         }
-        Ok(())
+        Ok(bytes)
     }
 }
 

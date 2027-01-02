@@ -268,6 +268,46 @@ fn malformed_duplicate_or_oversized_events_refuse() {
 }
 
 #[test]
+fn a_pulse_shares_only_the_mount_bracket_and_rechecks_every_name() {
+    use GroupObservation::{EmptyOriginal, OriginalAbsent, Populated};
+    let f = Fixture::new();
+    let mut stock = f.baseline.clone();
+    stock.unit = "stock.service".into();
+    let path = stock.mount_path.join("system.slice").join(&stock.unit);
+    fs::create_dir(&path).unwrap();
+    fs::write(path.join("cgroup.events"), "populated 0\n").unwrap();
+    stock.group = Identity::of(&fs::metadata(&path).unwrap());
+    let mut companion = stock.clone();
+    companion.unit = "companion.service".into();
+    let groups = [&f.baseline, &stock, &companion];
+    let calls = std::cell::Cell::new(0);
+    let read = |mount: &Path| {
+        calls.set(calls.get() + 1);
+        Fixture::context_at(mount)
+    };
+    assert_eq!(
+        GroupBaseline::observe_groups(groups, read).unwrap(),
+        [Populated, EmptyOriginal, OriginalAbsent]
+    );
+    assert_eq!(calls.get(), 2);
+    fs::write(path.join("cgroup.events"), "populated 1\n").unwrap();
+    assert_eq!(
+        GroupBaseline::observe_groups(groups, read).unwrap()[1],
+        Populated
+    );
+    assert_eq!(calls.get(), 4);
+    let result = GroupBaseline::observe_groups(groups, |mount| {
+        if calls.get() == 5 {
+            fs::rename(&path, f.root.join("moved-stock"))?;
+        }
+        read(mount)
+    });
+    assert!(result.is_err());
+    let other = Fixture::new();
+    assert!(GroupBaseline::observe_groups([&f.baseline, &other.baseline], read).is_err());
+}
+
+#[test]
 fn context_and_path_changes_during_observation_refuse() {
     let f = Fixture::new();
     for index in 0..5 {

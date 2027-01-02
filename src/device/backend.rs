@@ -12,6 +12,11 @@ use super::{
 use crate::workflow::xochitl_integration::NavigationDirection;
 #[cfg(target_os = "linux")]
 use crate::workflow::xochitl_integration::XochitlIntegration;
+use crate::{
+    conversation::SourceObservation,
+    storage::Uuid,
+    workflow::exchange_history::{PageBackend, UserPresentationTarget},
+};
 
 #[derive(Clone, Default)]
 pub struct Frame {
@@ -30,6 +35,35 @@ pub enum AcquisitionKind {
     LegacyUnqualified,
     Sdk,
     Development,
+}
+
+/// The acquisition owner's exact frame and viewport, retained with the active request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MarkedSourceBinding {
+    pub source: SourceObservation,
+    pub overview_sha256: String,
+    pub dimensions: [u32; 2],
+    pub viewport_revision: String,
+    pub overview_to_source: [f64; 6],
+}
+
+pub enum MarkedEraseSubmission<'a> {
+    Refused,
+    Accepted {
+        operation: Uuid,
+        readback: Box<dyn FnOnce() -> bool + 'a>,
+    },
+    Uncertain,
+}
+
+/// Exact bounded operation, prepared without writes. Acceptance must recheck
+/// the active source, viewport and footprint without waiting or re-entering Store.
+pub struct PreparedMarkedErase<'a>(pub Box<dyn FnOnce() -> MarkedEraseSubmission<'a> + 'a>);
+
+impl<'a> PreparedMarkedErase<'a> {
+    pub(crate) fn submit(self) -> MarkedEraseSubmission<'a> {
+        (self.0)()
+    }
 }
 
 pub trait DeviceBackend {
@@ -71,6 +105,36 @@ pub trait DeviceBackend {
     }
     fn capture_sdk(&mut self) -> Result<remarkable_open_sdk::capture::CapturedBatch> {
         anyhow::bail!("SDK acquisition unavailable")
+    }
+    fn capture_sdk_with_marked_source(
+        &mut self,
+    ) -> Result<(
+        remarkable_open_sdk::capture::CapturedBatch,
+        Option<MarkedSourceBinding>,
+    )> {
+        Ok((self.capture_sdk()?, None))
+    }
+    fn prepare_marked_question_erase(
+        &mut self,
+        _binding: &MarkedSourceBinding,
+        _operation: Uuid,
+        _region: [i32; 4],
+    ) -> Option<PreparedMarkedErase<'_>> {
+        None
+    }
+    /// Advertise a supported user-only edit on the bound destination.
+    /// Implementations must know the destination owner supports this edit
+    /// before navigation. Destination identity alone cannot supply capability.
+    fn marked_question_destination(&self) -> Option<UserPresentationTarget> {
+        None
+    }
+    /// The same bound successor positively supports an exact pair edit.
+    fn marked_answer_destination(&self) -> Option<UserPresentationTarget> {
+        None
+    }
+    /// Returns the existing page owner only after the bound destination is active.
+    fn exchange_page_backend(&mut self) -> Option<&mut dyn PageBackend> {
+        None
     }
     /// Separate development evidence; never a synthetic SDK batch or legacy fallback.
     fn capture_development(
@@ -134,9 +198,26 @@ pub trait DeviceBackend {
     #[cfg(target_os = "linux")]
     fn wait_for_resident_reader(
         &mut self,
+        _timestamp_release: bool,
+        _stock_blank_start: Option<bool>,
+        _history: bool,
         _progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::request_input::ReleasedReaderInput> {
         anyhow::bail!("Resident released-input handoff unavailable")
+    }
+    /// The real device offers its observer only on an idle pass. Backends
+    /// that already own the wait keep their existing progress callback.
+    #[cfg(target_os = "linux")]
+    fn wait_for_resident_activity(
+        &mut self,
+        timestamp_release: bool,
+        stock_blank_start: Option<bool>,
+        history: bool,
+        progress: &mut super::request_input::ResidentProgress<'_>,
+    ) -> Result<super::request_input::ReleasedReaderInput> {
+        self.wait_for_resident_reader(timestamp_release, stock_blank_start, history, &mut || {
+            progress(None)
+        })
     }
     fn navigate(&mut self, direction: NavigationDirection) -> Result<NavigationCompletion>;
     fn render_text(&mut self, text: &str) -> Result<()>;
@@ -724,8 +805,17 @@ impl RealDevice {
             history: super::native_history::NativeHistory::new(corner.clone()),
             screenshot: Screenshot::new()?,
             status_screenshot: Screenshot::new()?,
+            #[cfg(target_os = "linux")]
+            pen: Pen::try_new(no_draw)?,
+            #[cfg(not(target_os = "linux"))]
             pen: Pen::new(no_draw),
+            #[cfg(target_os = "linux")]
+            keyboard: Keyboard::try_new(no_draw, false)?,
+            #[cfg(not(target_os = "linux"))]
             keyboard: Keyboard::new(no_draw, false),
+            #[cfg(target_os = "linux")]
+            touch: Touch::try_new(no_draw, corner)?,
+            #[cfg(not(target_os = "linux"))]
             touch: Touch::new(no_draw, corner),
         })
     }
@@ -880,7 +970,32 @@ impl DeviceBackend for RealDevice {
     #[cfg(target_os = "linux")]
     fn wait_for_resident_reader(
         &mut self,
+        timestamp_release: bool,
+        stock_blank_start: Option<bool>,
+        history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::request_input::ReleasedReaderInput> {
+        self.wait_for_resident_activity(
+            timestamp_release,
+            stock_blank_start,
+            history,
+            &mut |idle| {
+                progress()?;
+                if let Some(input) = idle {
+                    input.wait_for_input(super::request_input::INPUT_POLL_INTERVAL)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_resident_activity(
+        &mut self,
+        timestamp_release: bool,
+        stock_blank_start: Option<bool>,
+        history: bool,
+        progress: &mut super::request_input::ResidentProgress<'_>,
     ) -> Result<super::request_input::ReleasedReaderInput> {
         self.status_wait_cancellation.check()?;
         anyhow::ensure!(
@@ -888,7 +1003,7 @@ impl DeviceBackend for RealDevice {
             "Legacy request/style cannot cross resident activation"
         );
         self.history.discard();
-        let blank_start = {
+        let blank_start = stock_blank_start.unwrap_or_else(|| {
             #[cfg(all(
                 feature = "development-resident-bootstrap",
                 feature = "development-input-diagnostics"
@@ -905,10 +1020,12 @@ impl DeviceBackend for RealDevice {
             {
                 false
             }
-        };
-        super::request_input::RequestInput::wait_released_reader(
+        });
+        super::request_input::RequestInput::wait_released(
             self.resident_corner.clone(),
             blank_start,
+            timestamp_release && blank_start,
+            history,
             progress,
         )
     }

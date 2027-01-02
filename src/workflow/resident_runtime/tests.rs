@@ -18,24 +18,92 @@ impl Fixture {
             let mut file = create_private(&path.join(name)).unwrap();
             file.write_all(name.as_bytes()).unwrap();
         }
+        // Keep the fixture body outside argv so growth cannot exceed the
+        // production launch limit. The actual arguments still test boundaries.
+        let mut child = create_private(&path.join("resident-child.py")).unwrap();
+        child
+            .write_all(include_bytes!(
+                "../../../tests/fixtures/resident_runtime_child.py"
+            ))
+            .unwrap();
         Self(path)
     }
-    #[cfg(feature = "installed-resident-output")]
-    pub(crate) fn reader_opening(
-        &self,
-        document: StoreUuid,
-        source: StoreUuid,
-        target: Option<StoreUuid>,
-    ) -> (PathBuf, PathBuf) {
+    fn child_arguments(&self, mode: &str) -> Vec<String> {
+        [
+            "-S",
+            self.0.join("resident-child.py").to_str().unwrap(),
+            mode,
+            "--system",
+            "two words",
+            "",
+            "$(not-a-command); *",
+            "λ",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+    pub(crate) fn declare_source(&self, document: StoreUuid, page: StoreUuid) {
         fs::write(
-            self.0.join("reader-opening.json"),
-            serde_json::to_vec(&(document, source, target)).unwrap(),
+            self.0.join("declared-source.json"),
+            serde_json::to_vec(&(document, page)).unwrap(),
         )
         .unwrap();
-        (
-            self.0.join("reader-opening-position"),
-            self.0.join("reader-opening-observed"),
+    }
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_displayed_writer_png(&self, png: &[u8]) {
+        fs::write(self.0.join("displayed-writer.png"), png).unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_edited_selection(&self) {
+        fs::write(self.0.join("edited-selection"), []).unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_source_order(&self, pages: &[StoreUuid]) {
+        fs::write(
+            self.0.join("declared-source-order.json"),
+            serde_json::to_vec(pages).unwrap(),
         )
+        .unwrap();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn temporary_source(
+        &self,
+        document: StoreUuid,
+        pages: &[StoreUuid],
+        reject_observation: bool,
+    ) -> PathBuf {
+        let path = self.0.join("temporary-source.json");
+        fs::write(
+            &path,
+            serde_json::to_vec(&(document, pages, reject_observation)).unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn ordinary_pdf_order_change(&self) -> PathBuf {
+        self.0.join("ordinary-pdf-order-change")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn opened_page_probe(&self) -> (PathBuf, PathBuf) {
+        (
+            self.0.join("observed-open-page"),
+            self.0.join("source-switch"),
+        )
+    }
+
+    pub(crate) fn successor_position(&self) -> PathBuf {
+        self.0.join("successor-position")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn declare_research_successor(&self, page: StoreUuid) {
+        fs::write(self.0.join("research-successor"), page.to_string()).unwrap();
     }
 
     fn store(&self) -> Arc<Store> {
@@ -98,19 +166,7 @@ impl Fixture {
         mut admit: impl FnMut(Instant) -> Result<()>,
     ) -> std::result::Result<ResidentRuntime, StartupFailure> {
         let mut input = self.launch();
-        input.arguments = [
-            "-S",
-            "-c",
-            include_str!("../../../tests/fixtures/resident_runtime_child.py"),
-            mode,
-            "--system",
-            "two words",
-            "",
-            "$(not-a-command); *",
-            "λ",
-        ]
-        .map(str::to_owned)
-        .to_vec();
+        input.arguments = self.child_arguments(mode);
         ResidentRuntime::launch_checked(
             store,
             input,
@@ -225,14 +281,29 @@ fn real_child_consumes_exact_admission_connects_once_and_is_reaped() {
     let identity = runtime.identity().clone();
     assert_ne!(identity.pid, std::process::id());
     assert_eq!(process_start(identity.pid).unwrap(), identity.start_ticks);
+    // Exercise the read-only polling policy on this real socket exchange.
+    // The number of frame callbacks depends on how the socket is scheduled.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut steps = Vec::new();
     let reply = runtime
-        .connection()
-        .unwrap()
-        .observe(
-            OperationId(nonce()),
-            Instant::now() + Duration::from_secs(2),
+        .with_connection_checks(
+            deadline,
+            false,
+            &mut |step| {
+                steps.push(step);
+                Ok(())
+            },
+            ConnectionCheck::Poll,
+            |client, progress| {
+                client.observe_with_progress(OperationId(nonce()), deadline, progress)
+            },
         )
         .unwrap();
+    assert!(matches!(
+        steps.as_slice(),
+        [ConnectionCheck::Session, polls @ .., ConnectionCheck::Session]
+            if !polls.is_empty() && polls.iter().all(|step| matches!(step, ConnectionCheck::Poll))
+    ));
     assert_eq!(reply, Reply::Rejected(Rejection::Unsupported));
     let root = runtime.evidence_directory().to_owned();
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);
@@ -680,12 +751,84 @@ fn wrong_artifact_and_loader_environment_refuse_before_launch() {
     }
 }
 
+#[cfg(feature = "development-rm1-observation")]
+#[test]
+fn fixture_launch_rejects_overrides_before_creating_a_session() {
+    for kind in ["environment", "argument", "companion"] {
+        let fixture = Fixture::new();
+        let mut input = fixture.launch();
+        input.environment.clear();
+        match kind {
+            "environment" => {
+                input.environment.insert("LANG".into(), "C".into());
+            }
+            "argument" => input.arguments.push("--system".into()),
+            _ => input.companion = Some(fixture.companion_profile("term-report")),
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(Prepared::new(input, until, LaunchMode::Rm1Fixture).is_err());
+        assert!(!fixture.0.join("run").exists());
+    }
+}
+
+#[cfg(feature = "development-rm1-observation")]
+#[test]
+fn only_the_private_rehearsal_launch_selects_the_offscreen_observer() {
+    for mode in [LaunchMode::Rm1Fixture, LaunchMode::Ordinary] {
+        let fixture = Fixture::new();
+        let mut input = fixture.launch();
+        input.environment.clear();
+        let until = Instant::now() + Duration::from_secs(5);
+        let prepared = Prepared::new(input, until, mode).unwrap();
+        let command = &prepared.command;
+        let arguments: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        let env: BTreeMap<_, _> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.unwrap().to_str().unwrap()))
+            .collect();
+        let run = fixture.0.join("run");
+        let root = run.to_str().unwrap();
+        match mode {
+            LaunchMode::Rm1Fixture => {
+                assert_eq!(
+                    arguments,
+                    ["--child", "-plugin", &format!("buddyobserve:{root}")]
+                );
+                assert_eq!(env["QT_PLUGIN_PATH"], root);
+                assert_eq!(env["QT_QPA_PLATFORM"], "offscreen");
+                assert_eq!(env["QT_QUICK_BACKEND"], "software");
+                assert_eq!(env["QML_DISABLE_DISK_CACHE"], "1");
+                assert!(!env.contains_key("LD_PRELOAD"));
+                assert!(!env.contains_key("RSDK_ACTIVATION_DIRECTORY"));
+                assert_eq!(
+                    prepared.artifacts[2].path,
+                    run.join("generic/libbuddyobserve.so")
+                );
+            }
+            LaunchMode::Ordinary => {
+                assert!(arguments.is_empty());
+                assert!(env.contains_key("LD_PRELOAD"));
+                assert!(env.keys().all(|key| !key.starts_with("QT_")));
+                assert_eq!(prepared.artifacts[2].path, run.join("adapter.so"));
+            }
+        }
+    }
+}
+
 #[test]
 fn source_replacement_after_copy_cannot_change_launched_bytes() {
     let fixture = Fixture::new();
     let input = fixture.launch();
     let adapter_hash = input.adapter.sha256;
-    let mut prepared = Prepared::new(input, Instant::now() + Duration::from_secs(5)).unwrap();
+    let mut prepared = Prepared::new(
+        input,
+        Instant::now() + Duration::from_secs(5),
+        LaunchMode::Ordinary,
+    )
+    .unwrap();
     fs::rename(fixture.0.join("adapter"), fixture.0.join("old-adapter")).unwrap();
     fs::write(fixture.0.join("adapter"), b"replacement").unwrap();
     prepared.current(false).unwrap();

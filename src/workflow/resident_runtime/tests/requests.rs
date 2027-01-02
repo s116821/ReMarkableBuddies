@@ -156,6 +156,98 @@ fn final_admission_after_real_outcome_publication_preserves_history_without_deli
 }
 
 #[test]
+fn post_insert_observation_accepts_passive_packets_and_still_stops_for_user_input() {
+    use crate::device::request_input::RequestInput;
+    use evdev::{EventType, MiscCode};
+
+    for user_input in [false, true] {
+        let fixture = Fixture::new();
+        let page = PageKey {
+            document: nonce(),
+            page: nonce(),
+        };
+        fixture.declare_source(
+            StoreUuid::from_bytes(*page.document.as_bytes()),
+            StoreUuid::from_bytes(*page.page.as_bytes()),
+        );
+        let mut runtime = fixture
+            .start(
+                "reconnect-source-handoff-writer-insert",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let operation = OperationId(nonce());
+        let target = nonce();
+        let conversation = StoreUuid::new_v4();
+        let result = request::execute(
+            &mut runtime,
+            operation,
+            Request::Insert {
+                conversation,
+                insertion: InsertAfter {
+                    source: ReaderFacts::new(page, vec![page.page]).unwrap(),
+                    target,
+                },
+            },
+            end(),
+            &mut quiet,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let after = PageKey {
+            document: page.document,
+            page: target,
+        };
+        assert_eq!(
+            result,
+            Reply::InsertionObserved {
+                target: after,
+                after_order: vec![page.page, target],
+            }
+        );
+        let journal = runtime
+            .store
+            .paths
+            .data
+            .join("native-insertion-attempts-v1.json");
+        let original_receipt = fs::read(&journal).unwrap();
+
+        let mut packets = vec![
+            (EventType::MISC.0, MiscCode::MSC_TIMESTAMP.0, 17),
+            (EventType::LED.0, 0, 1),
+        ];
+        if user_input {
+            packets.push((EventType::KEY.0, 28, 1));
+        }
+        packets.push((0, 0, 0)); // SYN_REPORT
+        let mut guard = RequestInput::replay(vec![(false, packets)]);
+        let observation = request::execute(
+            &mut runtime,
+            OperationId(nonce()),
+            Request::Observe,
+            end(),
+            &mut || guard.poll(),
+            &mut || Ok(()),
+        );
+        if user_input {
+            assert_eq!(observation.unwrap_err().kind, FailureKind::Canceled);
+        } else {
+            assert_eq!(
+                observation.unwrap(),
+                Reply::Observed(ReaderFacts::new(after, vec![page.page, target]).unwrap()),
+            );
+        }
+        assert_eq!(fs::read(&journal).unwrap(), original_receipt);
+        let attempts = resident_client::attempts(&runtime.store).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].conversation, conversation);
+        assert_eq!(attempts[0].request.frame().operation, operation);
+        assert_eq!(attempts[0].reply.as_ref(), Some(&result));
+        assert!(runtime.shutdown(end()).reaped);
+    }
+}
+
+#[test]
 fn ordinary_request_retirement_keeps_process_and_allows_explicit_reconnect() {
     for scenario in ["canceled", "deadline", "pending-deadline", "eof"] {
         let fixture = Fixture::new();
@@ -417,7 +509,10 @@ impl ReadOnlyAdmission for ReadOnlyProbe {
     fn boundary(&mut self, deadline: Instant) -> Result<()> {
         self.boundaries += 1;
         self.pulse(deadline)?;
-        if self.fail == "policy" {
+        if self.fail == "policy"
+            || (self.received && self.fail == "reply-policy")
+            || (self.closing.len() == 2 && self.fail == "capture-policy")
+        {
             return Err(resident_request::authority_error(anyhow::anyhow!(
                 "changed loaded policy"
             )));
@@ -431,8 +526,11 @@ impl ReadOnlyAdmission for ReadOnlyProbe {
         }
         Ok(())
     }
-    fn before_api(&mut self, _: Instant) -> Result<()> {
+    fn before_api(&mut self, deadline: Instant) -> Result<()> {
         self.prepared = true;
+        if self.fail == "interrupt-selection" {
+            return request::input_checkpoint(deadline, &mut || Ok(InputProgress::Canceled));
+        }
         if self.fail == "entry-expiry" {
             return Err(crate::workflow::resident_request::DeadlineExpired(
                 "entry retention expired",
@@ -454,11 +552,99 @@ impl ReadOnlyAdmission for ReadOnlyProbe {
         Ok(())
     }
 }
+
+#[test]
+fn immediate_selection_keeps_the_insertion_receipt_and_checks_the_reply() {
+    for fault in ["none", "interrupt-selection", "reply-policy", "refused"] {
+        let fixture = Fixture::new();
+        let page = PageKey {
+            document: nonce(),
+            page: nonce(),
+        };
+        fixture.declare_source(
+            StoreUuid::from_bytes(*page.document.as_bytes()),
+            StoreUuid::from_bytes(*page.page.as_bytes()),
+        );
+        let mode = if fault == "refused" {
+            "reconnect-source-handoff-current-rejected"
+        } else {
+            "reconnect-source-handoff-writer-insert"
+        };
+        let mut runtime = fixture.start(mode, Duration::from_secs(5)).unwrap();
+        let mut guard = ReadOnlyProbe {
+            boundaries: 0,
+            pulses: 0,
+            inflate: 1,
+            fail: fault,
+            prepared: false,
+            received: false,
+            closing: vec![],
+        };
+        let effect = OperationId(nonce());
+        let target = nonce();
+        let result = runtime.insert_and_observe(
+            StoreUuid::new_v4(),
+            (effect, Some(OperationId(nonce()))),
+            InsertAfter {
+                source: ReaderFacts::new(page, vec![page.page]).unwrap(),
+                target,
+            },
+            end(),
+            &mut guard,
+        );
+        let journal = resident_client::attempts(&runtime.store).unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].request.frame().operation, effect);
+        if fault == "refused" {
+            assert!(matches!(result.unwrap(), (Reply::Rejected(_), None)));
+            assert!(!guard.prepared);
+            assert_eq!(guard.boundaries, 4);
+        } else {
+            let selected = PageKey {
+                document: page.document,
+                page: target,
+            };
+            let order = vec![page.page, target];
+            assert_eq!(
+                journal[0].reply,
+                Some(Reply::InsertionObserved {
+                    target: selected,
+                    after_order: order.clone(),
+                })
+            );
+            if fault == "none" {
+                assert_eq!(
+                    result.unwrap().1,
+                    Some(Reply::Observed(ReaderFacts::new(selected, order).unwrap()))
+                );
+            } else {
+                let failure = request::finish(&mut runtime, result).unwrap_err();
+                assert!(failure.error.is::<SelectionAfterInsert>());
+                assert_eq!(
+                    failure.kind,
+                    if fault == "interrupt-selection" {
+                        FailureKind::Canceled
+                    } else {
+                        FailureKind::Integrity
+                    }
+                );
+            }
+            // Both checks on each side of the effect stay. Only a completed
+            // Observe has its own closing check.
+            assert_eq!(
+                guard.boundaries,
+                if fault == "interrupt-selection" { 4 } else { 5 }
+            );
+        }
+        assert!(runtime.shutdown(end()).reaped);
+    }
+}
 #[test]
 fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention() {
     for fault in [
         "none",
         "policy",
+        "reply-policy",
         "cancel",
         "entry-expiry",
         "closing",
@@ -489,7 +675,7 @@ fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention
         match fault {
             "none" => {
                 assert!(matches!(result.unwrap(), Reply::Observed(_)));
-                assert_eq!(guard.boundaries, 3);
+                assert_eq!(guard.boundaries, 2);
                 assert_eq!(guard.closing, [(true, true)]);
             }
             "entry-expiry" => {
@@ -499,7 +685,13 @@ fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention
             "closing" => {
                 assert!(result.is_err());
                 assert_eq!(guard.closing, [(true, false)]);
+                assert_eq!(guard.boundaries, 1);
+            }
+            "reply-policy" => {
+                let failure = resident_request::finish(&mut runtime, result).unwrap_err();
+                assert_eq!(failure.kind, resident_request::FailureKind::Integrity);
                 assert_eq!(guard.boundaries, 2);
+                assert_eq!(guard.closing, [(true, true)]);
             }
             "missing" => {
                 assert!(result.is_err());
@@ -528,6 +720,65 @@ fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention
         );
     }
 }
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn opening_source_shares_only_the_boundary_between_observation_and_capture() {
+    for (fault, boundaries, calls) in [
+        ("none", 3, 2),
+        ("policy", 1, 0),
+        ("reply-policy", 2, 1),
+        ("capture-policy", 3, 2),
+        ("refused", 2, 1),
+        ("oversized", 2, 1),
+    ] {
+        let fixture = Fixture::new();
+        if fault == "refused" {
+            fixture.temporary_source(StoreUuid::new_v4(), &[StoreUuid::new_v4()], true);
+        } else if fault == "oversized" {
+            let pages: Vec<_> = (0..=remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES)
+                .map(|_| StoreUuid::new_v4())
+                .collect();
+            fixture.temporary_source(StoreUuid::new_v4(), &pages, false);
+        }
+        let mut runtime = fixture
+            .start(
+                "reconnect-source-handoff-open-first",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+        let mut guard = ReadOnlyProbe {
+            boundaries: 0,
+            pulses: 0,
+            inflate: 1000,
+            fail: fault,
+            prepared: false,
+            received: false,
+            closing: vec![],
+        };
+        let result = runtime.read_opening_source(
+            OperationId(nonce()),
+            OperationId(nonce()),
+            end(),
+            &mut guard,
+        );
+        match fault {
+            "none" => assert!(matches!(
+                result.unwrap(),
+                (Reply::Observed(_), Some(Reply::Captured(_)))
+            )),
+            "refused" => assert!(matches!(result.unwrap(), (Reply::Rejected(_), None))),
+            "oversized" => assert!(matches!(result.unwrap(), (Reply::Observed(_), None))),
+            _ => {
+                let failure = resident_request::finish(&mut runtime, result).unwrap_err();
+                assert_eq!(failure.kind, FailureKind::Integrity);
+            }
+        }
+        assert_eq!(guard.boundaries, boundaries, "{fault}");
+        assert_eq!(guard.closing, vec![(true, true); calls], "{fault}");
+        assert!(runtime.shutdown(end()).reaped);
+    }
+}
+
 #[test]
 fn read_only_actual_peer_poll_growth_never_multiplies_full_admission() {
     for inflate in [1, 1000] {
@@ -555,6 +806,7 @@ fn read_only_actual_peer_poll_growth_never_multiplies_full_admission() {
         let Reply::Observed(facts) = first else {
             panic!("wrong response")
         };
+        assert_eq!(guard.boundaries, 2);
         runtime
             .request_read_only(
                 OperationId(nonce()),
@@ -563,7 +815,7 @@ fn read_only_actual_peer_poll_growth_never_multiplies_full_admission() {
                 &mut guard,
             )
             .unwrap();
-        assert_eq!(guard.boundaries, 6);
+        assert_eq!(guard.boundaries, 4);
         assert!(guard.pulses >= inflate * 6);
         assert_eq!(guard.closing, [(true, true), (true, true)]);
         assert!(resident_client::attempts(&runtime.store)

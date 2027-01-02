@@ -9,7 +9,8 @@ import tarfile
 import tempfile
 import tomllib
 from abi import qualify, verify_drive_client_id
-from apk_contract import DRIVE_CLIENT_ID_ENV, drive_client_build_input
+from apk_contract import DRIVE_CLIENT_ID_ENV, RM2_FEATURE, drive_client_build_input
+from apk_source_build import cargo_identity
 from artifacts import Release, git, sha256, source_identity, verify_identity as identity, verify_packages as packages
 
 TARGETS = ("armv7-unknown-linux-gnueabihf", "aarch64-unknown-linux-gnu")
@@ -44,19 +45,22 @@ def build(repo, release, directory):
         for target in TARGETS:
             # Later ARMv7 builds reuse target/. Other images have a different host libc
             # and cannot share Cargo's compiled build scripts with the ARMv7 image.
-            if target == TARGETS[0]:
-                target_dir = Path("target")
-                features = ["--features", "installed-resident-output"]
-            else:
-                target_dir = Path("target", "cross", target)
-                features = []
+            resident = target == TARGETS[0]
+            target_dir = Path("target") if resident else Path("target", "cross", target)
+            features = ["--features", RM2_FEATURE] if resident else []
+            sdk = cargo_identity(repo, target, rm2_resident=resident)["sdk"]
             subprocess.run(["cross", "build", "--locked", "--release", "--target", target,
                             "--target-dir", target_dir.as_posix(), "--bin", "reader-buddy", *features],
                            cwd=repo, env=env, check=True)
             binary = repo / target_dir / target / "release/reader-buddy"
             artifacts[target] = qualify(binary, target)
             verify_drive_client_id(binary, public_input.get(DRIVE_CLIENT_ID_ENV))
-            artifacts[target]["build_image"] = images[target]["image"]
+            # ELF inspection alone cannot identify a Cargo dependency.
+            artifacts[target].update(
+                build_image=images[target]["image"],
+                build_backend="cross --locked; SDK revision from the resolved Cargo graph",
+                remarkable_open_sdk_revision=sdk["sha"] if sdk else None,
+            )
             archive = directory / f"reader-buddy-{target}.tar.gz"
             with tarfile.open(archive, "w:gz") as package:
                 item = package.gettarinfo(str(binary), arcname="reader-buddy")

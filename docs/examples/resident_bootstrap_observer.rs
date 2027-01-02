@@ -565,7 +565,9 @@ mod native {
         })?);
         let launch = Launch {
             // Only the pinned, versioned candidate selects this contract.
-            companion: vendor.as_ref().map(|_| CompanionProfile::rm2_3_28_0_172()),
+            companion: vendor.as_ref().map(|_| {
+                CompanionProfile::for_vendor(service::vendor::CompanionIdentity::Rm2_3_28_0_172)
+            }),
             profile: artifact(stage.join("profile.json"), PROFILE),
             executable: artifact("/usr/bin/xochitl", STOCK),
             adapter: artifact(stage.join("libremarkable-resident.so"), ADAPTER),

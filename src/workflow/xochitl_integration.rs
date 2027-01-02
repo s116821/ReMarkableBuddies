@@ -89,6 +89,7 @@ impl XochitlIntegration {
 }
 fn touch_model(model: DeviceModel) -> TabletModel {
     match model {
+        DeviceModel::Remarkable1 => TabletModel::Remarkable1,
         DeviceModel::Remarkable2 => TabletModel::Remarkable2,
         DeviceModel::RemarkablePaperPro => TabletModel::PaperPro,
         DeviceModel::Unknown => TabletModel::Unknown,
@@ -210,6 +211,7 @@ mod tests {
     #[test]
     fn unsupported_admission_emits_nothing() {
         for (model, orientation) in [
+            (touch_model(DeviceModel::Remarkable1), Orientation::Portrait),
             (TabletModel::Unknown, Orientation::Portrait),
             (TabletModel::Remarkable2, Orientation::Unknown),
             (TabletModel::PaperPro, Orientation::Portrait),

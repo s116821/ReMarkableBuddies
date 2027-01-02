@@ -1,8 +1,8 @@
 """Build both actual tagged targets, then generate offline test-key APK artifacts."""
 import argparse,hashlib,json,os,shutil,stat,tempfile
 from pathlib import Path
-from apk_contract import canonical,require,integer,rm2_policy,rm2_tools
-from apk_payload import BUNDLE_FILE,TOOL_FILES
+from apk_contract import canonical,require,integer,rm2_policy
+from apk_payload import BUNDLE_FILE,stage_resident_tools
 from apk_source_build import build,run,sha,source_identity,source_license,sdk_release_source
 from docker_owned import phase
 
@@ -64,7 +64,7 @@ def produce(args):
  require(not rm1_maintenance or bundle is None,'RM1 maintenance cannot include RM2 native inputs')
  targets=TARGETS[:1] if rm1_maintenance else TARGETS
  if bundle is not None:
-  bundle_sha256=rm2_policy()['sdk_bundle_sha256']
+  bundle_sha256=rm2_policy(sdk_tag)['sdk_bundle_sha256']
   require(bundle.is_file() and not bundle.is_symlink() and 0<bundle.stat().st_size<=8*1024*1024,'bounded RM2 native bundle')
   require(sha(bundle)==bundle_sha256,'approved RM2 native bundle')
  tool=admit_apk_tool(args.apk_tool)
@@ -77,10 +77,7 @@ def produce(args):
  for name in MODULES:shutil.copyfile(Path(__file__).with_name(name),modules/name)
  private={};input_hashes={}
  if bundle is not None:
-  source_tools=rm2_tools()
-  resident_tools=modules/'rm2-resident';resident_tools.mkdir()
-  for name in TOOL_FILES:
-   shutil.copyfile(source_tools/name,resident_tools/name)
+  stage_resident_tools(modules,source,sdk_tag)
   copy_verified(bundle,inputs/BUNDLE_FILE,bundle.stat().st_size,bundle_sha256)
   input_hashes[BUNDLE_FILE]=bundle_sha256
  for arch,target in targets:

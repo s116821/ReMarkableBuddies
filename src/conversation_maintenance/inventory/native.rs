@@ -119,12 +119,7 @@ pub(in crate::conversation_maintenance) fn deleted_title(
             !id.is_nil() && ids.insert(id),
             "ambiguous stock page identity"
         );
-        let is_deleted = match row.get("deleted") {
-            None => false,
-            Some(value) => value["value"]
-                .as_bool()
-                .context("unknown stock deletion state")?,
-        };
+        let is_deleted = native_page::page_deleted(row)?;
         deleted |= id == target && is_deleted;
     }
     if !deleted {

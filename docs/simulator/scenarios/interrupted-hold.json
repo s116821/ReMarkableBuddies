@@ -1,4 +1,5 @@
 {
+  "trigger_on_release": true,
   "gestures": [
     [
       {
@@ -30,6 +31,30 @@
         "at_ms": 2000,
         "contact": true,
         "x": 738
+      },
+      {
+        "y": 990,
+        "at_ms": 4100,
+        "contact": false,
+        "x": 738
+      },
+      {
+        "y": 990,
+        "at_ms": 4350,
+        "contact": true,
+        "x": 738
+      },
+      {
+        "y": 946,
+        "at_ms": 6400,
+        "contact": true,
+        "x": 690
+      },
+      {
+        "y": 946,
+        "at_ms": 6600,
+        "contact": false,
+        "x": 690
       }
     ]
   ],

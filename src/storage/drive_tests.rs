@@ -127,6 +127,12 @@ impl Fixture {
             api: format!("{base}/drive/v3"),
             upload_api: format!("{base}/upload/drive/v3"),
             token_url: format!("{base}/token"),
+            token_info_url: format!("{base}/tokeninfo"),
+            request_deadline: None,
+            request_cancel: None,
+            isolated_grant: None,
+            #[cfg(target_os = "linux")]
+            installed_registration: None,
         };
         Self {
             root,

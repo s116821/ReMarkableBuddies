@@ -3,7 +3,6 @@
 use super::{
     resident_client::{ConnectionFailure, EffectCause, EffectFailure, ResidentConnection},
     resident_runtime::ResidentRuntime,
-    resident_supervisor::service::CommandFailure,
 };
 use anyhow::Result;
 use remarkable_open_sdk::{
@@ -143,16 +142,27 @@ impl std::fmt::Display for Canceled {
 }
 impl std::error::Error for Canceled {}
 
+fn finish_input_poll(deadline: Instant, progress: Result<InputProgress>) -> Result<()> {
+    if progress.map_err(integrity)? == InputProgress::Canceled {
+        return Err(Canceled.into());
+    }
+    before(deadline, "resident request deadline expired")
+}
+
+pub(super) fn input_checkpoint(
+    deadline: Instant,
+    input: &mut dyn FnMut() -> Result<InputProgress>,
+) -> Result<()> {
+    before(deadline, "resident request deadline expired")?;
+    finish_input_poll(deadline, input())
+}
+
 pub(super) fn admission(
     deadline: Instant,
     input: &mut dyn FnMut() -> Result<InputProgress>,
     authority: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
-    before(deadline, "resident request deadline expired")?;
-    if input().map_err(integrity)? == InputProgress::Canceled {
-        return Err(Canceled.into());
-    }
-    before(deadline, "resident request deadline expired")?;
+    input_checkpoint(deadline, input)?;
     authority().map_err(|error| {
         // Only an explicitly typed deadline can retire this request. Other
         // authority errors remain fatal even when the clock has since expired.
@@ -162,10 +172,8 @@ pub(super) fn admission(
             integrity(error)
         }
     })?;
-    if input().map_err(integrity)? == InputProgress::Canceled {
-        return Err(Canceled.into());
-    }
-    before(deadline, "resident request deadline expired")
+    // Sample after the ownership check even if it consumed the deadline.
+    finish_input_poll(deadline, input())
 }
 
 /// Full read-only authority failure remains fatal; typed input/deadline causes
@@ -202,13 +210,7 @@ fn transport_kind(cause: &Failure) -> FailureKind {
     }
 }
 fn classify(error: &anyhow::Error) -> FailureKind {
-    // Failed cleanup or a verified integrity failure outranks request retirement.
-    if error.chain().any(|cause| {
-        cause.is::<IntegrityFailure>()
-            || cause
-                .downcast_ref::<CommandFailure>()
-                .is_some_and(|failure| !failure.reaped)
-    }) {
+    if error.chain().any(|cause| cause.is::<IntegrityFailure>()) {
         return FailureKind::Integrity;
     }
     if error.chain().any(|cause| cause.is::<Canceled>()) {
@@ -320,21 +322,24 @@ mod tests {
                 }
             }
         }
-        for reaped in [false, true] {
-            let error = anyhow::Error::new(CommandFailure {
-                pid: 1,
-                reaped,
-                error: DeadlineExpired("owned command deadline").into(),
-            });
-            assert_eq!(
-                classify(&error),
-                if reaped {
-                    FailureKind::Deadline
-                } else {
-                    FailureKind::Integrity
+        let expired = input_checkpoint(Instant::now(), &mut || panic!("expired scan"));
+        assert_eq!(classify(&expired.unwrap_err()), FailureKind::Deadline);
+        // Input loss after the owner check still takes precedence.
+        let checked = std::cell::Cell::new(false);
+        let lost = admission(
+            Instant::now() + std::time::Duration::from_secs(1),
+            &mut || {
+                if checked.get() {
+                    anyhow::bail!("device lost");
                 }
-            );
-        }
+                Ok(InputProgress::Quiet)
+            },
+            &mut || {
+                checked.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(classify(&lost.unwrap_err()), FailureKind::Integrity);
         // Text and elapsed clocks must not upgrade unrelated failures to timeout.
         let error = admission(
             Instant::now() + std::time::Duration::from_secs(1),

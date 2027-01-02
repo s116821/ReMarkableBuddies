@@ -13,13 +13,122 @@ pub(super) fn ordinary_page(
 ) -> Result<Option<OrdinaryPage>> {
     use crate::device::native_page::{is_format_one_pdf, legacy_pdf_mapping};
 
-    if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
+    if !portrait_best_fit(content) {
         return Ok(None);
     }
     if installed && is_format_one_pdf(content) {
         // A -1 redirect identifies an inserted page but has no per-page template evidence.
         return Ok(legacy_pdf_mapping(content, facts)?.map(|_| OrdinaryPage::OriginalPdf));
     }
+    let Some((pages, page)) = visible_page(content, facts, installed)? else {
+        return Ok(None);
+    };
+    crate::device::native_page::backing_page(content, pages, page, installed)
+}
+
+fn portrait_best_fit(content: &Value) -> bool {
+    content["orientation"] == "portrait" && content["zoomMode"] == "bestFit"
+}
+
+/// A neighbor that stays in place needs only an explicit, valid assignment.
+/// Reading or creating a patterned page additionally requires installed paper.
+#[cfg(feature = "installed-resident-output")]
+pub(super) fn notebook_template<'a>(
+    content: &'a Value,
+    facts: &ReaderFacts,
+) -> Result<Option<&'a str>> {
+    use crate::workflow::resident_source::original_pdf::saved_notebook::valid_template_stem;
+
+    if content["fileType"] != "notebook" || !portrait_best_fit(content) {
+        return Ok(None);
+    }
+    let Some((_, page)) = visible_page(content, facts, true)? else {
+        return Ok(None);
+    };
+    if crate::device::native_page::page_deleted(page)? || page.get("redir").is_some() {
+        return Ok(None);
+    }
+    Ok(page["template"]["value"]
+        .as_str()
+        .filter(|stem| valid_template_stem(stem)))
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(super) fn installed_paper<'a>(
+    _root: &std::path::Path,
+    owner: (u32, u32),
+    content: &'a Value,
+    facts: &ReaderFacts,
+) -> Result<Option<&'a str>> {
+    let Some(stem) = notebook_template(content, facts)? else {
+        return Ok(None);
+    };
+    if stem == "Blank" {
+        return Ok(Some(stem));
+    }
+
+    // The editor supplies the rendered pixels. Firmware 3.29 installs native
+    // .template files rather than the SVG/PNG assets used for offline rendering.
+    #[cfg(not(test))]
+    let dir = std::path::Path::new(
+        crate::workflow::resident_source::original_pdf::saved_notebook::TEMPLATES,
+    );
+    #[cfg(test)]
+    let dir = _root.join("templates");
+    let load = |name: &str| -> Result<Value> {
+        let bytes = super::NativeOutputBackend::read_native_asset(
+            &dir.join(name),
+            1024 * 1024,
+            owner,
+            false,
+        )?
+        .context("installed notebook paper missing")?;
+        Ok(crate::config::inspection::strict_json(&bytes)?)
+    };
+    let registry = load("templates.json")?;
+    if !registry["templates"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|entry| entry["filename"] == stem))
+    {
+        return Ok(None);
+    }
+    let paper = load(&format!("{stem}.template"))?;
+    Ok((paper["orientation"] == "portrait").then_some(stem))
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(super) fn inherited_paper(
+    root: &std::path::Path,
+    owner: (u32, u32),
+    content: &Value,
+    target: &ReaderFacts,
+) -> Result<bool> {
+    let Some(stem) = installed_paper(root, owner, content, target)? else {
+        return Ok(false);
+    };
+    let Some(pair) = target
+        .order()
+        .windows(2)
+        .find(|pair| pair[1] == target.page().page)
+    else {
+        return Ok(false);
+    };
+    let left = ReaderFacts::new(
+        remarkable_open_sdk::PageKey {
+            document: target.page().document,
+            page: pair[0],
+        },
+        target.order().to_vec(),
+    )
+    .map_err(|error| anyhow::anyhow!("inserted page source: {error:?}"))?;
+    Ok(notebook_template(content, &left)? == Some(stem))
+}
+
+fn visible_page<'a>(
+    content: &'a Value,
+    facts: &ReaderFacts,
+    installed: bool,
+) -> Result<Option<(&'a [Value], &'a Value)>> {
     let pages = content["cPages"]["pages"]
         .as_array()
         .context("native page array absent")?;
@@ -31,7 +140,7 @@ pub(super) fn ordinary_page(
         .iter()
         .find(|p| p["id"] == page_id)
         .context("native page absent")?;
-    crate::device::native_page::backing_page(content, pages, page, installed)
+    Ok(Some((pages, page)))
 }
 
 fn order_matches(
@@ -47,12 +156,10 @@ fn order_matches(
             .iter()
             .any(|page| page.get("idx").is_some() || page.get("deleted").is_some())
     {
+        use crate::device::native_page::page_deleted;
         let page_id = facts.page().page.to_string();
         let mut seen_source = false;
         for entry in pages {
-            if let Some(deleted) = entry.get("deleted") {
-                ensure!(deleted["value"].is_boolean(), "unknown page deletion state");
-            }
             if entry["id"]
                 .as_str()
                 .is_some_and(|id| id.eq_ignore_ascii_case(&page_id))
@@ -63,12 +170,17 @@ fn order_matches(
         }
         // Unindexed PDF tables keep their saved array order.
         if !notebook && pages.iter().all(|entry| entry.get("idx").is_none()) {
-            let visible = pages
-                .iter()
-                .filter(|entry| entry["deleted"]["value"] != true);
-            return Ok(visible
-                .map(|entry| entry["id"].as_str().unwrap_or_default())
-                .eq(facts.order().iter().map(ToString::to_string)));
+            let mut expected = facts.order().iter();
+            for entry in pages {
+                if !page_deleted(entry)?
+                    && !expected
+                        .next()
+                        .is_some_and(|id| entry["id"] == id.to_string())
+                {
+                    return Ok(false);
+                }
+            }
+            return Ok(expected.next().is_none());
         }
         let visible = crate::device::native_page::saved_page_order(content)?;
         return Ok(visible.len() == facts.order().len()
@@ -245,6 +357,36 @@ mod tests {
         assert!(!eligible(&content, &source_row, false));
         assert!(!eligible(&content, &deleted_row, true));
 
+        // A one-page notebook on 3.29 retained the removed successor as a
+        // second indexed row with an integer tombstone.
+        let mut saved = json!({
+            "fileType":"notebook", "orientation":"portrait", "zoomMode":"bestFit",
+            "pageCount":1, "cPages":{"pages":[
+                {"id":source.to_string(), "idx":{"value":"ba"}, "template":{"value":"Blank"}},
+                {"id":removed, "idx":{"value":"bb"}, "deleted":{"timestamp":"1:1","value":1}}
+            ]}
+        });
+        assert_eq!(
+            ordinary_page(&saved, &single, true).unwrap(),
+            Some(OrdinaryPage::Notebook)
+        );
+        assert_eq!(
+            crate::device::native_page::ordered_pages(&saved)
+                .unwrap()
+                .len(),
+            1
+        );
+        #[cfg(feature = "installed-resident-output")]
+        assert!(
+            crate::device::native_page::page_marked_deleted(&saved, removed.parse().unwrap())
+                .unwrap()
+        );
+        saved["cPages"]["pages"][0]["deleted"] = json!({"value": 0});
+        assert_eq!(
+            ordinary_page(&saved, &single, true).unwrap(),
+            Some(OrdinaryPage::Notebook)
+        );
+
         let plain_source = json!({"id": source.to_string(), "template": {"value": "Blank"}});
         let plain = json!({"fileType": "notebook", "cPages": {"pages": [plain_source]}});
         assert!(matches_order(&plain, &single, true).unwrap());
@@ -262,7 +404,13 @@ mod tests {
         assert!(!matches_order(&content, &single, true).unwrap());
         assert!(!matches_order(&content, &observed(vec![neighbor, source]), true).unwrap());
         assert!(!matches_order(&content, &both, false).unwrap());
-        for unknown in [Value::Null, json!({}), json!({"value": "unknown"})] {
+        for unknown in [
+            Value::Null,
+            json!({}),
+            json!({"value": "unknown"}),
+            json!({"value": "1"}),
+            json!({"value": 2}),
+        ] {
             content["cPages"]["pages"][1]["deleted"] = unknown;
             assert!(matches_order(&content, &both, true).is_err());
         }

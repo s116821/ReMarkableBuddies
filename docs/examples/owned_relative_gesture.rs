@@ -6,7 +6,7 @@ mod owned {
     use nix::libc;
     use remarkable_reader_buddy::{
         device::{
-            touch::{DiagnosticGestureEmitter, Touch, TriggerCorner},
+            touch::{DiagnosticGestureEmitter, Touch},
             DeviceModel,
         },
         workflow::xochitl_integration::{NavigationDirection, XochitlIntegration},
@@ -281,7 +281,6 @@ mod owned {
             "previous" => (100, 690),
             _ => bail!("Unknown direction"),
         };
-        let touch = Touch::new(true, TriggerCorner::LowerLeft);
         let virtual_path = (0..=15)
             .map(|i| {
                 let offset = (((b - a).abs() as f32) * (i as f32 / 15.0)) as i32;
@@ -291,7 +290,7 @@ mod owned {
         let native_path = virtual_path
             .iter()
             .map(|p| {
-                let (x, y) = touch.diagnostic_native_point((p[0], p[1]));
+                let (x, y) = Touch::diagnostic_rm2_point((p[0], p[1]));
                 [x, y]
             })
             .collect();

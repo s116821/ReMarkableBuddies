@@ -333,6 +333,7 @@ fn actually_inconsistent_imported_pairs_remain_refused() {
             root: p.root.clone(),
             turns: p.turns.clone(),
             sources: p.sources.clone(),
+            bound_history: None,
         };
         let record = if receipt_only {
             Record::Receipt(Receipt {
@@ -345,6 +346,7 @@ fn actually_inconsistent_imported_pairs_remain_refused() {
                     binding: None,
                 },
                 admitted_intent: None,
+                marked_question: None,
             })
         } else {
             Record::RequestEvidence(Box::new(fact))
@@ -371,7 +373,7 @@ fn actually_inconsistent_imported_pairs_remain_refused() {
     }
 }
 
-fn bind_historical_target(ledger: &Ledger, conversation: Uuid) -> BindingReceipt {
+fn bind_historical_target(ledger: &Ledger, conversation: Uuid, origin: &str) -> BindingReceipt {
     let source = Uuid::new_v4();
     let target = Uuid::new_v4();
     let document = Uuid::new_v4();
@@ -398,7 +400,7 @@ fn bind_historical_target(ledger: &Ledger, conversation: Uuid) -> BindingReceipt
         observed_order: vec![source, target],
         persisted_revision: "historical revision".into(),
         observed_ms: 8,
-        evidence_origin: "synthetic".into(),
+        evidence_origin: origin.into(),
     };
     ledger
         .bind(
@@ -419,27 +421,76 @@ fn bind_historical_target(ledger: &Ledger, conversation: Uuid) -> BindingReceipt
 }
 
 #[test]
-fn historical_association_validates_evidence_without_refreshing_operation_heads() {
+fn historical_association_validates_evidence_without_refreshing_operation_heads() -> Result<()> {
     let fixture = Fixture::new();
     let ledger = fixture.ledger();
     let turn = seeded(&ledger, "orbit".into());
     let prepared = prepare(&ledger, &turn);
-    ledger
-        .persist_request_evidence(Uuid::new_v4(), 7, &prepared)
-        .unwrap();
-    let binding = bind_historical_target(&ledger, turn.conversation);
+    ledger.persist_request_evidence(Uuid::new_v4(), 7, &prepared)?;
+    // A later receipt must not hide damage to the first request on reopen.
+    ledger.persist_request_evidence(Uuid::new_v4(), 8, &prepare(&ledger, &turn))?;
+    let binding = bind_historical_target(&ledger, turn.conversation, "synthetic");
+    let other = seeded(&ledger, "eclipse".into());
+    ledger.persist_request_evidence(Uuid::new_v4(), 7, &prepare(&ledger, &other))?;
+
+    let inspect = |ledger: &Ledger| {
+        ledger.inspect_page_association(
+            turn.conversation,
+            binding.observed_document,
+            binding.observed_page,
+        )
+    };
     let before = OPERATION_SNAPSHOTS.with(|count| count.get());
+    let original = inspect(&ledger)?;
     assert!(matches!(
-        ledger
-            .inspect_page_association(
-                turn.conversation,
-                binding.observed_document,
-                binding.observed_page,
-            )
-            .unwrap(),
-        HistoricalPageAssociationInspection::HistoricalCandidate(_)
+        &original,
+        HistoricalPageAssociationInspection::HistoricalCandidate(candidate)
+            if candidate.receipt() == &binding
     ));
+    drop(ledger);
+    let reopened = fixture.ledger();
+    assert_eq!(inspect(&reopened)?, original);
+
+    // Damage only the superseded root pinned by the original request, keeping its size.
+    let path = fixture
+        .0
+        .join("data/generations")
+        .join(prepared.capture.generation.to_string())
+        .join("objects")
+        .join(&prepared.root.object.sha256);
+    let mut bytes = std::fs::read(&path)?;
+    bytes[0] ^= 1;
+    std::fs::write(path, bytes)?;
+    assert_eq!(
+        inspect(&reopened).unwrap_err().to_string(),
+        "pinned bytes changed"
+    );
     assert_eq!(OPERATION_SNAPSHOTS.with(|count| count.get()), before);
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn saved_notebook_only_excludes_established_installed_buddy_ownership() -> Result<()> {
+    for origin in ["synthetic", "installed-native-guarded-v1"] {
+        let fixture = Fixture::new();
+        let ledger = fixture.ledger();
+        let turn = seeded(&ledger, "orbit".into());
+        let binding = bind_historical_target(&ledger, turn.conversation, origin);
+        let result = ledger.notebook_page_associations(
+            binding.observed_document,
+            &binding.observed_order,
+            || Ok(()),
+        );
+        if origin == "synthetic" {
+            assert!(result.is_err());
+        } else {
+            let associations = result?;
+            assert_eq!(associations.len(), 1);
+            assert_eq!(associations[0].receipt(), &binding);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -453,7 +504,7 @@ fn historical_association_refuses_orphan_and_replaced_evidence_receipt() {
         ledger
             .persist_request_evidence(operation, 7, &prepared)
             .unwrap();
-        let binding = bind_historical_target(&ledger, turn.conversation);
+        let binding = bind_historical_target(&ledger, turn.conversation, "synthetic");
         if orphan {
             let mut fact = ledger
                 .request_evidence(turn.conversation, turn.id, operation)

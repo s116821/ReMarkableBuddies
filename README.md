@@ -28,6 +28,32 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 - **On-Device Rendering**: Displays question and answer directly on your reMarkable tablet
 - **Answer Page Detection**: Reopens a conversation by its notebook and page IDs. Standalone Reader uses a prepared blank page.
 
+**Before your first question in the combined preview**, check the
+[API key on the tablet](#reader-shows-my-question-but-no-answer). By default,
+Buddy can answer directly or search the web when the question needs it.
+
+**In the combined preview**, [Writer](#using-writer-on-the-tablet) also
+accepts a single highlight without a circle. Highlight one passage and write
+“Make a note about only the highlighted passage” beside it. Check **About**
+to see what Buddy selected. To send it directly to a configured destination,
+write “Save a note about only the highlighted passage” instead.
+
+### Handwritten question marks
+
+On a source page, a handwritten `?` anywhere in your question marks the
+associated fragment. Use the same lower-right hold to submit. Buddy saves the
+wording it read and the region of the screenshot for later correction. If the
+fragment is readable but Buddy cannot answer, it can send the saved question
+alone to the Buddy page when page output is available.
+
+Automatic question erasure remains disabled in the standard installation.
+The mark gives permission for a future question-only erase after capture,
+without a separate confirmation prompt. Your source handwriting, circles,
+highlights, and underlying content stay in place today.
+
+Tablet support and live handwriting recognition still require qualification.
+See [the technical notes](docs/TECHNICAL.md#marked-questions-and-erasure).
+
 ## Using Reader on the tablet
 
 Use the signed resident installation or the stock notebook Reader preview
@@ -51,6 +77,33 @@ then does it ask the model to read your handwriting and answer. This order
 shipped in v0.80.1 and also applies to the combined Reader/Writer preview.
 [v0.80.1 release](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.80.1) · [Page-opening checks](https://github.com/s116821/ReMarkableBuddies/pull/364)
 
+### Continuing a conversation in the combined preview
+
+**Find the input.** With the [Return shortcut](docs/package-build-inputs.md#return-shortcut)
+enabled, **Type below · Return to send** can appear beside the title when
+the input is empty and there’s room. Type on the line below the title.
+The hint can disappear as soon as you tap the field or start typing.
+
+**If Return leaves your draft in place**, try shortening the message. The
+editor accepts math symbols and curly quotes. A question can use up to
+4,096 UTF-8 bytes if the exchange fits on the page. The older keyboard
+fallback can echo only 508 characters. Buddy keeps the draft for editing.
+
+**Correct a misreading.** If Buddy reads the divisor as 8, send “I wrote
+24 divided by 6” as a new message. The original exchange stays below it.
+Editing the old question sends nothing. A follow-up alone does not save a
+handwriting example.
+
+**Start without a handwritten question.** In a local or shared notebook in the RM2 editor preview,
+place three fingers together on the open notebook page. Hold still for two
+seconds, then lift them together. Buddy opens the linked conversation if one
+exists. Otherwise it inserts an empty conversation immediately to the right.
+Opening it sends nothing to the model. With the [Return shortcut](docs/package-build-inputs.md#return-shortcut)
+enabled, type your first question under the heading and press Return.
+The three-finger gesture still needs verification on the tablet.
+
+### Switching notebooks and using standalone Reader
+
 In the combined preview, if you switch notebooks after Buddy accepts the
 question, it saves the reply with the original conversation. This behavior
 passed application tests and awaits verification on the tablet.
@@ -66,7 +119,7 @@ Answers can use surrounding page content and general knowledge. Values attribute
 to the page should match what is written there. The default model is
 `gpt-5.6-terra`. Use `--model` to override it.
 
-With web research off, the combined preview can answer this example in two model
+With automatic search, the combined preview can answer this example in two model
 calls. The first reads the request and identifies the circled subject. The
 second answers. Earlier Reader builds used a separate handwriting verification
 call. [Combined preview results](https://github.com/s116821/ReMarkableBuddies/pull/330#issuecomment-7448196171) · [Earlier verification and cost](https://github.com/s116821/ReMarkableBuddies/pull/10#issuecomment-5687876514)
@@ -251,7 +304,9 @@ export OPENAI_API_KEY=your-key-here
 
 ### Environment Variables
 
-- `OPENAI_API_KEY`: Your OpenAI API key (required)
+- `OPENAI_API_KEY` overrides the saved key for ordinary model calls.
+  [Required web research](#reader-shows-my-question-but-no-answer) uses
+  the protected file on the tablet.
 - `OPENAI_BASE_URL`: Custom API endpoint (optional)
 
 ### Command Line Options
@@ -558,8 +613,31 @@ cargo check --all-targets --all-features
 ### "No xochitl process found"
 Make sure your reMarkable is not in sleep mode and has a document open.
 
-### "OPENAI_API_KEY not set"
-Set the environment variable: `export OPENAI_API_KEY=your-key`
+### Reader shows my question but no answer
+
+With **Automatic**, the default OpenAI model can use web search in the answer
+request itself. Handwriting recognition has no search tool. Other endpoints
+and unsupported models answer directly. If you explicitly selected **Required**,
+the separate lookup needs a protected key file and a failed lookup stops the
+answer. Connect the tablet to Manager and open **Settings → Model connection → API key**.
+
+1. Under **Credential file reference setup**, choose **Edit file reference**.
+   Keep an existing reference. If absent, choose **Set new private reference**,
+   enter a file name such as `openai`, and select **Save credential reference**.
+   Never put the key itself in the name field.
+2. Choose **Edit API key**. If the file is absent, choose **Install new file**,
+   enter the key and select **Save credential file**. Reopen the editor to
+   check for **Saved file: present**. This confirms storage only.
+
+Web research uses the standard OpenAI endpoint. To skip web searches, choose
+**Settings → Research → Edit research preference → Disabled**, then
+**Save research preference**. Manager saves settings without restarting
+Buddy or checking authentication. Make sure Buddy has loaded the saved
+configuration before retrying.
+
+For one question, include “No web” or “Don't use the internet” in your
+message. To keep search off for every request, use **Disabled**. The model
+still needs a working connection and key. See [research settings](docs/saved-research-policy.md).
 
 ### "No outlined regions found"
 - Make sure you've drawn a closed shape around content (circle, rectangle, or any outline)

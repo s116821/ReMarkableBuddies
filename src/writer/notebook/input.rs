@@ -251,6 +251,7 @@ mod linux {
             let receipt = f.0.join("fifo-refusal-receipt");
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
+                    "--ignored",
                     "--exact",
                     "writer::notebook::input::linux::tests::fifo_swap_child",
                     "--nocapture",
@@ -291,6 +292,7 @@ mod linux {
             }
         }
         #[test]
+        #[ignore = "subprocess for the FIFO replacement test"]
         fn fifo_swap_child() {
             if std::env::var_os("RMB_NOTEBOOK_FIFO_CHILD").is_none() {
                 return;

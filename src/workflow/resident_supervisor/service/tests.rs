@@ -155,24 +155,6 @@ fn stable_observation_only_ignores_dependency_order_and_preserves_raw_evidence()
     }
 }
 
-#[test]
-fn stock_start_is_fixed_nonblocking_and_never_replaces_a_job() {
-    let command = start_command();
-    assert_eq!(command.get_program(), "/bin/systemctl");
-    assert_eq!(
-        command.get_args().collect::<Vec<_>>(),
-        [
-            "--system",
-            "--no-pager",
-            "--no-ask-password",
-            "--no-block",
-            "--job-mode=fail",
-            "start",
-            "--",
-            "xochitl.service",
-        ]
-    );
-}
 fn cleared(mut snapshot: Snapshot) -> Snapshot {
     for (key, value) in [
         ("InvocationID", ""),
@@ -340,217 +322,24 @@ fn policy_or_identity_transition_inside_bracket_refuses() {
     assert_eq!(s.policy().property("KillMode"), Some("control-group"));
 }
 
-fn python(code: &str) -> Command {
-    let mut cmd = Command::new("/usr/bin/python3");
-    cmd.args(["-S", "-c", code]);
-    cmd
-}
-#[test]
-fn owned_command_preserves_output_and_clears_environment() {
-    let mut cmd = python("import os,sys; assert 'SHOULD_BE_REMOVED' not in os.environ; assert os.environ['LANG']=='C'; sys.stdout.write('observed=λ\\n')");
-    cmd.env("SHOULD_BE_REMOVED", "yes");
-    assert_eq!(
-        run(cmd, Instant::now() + Duration::from_secs(2)).unwrap(),
-        "observed=λ\n".as_bytes()
-    );
-    let args: Vec<_> = command("-Hremote.service")
-        .get_args()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(&args[args.len() - 2..], ["--", "-Hremote.service"]);
-}
-#[test]
-fn owned_command_faults_are_bounded_and_reaped() {
-    for (code, milliseconds, cause) in [
-        (
-            "import time; time.sleep(10)",
-            400,
-            "service observation deadline expired",
-        ),
-        (
-            "import sys; sys.exit(71)",
-            2000,
-            "service command exited unsuccessfully",
-        ),
-        (
-            "import sys; sys.stderr.write('error')",
-            2000,
-            "service command wrote stderr",
-        ),
-        (
-            "import sys; sys.stdout.write('x'*17000)",
-            2000,
-            "command output exceeds bound",
-        ),
-    ] {
-        let start = Instant::now();
-        let error = run(python(code), start + Duration::from_millis(milliseconds)).unwrap_err();
-        let failure = error
-            .downcast_ref::<CommandFailure>()
-            .expect("spawned child diagnostic");
-        assert!(failure.reaped, "{failure:?}");
-        assert_eq!(failure.error.to_string(), cause, "{code}: {failure:?}");
-        assert_eq!(
-            failure
-                .error
-                .downcast_ref::<crate::workflow::resident_request::DeadlineExpired>()
-                .is_some(),
-            milliseconds == 400
-        );
-        assert!(!std::path::Path::new(&format!("/proc/{}", failure.pid)).exists());
-        assert!(start.elapsed() < Duration::from_millis(milliseconds) + Duration::from_secs(3));
-    }
-    assert!(run(python("raise Exception('must not run')"), Instant::now()).is_err());
-}
-
 #[test]
 fn internal_service_budget_is_not_a_caller_deadline() {
-    let start = Instant::now();
-    let error = run(
-        python("import time; time.sleep(10)"),
-        start + Duration::from_secs(5),
-    )
-    .unwrap_err();
-    let failure = error.downcast_ref::<CommandFailure>().unwrap();
-    assert!(failure.reaped);
-    assert_eq!(
-        failure.error.to_string(),
-        "service observation internal timeout"
-    );
-    assert!(failure
-        .error
-        .downcast_ref::<crate::workflow::resident_request::DeadlineExpired>()
-        .is_none());
-    assert!(!std::path::Path::new(&format!("/proc/{}", failure.pid)).exists());
-    assert!(start.elapsed() < Duration::from_secs(5));
-}
-
-#[test]
-fn both_pipe_eofs_do_not_replace_process_exit() {
-    let f = Fixture::new();
-    let marker = f.lease_dir().join("pipes-closed");
-    let mut command = python("import os,sys,time; os.close(1); os.close(2); open(sys.argv[1],'x').write('closed'); time.sleep(10)");
-    command.arg(&marker);
-    let start = Instant::now();
-    let error = run(command, start + Duration::from_secs(2)).unwrap_err();
-    let failure = error.downcast_ref::<CommandFailure>().unwrap();
-    assert_eq!(std::fs::read(&marker).unwrap(), b"closed");
-    assert_eq!(
-        failure.error.to_string(),
-        "service observation deadline expired"
-    );
-    assert!(failure.reaped, "{failure:?}");
-    assert!(!std::path::Path::new(&format!("/proc/{}", failure.pid)).exists());
-    assert!(start.elapsed() < Duration::from_secs(5));
-}
-
-#[test]
-fn stock_stop_is_fixed_nonblocking_and_never_replaces_a_job() {
-    let command = stop_command();
-    assert_eq!(command.get_program(), "/bin/systemctl");
-    assert_eq!(
-        command.get_args().collect::<Vec<_>>(),
-        [
-            "--system",
-            "--no-pager",
-            "--no-ask-password",
-            "--no-block",
-            "--job-mode=fail",
-            "stop",
-            "--",
-            "xochitl.service"
-        ]
-    );
-}
-
-#[test]
-fn observation_progress_cancels_pending_child_and_reaps_it() {
-    let fixture = Fixture::new();
-    let marker = fixture.lease_dir().join("progress-child-ready");
-    let mut command =
-        python("import sys,time; open(sys.argv[1],'x').write('ready'); time.sleep(10)");
-    command.arg(&marker);
-    let start = Instant::now();
-    let error = run_with_progress(command, start + Duration::from_secs(3), &mut || {
-        ensure!(!marker.exists(), "caller canceled after child started");
-        Ok(())
-    })
-    .unwrap_err();
-    let failure = error.downcast_ref::<CommandFailure>().unwrap();
-    assert!(failure.reaped, "{failure:?}");
-    assert_eq!(
-        failure.error.to_string(),
-        "caller canceled after child started"
-    );
-    assert!(!std::path::Path::new(&format!("/proc/{}", failure.pid)).exists());
-    assert!(start.elapsed() < Duration::from_secs(3));
-}
-
-#[test]
-fn observation_progress_refuses_before_spawn_and_during_observation() {
-    let error = run_with_progress(
-        python("raise Exception('must not spawn')"),
-        Instant::now() + Duration::from_secs(1),
-        &mut || anyhow::bail!("cancel before spawn"),
-    )
-    .unwrap_err();
-    assert_eq!(error.to_string(), "cancel before spawn");
-    assert!(error.downcast_ref::<CommandFailure>().is_none());
-    let mut checks = 0;
-    let error = run_with_progress(
-        python("print('result')"),
-        Instant::now() + Duration::from_secs(3),
-        &mut || {
-            checks += 1;
-            ensure!(checks < 2, "cancel during observation");
-            Ok(())
-        },
-    )
-    .unwrap_err();
-    let failure = error.downcast_ref::<CommandFailure>().unwrap();
-    assert!(failure.reaped);
-    assert_eq!(failure.error.to_string(), "cancel during observation");
-}
-
-#[test]
-fn observation_progress_withholds_output_after_helper_was_reaped() {
-    let fixture = Fixture::new();
-    let directory = fixture.lease_dir();
-    let marker = directory.join("delivery-child-pid");
-    let release = directory.join("delivery-child-release");
-    let mut command = python(
-        "import os,sys,time; os.write(1,b'withhold this reply'); os.close(1); os.close(2); open(sys.argv[1],'x').write(str(os.getpid()))\nwhile not os.path.exists(sys.argv[2]): time.sleep(0.005)",
-    );
-    command.arg(&marker).arg(&release);
-    let mut ready_checks = 0;
-    let error = run_with_progress(
-        command,
-        Instant::now() + Duration::from_secs(3),
-        &mut || {
-            if let Ok(text) = std::fs::read_to_string(&marker) {
-                if let Ok(pid) = text.parse::<u32>() {
-                    // Both pipes were closed before readiness. Permit a full
-                    // polling pass to drain EOF before allowing child exit, so
-                    // cancellation after reap must be the final delivery check.
-                    ready_checks += 1;
-                    if ready_checks == 2 {
-                        std::fs::write(&release, b"exit")?;
-                    }
-                    ensure!(
-                        std::path::Path::new(&format!("/proc/{pid}")).exists(),
-                        "cancel after helper reaped"
-                    );
-                }
-            }
-            Ok(())
-        },
-    )
-    .unwrap_err();
-    let failure = error.downcast_ref::<CommandFailure>().unwrap();
-    assert!(failure.reaped);
-    assert_eq!(failure.error.to_string(), "cancel after helper reaped");
-    assert_eq!(
-        std::fs::read_to_string(marker).unwrap(),
-        failure.pid.to_string()
-    );
+    use crate::workflow::resident_request::DeadlineExpired;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let now = Instant::now();
+    let future = now + Duration::from_secs(5);
+    for (caller, internal, caller_expired) in [(future, now, false), (now, future, true)] {
+        let error = native_bus::wait(
+            &runtime,
+            caller,
+            internal,
+            &mut || Ok(()),
+            std::future::pending::<zbus::Result<()>>(),
+        )
+        .unwrap_err();
+        assert_eq!(error.is::<DeadlineExpired>(), caller_expired);
+    }
 }

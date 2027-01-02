@@ -450,6 +450,28 @@ fn bounded_reads_and_trusted_artifact_paths_refuse_unsafe_inputs() {
 }
 
 #[test]
+fn live_pins_recheck_sibling_names_and_shared_parents() {
+    // Stable Linux kernel attributes exercise the real directory walk without
+    // elevated privileges or writing anything under a protected parent.
+    let mut pins = [
+        Pinned::open(Path::new("/proc/sys/kernel/osrelease")).unwrap(),
+        Pinned::open(Path::new("/proc/sys/kernel/ostype")).unwrap(),
+    ];
+    live_pins_current(&pins).unwrap();
+
+    let mut parents = PulseParents::open(&pins).unwrap();
+    assert_eq!(parents.0.len(), 4);
+    parents.0.get_mut(Path::new("/proc/sys")).unwrap().1.inode ^= 1;
+    assert!(parents.confirm().is_err());
+    drop(parents);
+
+    pins[1].path = pins[0].path.clone();
+    assert!(live_pins_current(&pins).is_err());
+    pins[1].path = PathBuf::from("/tmp/invalid");
+    assert!(PulseParents::open(&pins).is_err());
+}
+
+#[test]
 fn nested_policy_json_rejects_duplicate_missing_and_unknown_fields() {
     #[derive(Deserialize)]
     struct Policy {
@@ -670,6 +692,17 @@ fn helper_requires_actual_main_process_invocation_and_oneshot_start() {
             "{key}"
         );
     }
+}
+
+#[test]
+fn compiled_resident_platform_matches_packaged_policy() {
+    let policy: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../cicd/deploy/rm2-resident/policy.json"
+    ))
+    .unwrap();
+    let (firmware, kernel) = RM2_RESIDENT_PLATFORM;
+    assert_eq!(policy["firmware"].as_str(), Some(firmware));
+    assert_eq!(policy["kernel"].as_str(), Some(kernel));
 }
 
 #[test]

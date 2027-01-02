@@ -138,6 +138,7 @@ fn frozen(root: &TemporaryRoot) -> Result<rr::FrozenResearchContext> {
             capability_revision: "authored".into(),
             evidence_procedure: "synthetic-marker-not-handwriting".into(),
         },
+        stock_page_order: None,
         width: 2,
         height: 3,
         purpose: "authored marker only, not handwriting or native evidence".into(),

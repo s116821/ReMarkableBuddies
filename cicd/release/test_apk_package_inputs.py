@@ -15,12 +15,29 @@ from unittest.mock import patch
 
 import apk_builder as builder
 import apk_package_inputs as consumer
-from apk_contract import Refusal, RM2_SDK_SHA, SDK_REPOSITORY, rm2_tools
+from apk_contract import Refusal, RM2_QT_TAG, RM2_SDK_SHA, SDK_REPOSITORY, rm2_tools
+from apk_payload import QT_PINS, stage_resident_tools
 from apk_source_build import sha
 import test_apk_build_inputs as fixtures
 
 
 class PackageInputs(unittest.TestCase):
+    def test_qt_tools_must_match_pins_compiled_into_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            pins = source / 'cicd/deploy/rm2-resident'
+            pins.mkdir(parents=True)
+            for name in QT_PINS:
+                (pins / name).write_bytes((rm2_tools() / name).read_bytes())
+            stage_resident_tools(source, source, RM2_QT_TAG)
+            for name in QT_PINS:
+                modules = source / name
+                modules.mkdir()
+                (pins / name).write_bytes(b'0' * 64)
+                with self.subTest(pin=name), self.assertRaisesRegex(Refusal, name):
+                    stage_resident_tools(modules, source, RM2_QT_TAG)
+                (pins / name).write_bytes((rm2_tools() / name).read_bytes())
+
     def test_pinned_bundle_must_match_recovery_stock_ui(self):
         payload = runpy.run_path(str(rm2_tools() / 'build_payload.py'))
         sdk_files = {name: b'fixture' for name in payload['SDK_FILES']}

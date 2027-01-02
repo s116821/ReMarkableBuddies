@@ -3,6 +3,9 @@
 //! independent stock recovery. Protocol Ready confers no Reader/write capability.
 mod read_only;
 pub use read_only::{ReadOnlyAdmission, ReadOnlyRequest};
+#[cfg(feature = "development-rm1-observation")]
+#[doc(hidden)]
+pub mod rm1_fixture;
 
 use super::resident_client::{self, ConnectionFailure, ResidentConnection};
 use super::resident_request::{self, integrity};
@@ -20,7 +23,7 @@ use std::{
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -33,6 +36,22 @@ const CLEANUP: Duration = Duration::from_secs(2);
 
 mod companion;
 pub use companion::Profile as CompanionProfile;
+
+// Ordinary Launch fields cannot select the isolated test application.
+#[derive(Clone, Copy)]
+enum LaunchMode {
+    Ordinary,
+    #[cfg(feature = "development-rm1-observation")]
+    Rm1Fixture,
+}
+
+/// Broker queries, draft subscription sends and offer reads use ownership
+/// pulses inside the exchange. Both edges and all edit checks stay full.
+#[derive(Clone, Copy)]
+pub(super) enum ConnectionCheck {
+    Session,
+    Poll,
+}
 
 /// Expected bytes from independently reviewed delivery, never peer assertions.
 pub struct Artifact {
@@ -191,7 +210,24 @@ impl ResidentRuntime {
         input: Launch,
         deadline: Instant,
         decorate: impl FnOnce(&mut Command),
+        admit: impl FnMut(Instant, bool) -> Result<()>,
+    ) -> std::result::Result<Self, StartupFailure> {
+        Self::launch_selected(
+            store,
+            input,
+            deadline,
+            decorate,
+            admit,
+            LaunchMode::Ordinary,
+        )
+    }
+    fn launch_selected(
+        store: Arc<Store>,
+        input: Launch,
+        deadline: Instant,
+        decorate: impl FnOnce(&mut Command),
         mut admit: impl FnMut(Instant, bool) -> Result<()>,
+        mode: LaunchMode,
     ) -> std::result::Result<Self, StartupFailure> {
         let path = input.directory.clone();
         let prepare = || -> Result<Prepared> {
@@ -201,7 +237,7 @@ impl ResidentRuntime {
             resident_client::ordinary_close::require_unused(&store)?;
             #[cfg(feature = "development-native-close")]
             resident_client::ordinary_reopen::require_unused(&store)?;
-            Prepared::new(input, deadline)
+            Prepared::new(input, deadline, mode)
         };
         let mut prepared = prepare().map_err(|error| StartupFailure {
             directory: path.clone(),
@@ -333,13 +369,13 @@ impl ResidentRuntime {
     fn sample_companion(
         &mut self,
         deadline: Instant,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
     ) -> Result<bool> {
         let Some(mut companion) = self.prepared.companion.take() else {
             return Ok(true);
         };
-        let result = companion.observe(deadline, &mut || {
-            progress()?;
+        let result = companion.observe(deadline, &mut |step| {
+            progress(step)?;
             self.prepared.current(false).map_err(integrity)?;
             self.check_child().map_err(integrity)?;
             before(deadline)
@@ -350,7 +386,7 @@ impl ResidentRuntime {
     fn observe_companion(
         &mut self,
         deadline: Instant,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
     ) -> Result<()> {
         let result = self.sample_companion(deadline, progress).and_then(|ready| {
             ensure!(ready, "owned companion is not broker ready");
@@ -368,7 +404,7 @@ impl ResidentRuntime {
     ) -> Result<()> {
         loop {
             before(deadline)?;
-            if self.sample_companion(deadline, &mut || admit(deadline))? {
+            if self.sample_companion(deadline, &mut |_| admit(deadline))? {
                 return Ok(());
             }
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
@@ -385,6 +421,24 @@ impl ResidentRuntime {
             .as_mut()
             .context("resident connection absent")
     }
+    // Readiness is advisory. Only the fully admitted read can return a draft.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn draft_ready(&mut self) -> Result<bool> {
+        self.connection
+            .as_mut()
+            .context("Editor wait closed")?
+            .draft_ready()
+    }
+
+    // The editor wait uses a fresh connection exclusively for a draft and its
+    // receipt. Its durable journal reservation is independent of navigation.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn retire_draft(&mut self) {
+        if let Some(mut connection) = self.connection.take() {
+            let _ = connection.close();
+        }
+    }
+
     pub fn identity(&self) -> &RuntimeIdentity {
         &self.prepared.identity
     }
@@ -402,6 +456,29 @@ impl ResidentRuntime {
         progress: &mut dyn FnMut() -> Result<()>,
         action: impl FnOnce(&mut ResidentConnection, &mut dyn FnMut() -> Result<()>) -> Result<T>,
     ) -> Result<T> {
+        self.with_connection_checks(
+            deadline,
+            false,
+            &mut |_| progress(),
+            ConnectionCheck::Session,
+            action,
+        )
+    }
+
+    pub(super) fn with_connection_checks<T>(
+        &mut self,
+        deadline: Instant,
+        reconnect: bool,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
+        during: ConnectionCheck,
+        action: impl FnOnce(&mut ResidentConnection, &mut dyn FnMut() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
+        // Reconnecting retires the current socket. On an existing connection
+        // the broker (if present) and the action already check before use.
+        if reconnect {
+            progress(ConnectionCheck::Session)?;
+            self.reconnect_with_checks(deadline, progress)?;
+        }
         self.observe_companion(deadline, progress)?;
         let Self {
             child,
@@ -409,21 +486,21 @@ impl ResidentRuntime {
             prepared,
             ..
         } = self;
-        let mut checked = || {
+        let mut checked = |step| {
             before(deadline)?;
-            progress()?;
+            progress(step)?;
             prepared.current(true).map_err(integrity)?;
             check_children(child, prepared).map_err(integrity)?;
             before(deadline)
         };
-        checked()?;
+        checked(ConnectionCheck::Session)?;
         let connection = connection
             .as_mut()
             .context("resident connection absent; reconnect explicitly")?;
-        let result = action(connection, &mut checked)?;
+        let result = action(connection, &mut || checked(during))?;
         // A journal outcome can take time after SDK response completion. Reject
         // stale caller delivery without changing that retained historical result.
-        checked()?;
+        checked(ConnectionCheck::Session)?;
         self.observe_companion(deadline, progress)?;
         Ok(result)
     }
@@ -445,6 +522,14 @@ impl ResidentRuntime {
         &mut self,
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.reconnect_with_checks(deadline, &mut |_| progress())
+    }
+
+    pub(super) fn reconnect_with_checks(
+        &mut self,
+        deadline: Instant,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
     ) -> Result<()> {
         self.retire_connection();
         before(deadline)?;
@@ -468,7 +553,7 @@ impl ResidentRuntime {
             OperationId(nonce()),
             deadline,
             &mut || {
-                progress()?;
+                progress(ConnectionCheck::Session)?;
                 self.prepared.current(true).map_err(integrity)?;
                 self.check_child().map_err(integrity)?;
                 before(deadline)
@@ -484,7 +569,7 @@ impl ResidentRuntime {
                 }
                 Err(error) => error,
             })?;
-        progress()?;
+        progress(ConnectionCheck::Session)?;
         self.prepared.current(true).map_err(integrity)?;
         self.check_child().map_err(integrity)?;
         self.observe_companion(deadline, progress)?;
@@ -582,12 +667,28 @@ impl Drop for ResidentRuntime {
 }
 
 impl Prepared {
-    fn new(input: Launch, deadline: Instant) -> Result<Self> {
+    fn new(input: Launch, deadline: Instant, mode: LaunchMode) -> Result<Self> {
         before(deadline)?;
         ensure!(
             deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(60),
             "resident startup bound exceeds 60 seconds"
         );
+        let qt_plugin = match mode {
+            LaunchMode::Ordinary => input.companion.as_ref().and_then(|profile| {
+                use crate::workflow::resident_supervisor::service::vendor::CompanionIdentity;
+                (profile.identity == CompanionIdentity::QtEditorPreview).then_some("buddyeditor")
+            }),
+            #[cfg(feature = "development-rm1-observation")]
+            LaunchMode::Rm1Fixture => {
+                ensure!(
+                    input.companion.is_none()
+                        && input.environment.is_empty()
+                        && input.arguments.is_empty(),
+                    "RM1 fixture requires an isolated launch"
+                );
+                Some("buddyobserve")
+            }
+        };
         let environment = environment(&input.environment)?;
         ensure!(
             input.arguments.len() <= 16,
@@ -643,6 +744,15 @@ impl Prepared {
             directory.metadata.uid() == uid && directory.metadata.mode() & 0o7777 == 0o700,
             "resident directory permissions changed"
         );
+        // Qt discovers generic plugins below a search root. Give only this
+        // editor the new private session directory, never a global plugin path.
+        let adapter_path = if let Some(key) = qt_plugin {
+            let generic = input.directory.join("generic");
+            DirBuilder::new().mode(0o700).create(&generic)?;
+            generic.join(format!("lib{key}.so"))
+        } else {
+            input.directory.join("adapter.so")
+        };
         let artifacts = vec![
             copy_artifact(
                 &input.profile,
@@ -662,7 +772,7 @@ impl Prepared {
             )?,
             copy_artifact(
                 &input.adapter,
-                &input.directory.join("adapter.so"),
+                &adapter_path,
                 32 * 1024 * 1024,
                 0o400,
                 uid,
@@ -712,12 +822,38 @@ impl Prepared {
             .current_dir("/")
             .env_clear()
             .envs(environment)
-            .env("LD_PRELOAD", &artifacts[2].path)
-            .env("LD_BIND_NOW", "1")
-            .env("RSDK_ACTIVATION_DIRECTORY", &input.directory)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
+        #[cfg(feature = "development-rm1-observation")]
+        if matches!(mode, LaunchMode::Rm1Fixture) {
+            command
+                .stdin(Stdio::piped())
+                .arg("--child")
+                .env("PATH", "/usr/bin:/bin")
+                .env("LANG", "C.UTF-8")
+                .env("HOME", parent.join("home"))
+                .env("TMPDIR", parent.join("tmp"))
+                .env("XDG_RUNTIME_DIR", parent.join("run"))
+                .env("QT_QPA_PLATFORM", "offscreen")
+                .env("QT_QUICK_BACKEND", "software")
+                .env("QML_DISABLE_DISK_CACHE", "1");
+        }
+        if let Some(key) = qt_plugin {
+            let path = input
+                .directory
+                .to_str()
+                .context("invalid Qt session directory")?;
+            command
+                .env("QT_PLUGIN_PATH", &input.directory)
+                .arg("-plugin")
+                .arg(format!("{key}:{path}"));
+        } else {
+            command
+                .env("LD_PRELOAD", &artifacts[2].path)
+                .env("LD_BIND_NOW", "1")
+                .env("RSDK_ACTIVATION_DIRECTORY", &input.directory);
+        }
         let identity = RuntimeIdentity {
             profile_sha256: input.profile.sha256,
             executable_sha256: input.executable.sha256,
@@ -760,16 +896,18 @@ impl Prepared {
         self.admission.current()?;
         if consumed {
             let claimed = fs::symlink_metadata(self.directory.path.join("admission.consumed"))?;
+            // The admission has a fixed size. Read it in place without seeking
+            // or growing a buffer on every input and transport callback.
+            let mut actual = [0; 168];
+            self.admission.file.read_exact_at(&mut actual, 0)?;
             let original = self.admission.file.metadata()?;
             ensure!(
-                same_file(&original, &claimed) && original.nlink() == 2 && claimed.nlink() == 2,
+                same_file(&original, &claimed)
+                    && original.size() == actual.len() as u64
+                    && original.nlink() == 2
+                    && claimed.nlink() == 2,
                 "resident admission consumption mismatch"
             );
-            self.admission.file.seek(SeekFrom::Start(0))?;
-            let mut actual = Vec::new();
-            (&mut self.admission.file)
-                .take(169)
-                .read_to_end(&mut actual)?;
             ensure!(
                 actual == self.admission_bytes,
                 "resident admission bytes changed"
@@ -1151,7 +1289,7 @@ fn process_start(pid: u32) -> Result<u64> {
     ensure!(value != 0, "empty process incarnation");
     Ok(value)
 }
-fn boot_ms() -> Result<u64> {
+pub(super) fn boot_ms() -> Result<u64> {
     let mut value = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -1170,6 +1308,16 @@ fn boot_ms() -> Result<u64> {
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+/// The page creation receipt is durable even if the next read is interrupted.
+#[derive(Debug)]
+pub(crate) struct SelectionAfterInsert;
+
+impl std::fmt::Display for SelectionAfterInsert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("observing selection after insertion")
+    }
+}
 
 impl ResidentRuntime {
     /// Closed journaled insertion dispatcher. A separately admitted output

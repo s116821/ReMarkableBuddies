@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 import apk_build_inputs as inputs
 from apk_contract import (DRIVE_CLIENT_ID_ENV, Refusal, RM2_BINARY, RM2_FEATURE, RM2_PROFILE,
-                          RM2_SDK_SHA, SDK_REPOSITORY)
+                          RM2_QT_TAG, RM2_SDK_RELEASES, SDK_REPOSITORY)
 from test_apk_contract import PUBLIC_TEST_ID, specimen
 import apk_source_build
 
@@ -28,8 +28,9 @@ class BuildInputs(unittest.TestCase):
             metadata = specimen()
             metadata['binary'].update(bytes=path.stat().st_size,
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            sdk_tag = kwargs.get('sdk_tag') or 'v0.2.0'
             metadata['sdk'] = dict(ref_kind='tagged-git', repository=SDK_REPOSITORY,
-                sha=RM2_SDK_SHA, tag='v0.2.0', manifest_sha256='a'*64)
+                sha=RM2_SDK_RELEASES[sdk_tag], tag=sdk_tag, manifest_sha256='a'*64)
             if kwargs['rm2_resident']:
                 metadata['cargo']['features'] = [RM2_FEATURE]
                 metadata['build'].update(profile=RM2_PROFILE,
@@ -43,8 +44,10 @@ class BuildInputs(unittest.TestCase):
             return path, metadata, {'fixture_only': True, 'sdk_release_source':self.sdk_proof()}
         return build
 
-    def emit(self, root):
+    def emit(self, root, sdk_tag=None):
         args = self.arguments(root)
+        if sdk_tag is not None:
+            args.sdk_tag = sdk_tag
         identity = specimen()['source']
         with patch('apk_build_inputs.producer_identity'), \
              patch('apk_build_inputs.source_snapshot', return_value={'source':identity}), \
@@ -55,15 +58,18 @@ class BuildInputs(unittest.TestCase):
         return args, receipt
 
     def test_frozen_roundtrip_and_no_reuse(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            args, receipt = self.emit(root)
-            self.assertEqual(inputs.verify(args.output,args.tag,args.source_sha,args.producer_sha), receipt)
-            self.assertEqual(receipt['eligibility'], 'not-qualified')
-            self.assertFalse((args.output/'completion-pending.json').exists())
-            with patch('apk_build_inputs.build') as build, self.assertRaisesRegex(Refusal,'fresh output'):
-                inputs.produce(args)
-            build.assert_not_called()
+        for tag in (None, RM2_QT_TAG):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as directory:
+                args, receipt = self.emit(Path(directory), tag)
+                for arch, _ in inputs.TARGETS:
+                    metadata = inputs.parse_build((args.output / arch / 'build.json').read_bytes())
+                    self.assertEqual(metadata['sdk']['tag'], tag or 'v0.2.0')
+                self.assertEqual(inputs.verify(args.output,args.tag,args.source_sha,args.producer_sha), receipt)
+                self.assertEqual(receipt['eligibility'], 'not-qualified')
+                self.assertFalse((args.output/'completion-pending.json').exists())
+                with patch('apk_build_inputs.build') as build, self.assertRaisesRegex(Refusal,'fresh output'):
+                    inputs.produce(args)
+                build.assert_not_called()
 
     def test_tampered_binary_metadata_evidence_inventory_and_identity_refuse(self):
         for case in ['binary','metadata','evidence','extra','missing','source','producer']:

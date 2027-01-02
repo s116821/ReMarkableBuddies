@@ -2,7 +2,7 @@
 import hashlib,json,os,re,shutil,stat,subprocess,tomllib,threading,time,queue
 from pathlib import Path
 from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM1_BINARY, RM1_PROFILE, RM2_BINARY, RM2_FEATURE,
-                          RM2_PROFILE, RM2_SDK_SHA, REPOSITORY, SDK_REPOSITORY,
+                          RM2_PROFILE, approved_rm2_sdk, REPOSITORY, SDK_REPOSITORY,
                           TARGETS, Refusal, drive_client_build_input, require, stable)
 from process_guard import OwnedProcess
 
@@ -93,7 +93,7 @@ def run(argv,cwd,env=None,timeout=120,stdout_limit=16384,combined_limit=16384,re
    if not block: closed.add(channel);continue
    # Metadata can be larger than diagnostics; both are bounded while reading.
    limit=stdout_limit if channel==0 else 16*1024
-   require(len(buffers[channel])+len(block)<=limit,'build/tool output bound')
+   require(len(buffers[channel])+len(block)<=limit,'build/tool output bound: '+('stdout' if channel==0 else 'stderr'))
    require(combined_limit is None or sum(len(value) for value in buffers)+len(block)<=combined_limit,'build/tool combined diagnostic bound')
    buffers[channel].extend(block)
   require(guard.exit_status(deadline)==0,'actual build/tool command failed')
@@ -428,7 +428,8 @@ def cargo_identity(repo,target,sdk_tag=None,private_observations=None,rm2_reside
  require(sdk_tag is None or sdk_tag_source is not None,'--sdk-tag requires --sdk-tag-source (independent SDK release Git source)')
  require(sdk_tag is None or stable(sdk_tag),'SDK release proof requires an exact stable tag')
  feature_args=['--features',RM2_FEATURE] if rm2_resident else []
- data=json.loads(run(['cargo','metadata','--locked','--format-version','1','--filter-platform',target,*feature_args],repo,stdout_limit=16*1024*1024,combined_limit=None))
+ # Cold runners can emit a progress line for each crate before the JSON arrives.
+ data=json.loads(run(['cargo','metadata','--quiet','--locked','--format-version','1','--filter-platform',target,*feature_args],repo,stdout_limit=16*1024*1024,combined_limit=None))
  if private_observations is not None: private_observations.append(data)
  resolve=data.get('resolve') or {};root_id=resolve.get('root')
  by_id={node['id']:node for node in resolve.get('nodes',[])}
@@ -523,7 +524,7 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  configurations=cargo_configuration(repo);before_cargo=cargo_identity(repo,target,sdk_tag,private_cargo,rm2_resident,sdk_tag_source)
  if rm2_resident:
   sdk=before_cargo['sdk']
-  require(sdk is not None and sdk['sha']==RM2_SDK_SHA and RM2_FEATURE in before_cargo['features'],'approved resident Cargo selection')
+  require(approved_rm2_sdk(sdk) and RM2_FEATURE in before_cargo['features'],'approved resident Cargo selection')
  metadata=private_cargo[0]
  require(Path(metadata['workspace_root']).resolve()==repo,'actual Cross workspace root')
  require('cross' not in (metadata.get('metadata') or {}) and all(

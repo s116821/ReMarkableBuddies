@@ -104,7 +104,7 @@ fn actual_cli_saves_reloads_clears_and_preserves_noop_bytes() {
         serde_json::from_slice(&fs::read(f.root.join("config.json")).unwrap()).unwrap();
     assert_eq!(
         run_bytes(&f, "inspect", None)["data"]["current"]["research_policy"],
-        json!({"origin":"default","value":"required"})
+        json!({"origin":"default","value":"automatic"})
     );
     let input = prepared(&f, &patch("disabled"));
     let saved = run(&f, "apply", &input);

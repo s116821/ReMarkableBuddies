@@ -19,6 +19,7 @@ impl std::error::Error for CaptureMappingsChanged {}
 
 #[cfg(feature = "development-resident-bootstrap")]
 mod resident;
+mod rm1;
 
 use base64::{engine::general_purpose, Engine as _};
 use image::ImageEncoder;
@@ -282,7 +283,17 @@ pub struct Screenshot {
     identity: Option<CaptureIdentity>,
 }
 
+#[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+thread_local! {
+    static READER_IMAGE_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Screenshot {
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn reader_image_derivations() -> usize {
+        READER_IMAGE_DERIVATIONS.get()
+    }
+
     /// Pure conversion only. The parent must first preserve producer exit zero
     /// and the complete frame hash, and enforce its nonce/deadline/native gates.
     /// No process lookup, device detection, native pointer parsing or memory read.
@@ -306,10 +317,16 @@ impl Screenshot {
     pub fn new() -> Result<Screenshot> {
         let device_model = DeviceModel::detect();
         info!("Screen detected device: {}", device_model.name());
-        let rm2_bgra = if device_model == DeviceModel::Remarkable2 {
-            Self::rm2_uses_bgra(&std::fs::read_to_string("/etc/os-release")?)?
-        } else {
-            false
+        let rm2_bgra = match device_model {
+            DeviceModel::Remarkable1 => {
+                crate::device::require_rm1_profile()?;
+                false
+            }
+            DeviceModel::Remarkable2 => {
+                Self::rm2_uses_bgra(&std::fs::read_to_string("/etc/os-release")?)?
+            }
+            DeviceModel::RemarkablePaperPro => false,
+            DeviceModel::Unknown => anyhow::bail!("Unsupported screenshot device"),
         };
         Ok(Screenshot {
             data: vec![],
@@ -321,12 +338,12 @@ impl Screenshot {
     }
 
     pub fn new_for_process(identity: CaptureIdentity) -> Result<Self> {
-        identity.check()?;
         let mut capture = Self::new()?;
         anyhow::ensure!(
             capture.device_model == DeviceModel::Remarkable2 && capture.rm2_bgra,
             "Explicit capture identity requires RM2 BGRA layout"
         );
+        identity.check()?;
         capture.identity = Some(identity);
         Ok(capture)
     }
@@ -347,22 +364,25 @@ impl Screenshot {
 
     fn screen_width(&self) -> u32 {
         match self.device_model {
+            DeviceModel::Remarkable1 => rm1::WIDTH,
             DeviceModel::Remarkable2 => 1872,
             DeviceModel::RemarkablePaperPro => 1632,
-            DeviceModel::Unknown => 1872, // Default to RM2
+            DeviceModel::Unknown => 0,
         }
     }
 
     fn screen_height(&self) -> u32 {
         match self.device_model {
+            DeviceModel::Remarkable1 => rm1::HEIGHT,
             DeviceModel::Remarkable2 => 1404,
             DeviceModel::RemarkablePaperPro => 2154,
-            DeviceModel::Unknown => 1404, // Default to RM2
+            DeviceModel::Unknown => 0,
         }
     }
 
     pub fn bytes_per_pixel(&self) -> usize {
         match self.device_model {
+            DeviceModel::Remarkable1 => 2,
             DeviceModel::Remarkable2 => {
                 if self.rm2_bgra {
                     4
@@ -371,7 +391,7 @@ impl Screenshot {
                 }
             }
             DeviceModel::RemarkablePaperPro => 4,
-            DeviceModel::Unknown => 2, // Default to RM2
+            DeviceModel::Unknown => 0,
         }
     }
 
@@ -430,6 +450,11 @@ impl Screenshot {
     }
 
     fn capture_raw(&self) -> Result<Vec<u8>> {
+        match self.device_model {
+            DeviceModel::Remarkable1 => return rm1::capture(),
+            DeviceModel::Unknown => anyhow::bail!("Unsupported screenshot device"),
+            DeviceModel::Remarkable2 | DeviceModel::RemarkablePaperPro => {}
+        }
         if self.rm2_bgra {
             let identity = match &self.identity {
                 Some(identity) => identity.clone(),
@@ -575,6 +600,11 @@ impl Screenshot {
 
     fn native_image(&self, raw: &[u8]) -> Result<image::DynamicImage> {
         let _timing = crate::measurement::Span::new("capture.raw_conversion");
+        match self.device_model {
+            DeviceModel::Remarkable1 => return rm1::decode(raw),
+            DeviceModel::Unknown => anyhow::bail!("Unsupported screenshot device"),
+            DeviceModel::Remarkable2 | DeviceModel::RemarkablePaperPro => {}
+        }
         anyhow::ensure!(
             raw.len()
                 == self.screen_width() as usize
@@ -645,7 +675,7 @@ impl Screenshot {
                 let frame_pointer = self.calculate_frame_pointer(pid, start_address)?;
                 Ok(frame_pointer)
             }
-            _ => {
+            DeviceModel::Remarkable2 => {
                 // Original RM2 approach
                 let output = process::Command::new("sh")
                     .arg("-c")
@@ -657,6 +687,9 @@ impl Screenshot {
                 let address_hex = String::from_utf8(output.stdout)?.trim().to_string();
                 let address = u64::from_str_radix(&address_hex, 16)?;
                 Ok(address + 7)
+            }
+            DeviceModel::Remarkable1 | DeviceModel::Unknown => {
+                anyhow::bail!("Process framebuffer discovery unavailable on this device")
             }
         }
     }
@@ -876,7 +909,7 @@ impl Screenshot {
 
         // Handle different color types based on device
         match self.device_model {
-            DeviceModel::RemarkablePaperPro => {
+            DeviceModel::Remarkable1 | DeviceModel::RemarkablePaperPro => {
                 encoder.write_image(
                     resized_img.as_rgba8().unwrap().as_raw(),
                     SCREENSHOT_VIRTUAL_WIDTH,
@@ -884,7 +917,7 @@ impl Screenshot {
                     image::ExtendedColorType::Rgba8,
                 )?;
             }
-            _ => {
+            DeviceModel::Remarkable2 => {
                 encoder.write_image(
                     resized_img.as_luma8().unwrap().as_raw(),
                     SCREENSHOT_VIRTUAL_WIDTH,
@@ -892,6 +925,7 @@ impl Screenshot {
                     image::ExtendedColorType::L8,
                 )?;
             }
+            DeviceModel::Unknown => anyhow::bail!("Unsupported screenshot device"),
         }
 
         Ok(resized_png_data)
@@ -905,10 +939,12 @@ impl Screenshot {
                 // RMPP uses 32-bit RGBA format
                 self.encode_png_rmpp(raw_data)
             }
-            _ => {
+            DeviceModel::Remarkable2 => {
                 // RM2 uses 16-bit grayscale
                 self.encode_png_rm2(raw_data)
             }
+            DeviceModel::Remarkable1 => Self::serialize(&rm1::decode(raw_data)?, "test.rm1"),
+            DeviceModel::Unknown => anyhow::bail!("Unsupported screenshot device"),
         }
     }
 
@@ -1044,6 +1080,12 @@ impl Screenshot {
         (adjusted * 255.0) as u8
     }
 
+    /// Full-resolution PNG from the most recent successful `take_screenshot`.
+    /// Empty before capture, after a failed capture, or after `take_image`.
+    pub fn native_png(&self) -> &[u8] {
+        &self.native_data
+    }
+
     pub fn save_image(&self, filename: &str) -> Result<()> {
         let mut png_file = File::create(filename)?;
         png_file.write_all(&self.data)?;
@@ -1093,9 +1135,15 @@ impl Screenshot {
             }
             _ => anyhow::bail!("Unsupported development Reader pixel format"),
         };
-        let overview = Self::serialize(&Self::normalize_native(&native)?, "capture.overview_png")?;
+        Self::reader_images_from_pixels(&native)
+    }
+
+    pub(crate) fn reader_images_from_pixels(native: &image::DynamicImage) -> Result<Vec<Vec<u8>>> {
+        #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+        READER_IMAGE_DERIVATIONS.set(READER_IMAGE_DERIVATIONS.get() + 1);
+        let overview = Self::serialize(&Self::normalize_native(native)?, "capture.overview_png")?;
         let mut images = vec![overview];
-        images.extend(Self::detail_pngs(&native)?);
+        images.extend(Self::detail_pngs(native)?);
         Ok(images)
     }
 
@@ -1482,6 +1530,7 @@ mod tests {
             .capture_fresh(|_| anyhow::bail!("read failed"))
             .is_err());
         assert!(screenshot.get_image_data().is_empty());
+        assert!(screenshot.native_png().is_empty());
         assert!(screenshot.detail_images_base64().is_err());
         screenshot.data = vec![1];
         screenshot.native_data = vec![2];
@@ -1489,12 +1538,36 @@ mod tests {
             .capture_fresh(|capture| capture.native_image(&[0; 4]))
             .is_err());
         assert!(screenshot.get_image_data().is_empty());
+        assert!(screenshot.native_png().is_empty());
         assert!(screenshot.detail_images_base64().is_err());
+    }
+
+    #[test]
+    fn first_generation_and_unknown_models_refuse_process_framebuffer_discovery() {
+        for device_model in [DeviceModel::Remarkable1, DeviceModel::Unknown] {
+            let screenshot = Screenshot {
+                data: vec![],
+                native_data: vec![],
+                device_model,
+                rm2_bgra: false,
+                identity: None,
+            };
+            assert!(screenshot
+                .find_framebuffer_address("0")
+                .unwrap_err()
+                .to_string()
+                .contains("discovery unavailable"));
+            if device_model == DeviceModel::Unknown {
+                assert!(screenshot.capture_raw().is_err());
+                assert!(screenshot.native_image(&[]).is_err());
+            }
+        }
     }
 
     #[test]
     fn owned_pixels_match_previous_png_pipeline_for_all_native_layouts() {
         for (device_model, rm2_bgra) in [
+            (DeviceModel::Remarkable1, false),
             (DeviceModel::Remarkable2, true),
             (DeviceModel::Remarkable2, false),
             (DeviceModel::RemarkablePaperPro, false),

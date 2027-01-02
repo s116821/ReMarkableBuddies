@@ -27,19 +27,16 @@ pub enum Operation {
     PrepareNotebook,
     ApplyNotebook,
     StatusNotebook,
+    PrepareReplacement,
+    ApplyReplacement,
+    StatusReplacement,
 }
 impl Operation {
-    fn notebook(self) -> bool {
-        matches!(
-            self,
-            Self::PrepareNotebook | Self::ApplyNotebook | Self::StatusNotebook
-        )
-    }
     fn version(self) -> u32 {
-        if self.notebook() {
-            2
-        } else {
-            1
+        match self {
+            Self::Prepare | Self::Apply | Self::Status => 1,
+            Self::PrepareNotebook | Self::ApplyNotebook | Self::StatusNotebook => 2,
+            Self::PrepareReplacement | Self::ApplyReplacement | Self::StatusReplacement => 3,
         }
     }
 }
@@ -92,7 +89,7 @@ struct Intent {
 }
 impl Intent {
     fn validate(&self) -> std::result::Result<(), Status> {
-        if !matches!(self.restore_version, 1 | 2) {
+        if !matches!(self.restore_version, 1..=3) {
             return Err(Status::Unsupported);
         }
         if [
@@ -188,7 +185,7 @@ impl Report {
         bytes.push(b'\n');
         ensure!(bytes.len() <= MAX_IO, "restore report exceeds bound");
         writer.write_all(&bytes)?;
-        if self.operation.notebook() {
+        if self.operation.version() != 1 {
             writer.flush()?;
         }
         Ok(())
@@ -337,12 +334,22 @@ struct Token {
 fn acquire(
     document: &Document,
     expected: Option<&Intent>,
-    notebook: bool,
+    operation: Operation,
 ) -> std::result::Result<(Custody, Token), Status> {
-    let open = if notebook {
-        Store::open_existing_for_notebook_restore
-    } else {
-        Store::open_existing
+    if operation.version() == 3
+        && (document.config.reader.selection.is_some()
+            || document.config.memory.selection.is_some())
+    {
+        return Err(Status::Unsupported);
+    }
+    let open = match operation {
+        Operation::Prepare | Operation::Apply | Operation::Status => Store::open_existing,
+        Operation::PrepareNotebook | Operation::ApplyNotebook | Operation::StatusNotebook => {
+            Store::open_existing_for_notebook_restore
+        }
+        Operation::PrepareReplacement
+        | Operation::ApplyReplacement
+        | Operation::StatusReplacement => Store::open_existing_for_replacement_restore,
     };
     let store = Arc::new(open(document.config.paths.clone()).map_err(|r| match r {
         Refusal::Unavailable => Status::Unavailable,
@@ -369,7 +376,7 @@ fn acquire(
         }
         None => current.token,
     };
-    let mode = if notebook {
+    let mode = if operation.version() != 1 {
         // The exclusive existing Store OS lease and private Store instance
         // serialize this local-only route. Do not mint an extra live mode handle.
         if let Some(i) = expected {
@@ -423,15 +430,18 @@ fn prepare(
         return Err(Status::InvalidInput);
     }
     let source_hash = document.source(&request.source, true)?;
-    let (custody, token) = acquire(document, None, operation.notebook())?;
-    let plan = if operation.notebook() {
-        custody
+    let (custody, token) = acquire(document, None, operation)?;
+    let plan = match operation {
+        Operation::Prepare => custody
             .store
-            .prepare_notebook_restore(&request.source, || document.original())
-    } else {
-        custody
+            .prepare_ordinary_restore(&request.source, || document.original()),
+        Operation::PrepareNotebook => custody
             .store
-            .prepare_ordinary_restore(&request.source, || document.original())
+            .prepare_notebook_restore(&request.source, || document.original()),
+        Operation::PrepareReplacement => custody
+            .store
+            .prepare_replacement_restore(&request.source, || document.original()),
+        _ => unreachable!(),
     };
     let Plan {
         conditions: c,
@@ -478,12 +488,17 @@ fn intent_operation(
         operation,
         document,
         bytes,
-        |store, source, conditions, document| {
-            if operation.notebook() {
-                store.apply_notebook_restore(source, conditions, || document.original())
-            } else {
+        |store, source, conditions, document| match operation {
+            Operation::Apply => {
                 store.apply_ordinary_restore(source, conditions, || document.original())
             }
+            Operation::ApplyNotebook => {
+                store.apply_notebook_restore(source, conditions, || document.original())
+            }
+            Operation::ApplyReplacement => {
+                store.apply_replacement_restore(source, conditions, || document.original())
+            }
+            _ => unreachable!(),
         },
     )
 }
@@ -501,7 +516,10 @@ fn intent_operation_with(
     }
     let source_hash = document.source(
         &request.source,
-        matches!(operation, Operation::Apply | Operation::ApplyNotebook),
+        matches!(
+            operation,
+            Operation::Apply | Operation::ApplyNotebook | Operation::ApplyReplacement
+        ),
     )?;
     if i.config_path_sha256 != document.path_hash
         || i.config_sha256 != document.hash
@@ -509,11 +527,11 @@ fn intent_operation_with(
     {
         return Err(Status::Conflict);
     }
-    let (custody, _) = acquire(document, Some(i), operation.notebook())?;
+    let (custody, _) = acquire(document, Some(i), operation)?;
     let conditions = i.conditions();
     let mut report = Report::refusal(operation, Status::Ok);
     match operation {
-        Operation::Apply | Operation::ApplyNotebook => {
+        Operation::Apply | Operation::ApplyNotebook | Operation::ApplyReplacement => {
             let publication = apply(&custody.store, &request.source, &conditions, document);
             match publication {
                 Err(e) => report.status = error_status(&e),
@@ -535,15 +553,19 @@ fn intent_operation_with(
                 }
             }
         }
-        Operation::Status | Operation::StatusNotebook => {
-            let observation = if operation.notebook() {
-                custody
-                    .store
-                    .observe_notebook_restore(&conditions, || document.original())
-            } else {
+        Operation::Status | Operation::StatusNotebook | Operation::StatusReplacement => {
+            let observation = if operation.version() == 1 {
                 custody
                     .store
                     .observe_ordinary_restore(&conditions, || document.original())
+            } else if matches!(operation, Operation::StatusReplacement) {
+                custody
+                    .store
+                    .observe_replacement_restore(&conditions, || document.original())
+            } else {
+                custody
+                    .store
+                    .observe_notebook_restore(&conditions, || document.original())
             };
             match observation {
                 Err(e) => report.status = error_status(&e),
@@ -557,7 +579,9 @@ fn intent_operation_with(
                 Ok(None) => report.outcome = Outcome::Unresolved,
             }
         }
-        Operation::Prepare | Operation::PrepareNotebook => unreachable!(),
+        Operation::Prepare | Operation::PrepareNotebook | Operation::PrepareReplacement => {
+            unreachable!()
+        }
     }
     report._custody = Some(custody);
     Ok(report)
@@ -582,7 +606,7 @@ pub fn run(
         }
         let document = Document::load(config)?;
         match operation {
-            Operation::Prepare | Operation::PrepareNotebook => {
+            Operation::Prepare | Operation::PrepareNotebook | Operation::PrepareReplacement => {
                 prepare(operation, &document, &bytes)
             }
             _ => intent_operation(operation, &document, &bytes),

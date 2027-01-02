@@ -27,17 +27,11 @@ fn fixture() -> Value {
 }
 
 fn directory() -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join(format!(
-            "live-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-    std::fs::create_dir_all(&path).unwrap();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    std::fs::create_dir_all(&root).unwrap();
+    // Each parallel test removes its own directory, so never reuse an existing one.
+    let path = root.join(format!("live-test-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
     path
 }
 

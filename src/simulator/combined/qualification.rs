@@ -304,7 +304,7 @@ fn seed(
     }
     use image::GenericImageView;
     let (width, height) = image::load_from_memory(png)?.dimensions();
-    let (id, _) = seed_image_bytes(ledger, conversation, source, png.to_vec(), 0)?;
+    let (id, _) = seed_image_bytes(ledger, conversation, source, png.to_vec(), "overview", 0)?;
     Ok(
         json!([{"source":id,"ordinal":0,"dimensions":[width,height],"attachment_index":0,"sha256":IMAGE_SHA}]),
     )
@@ -492,6 +492,7 @@ fn notebook(
         model,
         &request,
         Some(frozen),
+        &config.personalization_snapshot()?,
         &admitted,
         &mut || Ok(source.clone()),
     )?;

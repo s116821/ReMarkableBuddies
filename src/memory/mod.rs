@@ -17,6 +17,15 @@ use std::{
 
 pub const MAX_CONTEXT: usize = 16_384;
 pub const MAX_MATCHES: usize = 16;
+pub(crate) const MAX_QUERY_BYTES: usize = 2048;
+
+pub(crate) fn query_limit(composer: bool) -> usize {
+    if composer {
+        crate::conversation::MAX_REQUEST_BYTES
+    } else {
+        MAX_QUERY_BYTES
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -209,7 +218,15 @@ impl Query {
         }
     }
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(text(&self.text, 2048), "invalid memory query");
+        ensure!(self.text.len() <= MAX_QUERY_BYTES, "invalid memory query");
+        self.validate_conversation()
+    }
+
+    pub(crate) fn validate_conversation(&self) -> Result<()> {
+        ensure!(
+            text(&self.text, crate::conversation::MAX_REQUEST_BYTES),
+            "invalid memory query"
+        );
         ensure!(
             self.document.is_none_or(|id| !id.is_nil()),
             "invalid query document"
@@ -333,7 +350,26 @@ impl Inspection {
         self.admission.is_some()
     }
 }
+/// Only the selected notebook's positively observed document token may advance.
+pub struct NotebookMemorySelection<'a> {
+    pub(crate) original: &'a crate::storage::selection::SelectionToken,
+    pub(crate) current: &'a crate::storage::selection::SelectionToken,
+}
+
 pub trait Provider: Send + Sync {
+    fn query_selected_notebook(&self, _query: &Query, _calls: usize) -> Result<QueryResult> {
+        anyhow::bail!("memory provider does not support selected notebook")
+    }
+    fn with_selected_notebook_phase(
+        &self,
+        _result: &QueryResult,
+        _writer: &crate::conversation::SelectedAdmission,
+        _additional: &[&crate::conversation::SelectedAdmission],
+        _selection: NotebookMemorySelection<'_>,
+        _consume: &mut dyn FnMut(&Store) -> Result<()>,
+    ) -> Result<()> {
+        anyhow::bail!("memory provider does not support guarded notebook phases")
+    }
     fn require_selected_writer(
         &self,
         _writer: &crate::conversation::SelectedAdmission,
@@ -354,6 +390,28 @@ pub trait Provider: Send + Sync {
         _finish: crate::conversation::SelectedWriterFinish,
     ) -> Result<crate::conversation::SelectedWriterPublication> {
         anyhow::bail!("memory provider does not support selected Writer publication")
+    }
+    /// Join every participating domain at the actual owned model submission.
+    /// The callback does not wait for a model response or reacquire these gates.
+    fn with_selected_writer_handoff(
+        &self,
+        _result: &QueryResult,
+        _writer: &crate::conversation::SelectedAdmission,
+        _additional: &[&crate::conversation::SelectedAdmission],
+        _verify: &mut dyn FnMut(&Store) -> Result<()>,
+        _submit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        anyhow::bail!("memory provider does not support joined Writer handoff")
+    }
+    fn publish_selected_writer_joined(
+        &self,
+        _result: &QueryResult,
+        _writer: &crate::conversation::SelectedAdmission,
+        _finish: crate::conversation::SelectedWriterFinish,
+        _additional: &[&crate::conversation::SelectedAdmission],
+        _verify: &mut dyn FnMut(&Store) -> Result<()>,
+    ) -> Result<crate::conversation::SelectedWriterPublication> {
+        anyhow::bail!("memory provider does not support joined Writer publication")
     }
     /// Opt in to ordinary Writer snapshots from this exact receiving Store.
     /// Selected providers need a separate consuming publication contract.
@@ -377,6 +435,35 @@ pub trait Provider: Send + Sync {
     ) -> Result<crate::conversation::SelectedReaderPublication> {
         anyhow::bail!("subject memory provider does not support selected Reader publication")
     }
+    #[cfg(any(target_os = "linux", test))]
+    fn with_selected_reader_handoff(
+        &self,
+        _result: &QueryResult,
+        _reader: &crate::conversation::SelectedAdmission,
+        _additional: &[&crate::conversation::SelectedAdmission],
+        _verify: &mut dyn FnMut(&Store) -> Result<()>,
+        _submit: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        anyhow::bail!("memory provider does not support guarded Reader submission")
+    }
+    #[cfg(any(target_os = "linux", test))]
+    fn publish_selected_reader_text_joined(
+        &self,
+        _result: &QueryResult,
+        _reader: &crate::conversation::SelectedAdmission,
+        _accepted: &crate::storage::selection::SelectionToken,
+        _request: crate::conversation::SelectedReaderWrite,
+        _admission: (
+            &[&crate::conversation::SelectedAdmission],
+            &mut crate::storage::selection::SelectedReadBudget,
+        ),
+        _verify: &mut dyn FnMut(
+            &Store,
+            &mut crate::storage::selection::SelectedReadBudget,
+        ) -> Result<()>,
+    ) -> Result<crate::conversation::SelectedReaderPublication> {
+        anyhow::bail!("memory provider does not support guarded Reader publication")
+    }
     fn put(&self, mutation: Mutation) -> Result<Uuid>;
     fn forget(&self, mutation: Forget) -> Result<Uuid>;
     fn inspect(&self, key: &Key) -> Result<Vec<Envelope>>;
@@ -387,7 +474,25 @@ pub trait Provider: Send + Sync {
     }
     /// Reader-specific context hook, retained for providers that override it.
     fn query_for_reader(&self, query: &Query) -> Result<QueryResult> {
+        query.validate()?;
         self.query_for_conversation(query)
+    }
+    #[cfg(any(target_os = "linux", test))]
+    fn query_selected_reader(
+        &self,
+        _query: &Query,
+        _reads: crate::storage::selection::SelectedReadBudget,
+    ) -> Result<QueryResult> {
+        anyhow::bail!("memory provider does not support guarded Reader query")
+    }
+    /// An accepted typed message has the reply field's input bound. Keep
+    /// the read reservation of the Reader or Writer operation that owns it.
+    fn query_selected_composer(
+        &self,
+        _query: &Query,
+        _reads: crate::storage::selection::SelectedReadBudget,
+    ) -> Result<QueryResult> {
+        anyhow::bail!("memory provider does not support selected typed input")
     }
     /// Current CLI inspection keeps its admission through the consuming writer.
     /// Plain inspect returns a historical read and does not grant handoff authority.
@@ -578,7 +683,11 @@ impl LocalMemory {
     fn query_context(&self, query: &Query, context_store: Option<&Store>) -> Result<QueryResult> {
         self.queries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        query.validate()?;
+        if context_store.is_some() {
+            query.validate_conversation()?;
+        } else {
+            query.validate()?;
+        }
         let mut result = QueryResult::empty(Status::CompleteEmpty);
         if self.available().is_err() {
             result.status = Status::Unavailable;
@@ -691,7 +800,7 @@ fn query_heads_with_store(
     heads: Vec<Envelope>,
     context_store: Option<&Store>,
 ) -> Result<QueryResult> {
-    query.validate()?;
+    // Local and Shared validate on entry, before reading any heads.
     let mut result = QueryResult::empty(Status::CompleteEmpty);
     let mut by_key: BTreeMap<Uuid, Vec<Envelope>> = BTreeMap::new();
     for envelope in heads {
