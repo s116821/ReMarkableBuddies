@@ -7290,6 +7290,17 @@ fn check_ordinary_submissions(
                         _ => None,
                     })
                     .context("missing original page after a Reader notice")?;
+                if reuse {
+                    assert!(
+                        records.iter().any(|record| matches!(
+                            record,
+                            Record::ResidentCapture(old)
+                                if old.before.page == page
+                                    && old.original_png.sha256 != capture.original_png.sha256
+                        )),
+                        "expected two different captures of this page"
+                    );
+                }
                 let mut images = Vec::new();
                 for bytes in ledger.stored_resident_images(capture.id)?.images {
                     let encoded = STANDARD.encode(bytes);
