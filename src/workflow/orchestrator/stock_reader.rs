@@ -806,7 +806,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                 };
                 let message = crate::conversation_feedback::describe_reason(&failure.0, false).2;
                 question.updated_ms = clock_ms()?;
-                self.ledger.record_stock_reader_failure(
+                self.ledger.record_opened_reader_failure(
+                    Uuid::new_v4(),
                     root,
                     expected_turn,
                     question.clone(),
@@ -2642,7 +2643,8 @@ ANSWER: Deferred"#
                     .context("marked fragment reached answer generation")?
                     .downcast::<RequestFailure>()?;
                 assert_eq!(failure.0, AttemptReason::UnclearRequest);
-                ledger.record_stock_reader_failure(
+                ledger.record_opened_reader_failure(
+                    Uuid::new_v4(),
                     root()?,
                     ExpectedHeads([interpreted.revision_id].into()),
                     user.clone(),
@@ -4432,7 +4434,8 @@ LastOpen=@ByteArray({document})
                 let Record::Turn(request) = Ledger::decode(&current)? else {
                     anyhow::bail!("Unexpected test request record");
                 };
-                ledger.record_stock_reader_failure(
+                ledger.record_opened_reader_failure(
+                    Uuid::new_v4(),
                     root()?,
                     ExpectedHeads([current.revision_id].into()),
                     request,

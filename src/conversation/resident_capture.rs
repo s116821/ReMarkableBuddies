@@ -1007,6 +1007,14 @@ pub(crate) mod tests {
             .chain((1..pages).map(|_| id()))
             .collect();
         let facts = ReaderFacts::new(page, order).unwrap();
+        capture_for_facts(facts, pixels, false)
+    }
+
+    pub(crate) fn capture_for_facts(
+        facts: ReaderFacts,
+        pixels: image::RgbaImage,
+        installed_output: bool,
+    ) -> ResidentSourceCapture {
         let dimensions = [pixels.width(), pixels.height()];
         let mut output = Cursor::new(Vec::new());
         pixels
@@ -1028,7 +1036,7 @@ pub(crate) mod tests {
             OperationId(id()),
             facts.clone(),
             HistoricalCapture::new(facts.clone(), facts, dimensions, 1.0, png, hash).unwrap(),
-            false,
+            installed_output,
         )
         .unwrap()
     }

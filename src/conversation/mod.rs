@@ -134,7 +134,7 @@ impl PendingResidentReaderOutput {
 
 enum AdvanceReason {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    StockReaderFailure(AttemptReason),
+    OpenedReaderFailure(AttemptReason),
     Ordinary(AttemptReason),
     ReaderFollowupPreparationFailed(&'static str),
     #[cfg(target_os = "linux")]
@@ -1861,29 +1861,30 @@ impl Ledger {
         Ok(commit.historical.applied_root_revision)
     }
 
-    /// Retain one failed stock request and its canned reply in the same commit.
+    /// Retain the failed request, its reason and the displayed reply in one commit.
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn record_stock_reader_failure(
+    pub(crate) fn record_opened_reader_failure(
         &self,
+        operation: Uuid,
         root: ExpectedHeads,
         expected_turn: ExpectedHeads,
         mut request: Turn,
         reason: AttemptReason,
-    ) -> Result<()> {
+    ) -> Result<WriteResult> {
         request.outcome = Outcome::Failed;
         self.advance_with_capture(
-            Uuid::new_v4(),
+            operation,
             root,
             expected_turn,
             request,
-            Some(AdvanceReason::StockReaderFailure(reason)),
+            Some(AdvanceReason::OpenedReaderFailure(reason)),
             None,
             None,
             None,
             None,
             None,
-        )?;
-        Ok(())
+        )
+        .map(|(write, _)| write)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1922,12 +1923,12 @@ impl Ledger {
         };
         let local_reader_failure = preparation.is_some();
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        let stock_reader_failure = matches!(&reason, Some(AdvanceReason::StockReaderFailure(_)));
+        let opened_reader_failure = matches!(&reason, Some(AdvanceReason::OpenedReaderFailure(_)));
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
-        let stock_reader_failure = false;
+        let opened_reader_failure = false;
         let reason = reason.and_then(|reason| match reason {
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            AdvanceReason::StockReaderFailure(reason) => Some(reason),
+            AdvanceReason::OpenedReaderFailure(reason) => Some(reason),
             AdvanceReason::Ordinary(reason) => Some(reason),
             AdvanceReason::ReaderFollowupPreparationFailed(_) => Some(AttemptReason::RequestFailed),
             #[cfg(target_os = "linux")]
@@ -1970,7 +1971,7 @@ impl Ledger {
                 None => Self::fingerprint(&("interpret-installed-reader", &turn, target))?,
             }
         } else if let Some(reason) = &reason {
-            let operation_kind = if stock_reader_failure {
+            let operation_kind = if opened_reader_failure {
                 "stock-reader-request-failure"
             } else if preparation == Some(crate::conversation_feedback::HISTORY_LIMIT) {
                 "reader-follow-up-history-limit"
@@ -2125,7 +2126,7 @@ impl Ledger {
                     // notice consumes it without claiming delivery of the answer.
                     && matches!(turn.outcome, Outcome::AwaitingPage { document, page, .. }
                         if root.binding == Some(Self::binding_id(document, page)))
-            } else if stock_reader_failure {
+            } else if opened_reader_failure {
                 root.binding.is_some()
                     && original.role == Role::User
                     && original.mode == Mode::Reader
@@ -2183,12 +2184,12 @@ impl Ledger {
             .transpose()?;
         let outcome = turn.outcome.clone();
         let turn_id = turn.id;
-        let feedback = if stock_reader_failure {
+        let feedback = if opened_reader_failure {
             Some(crate::conversation_feedback::opened_failure_reply(
                 &turn,
                 reason
                     .as_ref()
-                    .context("Stock Reader failure reason missing")?,
+                    .context("Opened Reader failure reason missing")?,
             ))
         } else {
             crate::conversation_feedback::composer_failure_reply(

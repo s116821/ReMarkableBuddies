@@ -4129,7 +4129,6 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 Some(OpeningRefused),
                 None,
             ),
-            (None, Submission::Unclear, false, false, None, None),
             (
                 None,
                 Submission::Circled(Circled::MissingOutline),
@@ -4139,14 +4138,6 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 None,
             ),
             (None, Submission::Reader, false, true, None, None),
-            (
-                None,
-                Submission::Reader,
-                false,
-                false,
-                Some(Provider(0)),
-                None,
-            ),
             (
                 None,
                 Submission::Reader,
@@ -4275,12 +4266,15 @@ fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> 
         None,
     )?;
     check_ordinary_submissions(
-        [
-            (false, UnclearSelection),
-            (true, UnclearSelection),
-            (false, SubmissionFailure::Provider(1)),
-        ]
-        .map(|(reuse, failure)| (None, Submission::Reader, reuse, false, Some(failure), None)),
+        [false, true].into_iter().flat_map(|reuse| {
+            [
+                (Submission::Unclear, None),
+                (Submission::Reader, Some(UnclearSelection)),
+                (Submission::Reader, Some(SubmissionFailure::Provider(0))),
+                (Submission::Reader, Some(SubmissionFailure::Provider(1))),
+            ]
+            .map(|(submission, failure)| (None, submission, reuse, false, failure, None))
+        }),
         false,
         Some(SavedReadback::ReaderNotice),
     )
@@ -4310,6 +4304,7 @@ fn seed_verified_reply(
     document: ConversationId,
     page: ConversationId,
     scene: &str,
+    earlier_page: Option<&ReaderFacts>,
 ) -> Result<()> {
     let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
         ledger.inspect_page_association(conversation, document, page)?
@@ -4320,26 +4315,51 @@ fn seed_verified_reply(
     let root = || ledger.expected(Namespace::Conversation, conversation);
     let append = |role, outcome, text: &str| -> Result<Turn> {
         let id = ConversationId::new_v4();
-        ledger.append(
-            ConversationId::new_v4(),
-            root()?,
-            Turn {
-                id,
-                conversation,
-                exchange,
-                sequence: 0,
-                role,
-                mode: Mode::Reader,
-                outcome,
-                text: Some(text.into()),
-                sources: vec![],
-                correction_of: None,
-                created_ms: 2,
-                updated_ms: 2,
-                completion: None,
-            },
-            vec![],
-        )?;
+        let mut turn = Turn {
+            id,
+            conversation,
+            exchange,
+            sequence: 0,
+            role,
+            mode: Mode::Reader,
+            outcome,
+            text: Some(text.into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: 2,
+            updated_ms: 2,
+            completion: None,
+        };
+        if let Some(facts) = earlier_page.filter(|_| turn.role == Role::User) {
+            // Same notebook page, different ink. A lookup by page alone
+            // would give the follow-up this earlier image.
+            let old = crate::conversation::resident_capture::tests::capture_for_facts(
+                facts.clone(),
+                image::RgbaImage::from_pixel(12, 20, image::Rgba([17, 29, 41, 255])),
+                true,
+            );
+            let source = ConversationId::new_v4();
+            ledger.prepare_resident_historical(
+                ConversationId::new_v4(),
+                root()?,
+                Turn {
+                    outcome: Outcome::Prepared,
+                    text: None,
+                    ..turn.clone()
+                },
+                source,
+                &old,
+            )?;
+            turn.sources.push(source);
+            ledger.advance(
+                ConversationId::new_v4(),
+                root()?,
+                ledger.expected(Namespace::Conversation, id)?,
+                turn,
+            )?;
+        } else {
+            ledger.append(ConversationId::new_v4(), root()?, turn, vec![])?;
+        }
         let Record::Turn(turn) = Ledger::decode(
             &ledger
                 .store()
@@ -4912,7 +4932,14 @@ fn check_ordinary_submissions(
                         Some((blank.get_ref(), stock_operation.unwrap())),
                     )?;
                 }
-                seed_verified_reply(&ledger, conversation, document, target, "Earlier answer")?;
+                seed_verified_reply(
+                    &ledger,
+                    conversation,
+                    document,
+                    target,
+                    "Earlier answer",
+                    None,
+                )?;
                 if deletion == StockOpening::RemovedHistory {
                     let HistoricalPageAssociationInspection::HistoricalCandidate(previous) =
                         ledger.inspect_page_association(conversation, document, target)?
@@ -5293,9 +5320,6 @@ fn check_ordinary_submissions(
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
             // This page already belonged to the conversation before this session started.
             backend.bind_opened_page(&ledger, conversation, &existing_facts, None)?;
-            if with_history {
-                seed_verified_reply(&ledger, conversation, document, buddy, EARLIER_SCENE)?;
-            }
             backend.early_source.as_mut().unwrap().0 = ReaderFacts::new(
                 source_facts.page(),
                 revisited_order
@@ -5304,6 +5328,16 @@ fn check_ordinary_submissions(
                     .collect(),
             )
             .unwrap();
+            if with_history {
+                seed_verified_reply(
+                    &ledger,
+                    conversation,
+                    document,
+                    buddy,
+                    EARLIER_SCENE,
+                    notice_readback.then(|| &backend.early_source.as_ref().unwrap().0),
+                )?;
+            }
             Some(conversation)
         } else {
             None
@@ -6748,7 +6782,7 @@ fn check_ordinary_submissions(
                 });
                 let user = users.next().context("routed user turn absent")?;
                 assert!(users.next().is_none(), "routing duplicated the user turn");
-                if saved_refusal {
+                if saved_refusal || unclear || refuse_at == Some(0) {
                     assert_eq!(user.outcome, Outcome::Failed);
                 }
                 let [source] = user.sources.as_slice() else {
@@ -7242,16 +7276,31 @@ fn check_ordinary_submissions(
                 let submitted = armed.retain_live(&ledger, ConversationId::new_v4(), draft)?;
                 assert_eq!(submitted.turn().text.as_deref(), Some(draft));
                 check_explicit_writer_correction(&ledger, &config, submitted, visit)?;
-            } else if !reuse {
+            } else {
                 let capture = records
                     .iter()
                     .find_map(|record| match record {
-                        Record::ResidentCapture(capture) if capture.before.page == page => {
+                        Record::ResidentCapture(capture)
+                            if capture.before.page == page
+                                && source_digest.borrow().as_deref()
+                                    == Some(capture.original_png.sha256.as_str()) =>
+                        {
                             Some(capture)
                         }
                         _ => None,
                     })
                     .context("missing original page after a Reader notice")?;
+                if reuse {
+                    assert!(
+                        records.iter().any(|record| matches!(
+                            record,
+                            Record::ResidentCapture(old)
+                                if old.before.page == page
+                                    && old.original_png.sha256 != capture.original_png.sha256
+                        )),
+                        "expected two different captures of this page"
+                    );
+                }
                 let mut images = Vec::new();
                 for bytes in ledger.stored_resident_images(capture.id)?.images {
                     let encoded = STANDARD.encode(bytes);
@@ -7298,7 +7347,9 @@ fn check_ordinary_submissions(
                     &config,
                     submitted,
                     visit,
-                    prior,
+                    prior.or_else(|| {
+                        reuse.then_some(("Earlier question", Some(("Earlier answer", "completed"))))
+                    }),
                     Some(&images),
                     None,
                 )?;

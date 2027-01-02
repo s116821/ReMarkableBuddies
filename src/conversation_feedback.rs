@@ -90,6 +90,21 @@ pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
     crate::writer::stage(exchange, "installed-submission-feedback")
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn routing_failure_operation(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "reader-routing-failure")
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn is_routing_failure(reason: &AttemptReason, message: Option<&str>) -> bool {
+    matches!(
+        reason,
+        AttemptReason::UnclearRequest
+            | AttemptReason::RequestFailed
+            | AttemptReason::ProviderFailure
+    ) && message == Some(describe_reason(reason, false).2)
+}
+
 /// Keep the typed question and its friendly failure reply in the same commit.
 pub(crate) fn composer_failure_reply(
     operation: Uuid,
