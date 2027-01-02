@@ -222,7 +222,7 @@ pub(super) fn parse(body: &str) -> Result<String> {
     // Keep annotations as HTTPS links even on a plain-text page.
     let mut references = citations
         .iter()
-        .filter(|url| !has_inline_link(&answer, url))
+        .filter(|url| !has_inline_link(&answer, url, &citations))
         .peekable();
     if references.peek().is_none() {
         return Ok(answer);
@@ -242,15 +242,31 @@ pub(super) fn parse(body: &str) -> Result<String> {
 
 // A cited page can also be the prefix of a different path, query or fragment.
 // Suppress a reference only when the complete link is already in the answer.
-fn has_inline_link(answer: &str, url: &str) -> bool {
+fn has_inline_link(answer: &str, url: &str, citations: &[String]) -> bool {
     answer.match_indices(url).any(|(start, _)| {
         let before = &answer[..start];
-        let after = answer[start + url.len()..]
-            .trim_start_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\'', '`']);
-        (before.is_empty()
+        if !(before.is_empty()
             || before.ends_with(char::is_whitespace)
             || before.ends_with(['(', '[', '<', '"', '\'', '`']))
-            && (after.is_empty() || after.starts_with(char::is_whitespace))
+        {
+            return false;
+        }
+        let link = &answer[start..];
+        let after = &link[url.len()..];
+        if after.is_empty() || after.starts_with(char::is_whitespace) {
+            return true;
+        }
+        // Punctuation can be part of a URL. Prefer the longest cited match
+        // and keep punctuation inside a Markdown destination significant.
+        if before.ends_with("](") && !after.starts_with(')') {
+            return false;
+        }
+        let rest =
+            after.trim_start_matches(['.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\'', '`']);
+        (rest.is_empty() || rest.starts_with(char::is_whitespace))
+            && !citations
+                .iter()
+                .any(|other| other.len() > url.len() && link.starts_with(other))
     })
 }
 
@@ -318,14 +334,16 @@ mod tests {
             format!("{link}?year=2026"),
             format!("{link}#table"),
             format!("{link}.pdf"),
+            format!("{link}!"),
             format!("https://example.invalid/redirect?to={link}"),
         ] {
-            let text = format!("See [data]({longer}).");
-            let cited = answer(&text, vec![citation(link), citation(&longer)]);
-            assert_eq!(
-                parse(&response(vec![search.clone(), cited])).unwrap(),
-                format!("{text}\n\nReferences:\n{link}\n")
-            );
+            for text in [format!("See [data]({longer})."), format!("See {longer}.")] {
+                let cited = answer(&text, vec![citation(link), citation(&longer)]);
+                assert_eq!(
+                    parse(&response(vec![search.clone(), cited])).unwrap(),
+                    format!("{text}\n\nReferences:\n{link}\n")
+                );
+            }
         }
         assert!(parse(&response(vec![update])).is_err());
         assert!(parse(&response(vec![answer("4", vec![]), answer("5", vec![])])).is_err());
