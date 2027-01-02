@@ -3152,6 +3152,7 @@ enum NotebookHeading {
 
 pub(super) struct SavedScene {
     pub(super) switch: Option<PathBuf>,
+    pub(super) hold_for_handoff: bool,
     pub(super) question_save_pending: bool,
     pub(super) native_scene: bool,
     pub(super) scene: Rc<RefCell<Vec<String>>>,
@@ -3243,7 +3244,7 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             !self.switch.as_ref().is_some_and(|switch| switch.is_file()),
             "fixture Reader save visit changed"
         );
-        if self.question_save_pending {
+        if self.question_save_pending || (self.hold_for_handoff && expected.contains("\nQ: ")) {
             return Ok(None);
         }
         Ok(self
@@ -3251,10 +3252,18 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             .map(|save| save.observation))
     }
 
+    fn recheck_on_handoff(&mut self) {
+        self.hold_for_handoff = false;
+    }
+
     fn observe_original_prefix(
         &mut self,
         expected: &str,
     ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        ensure!(
+            !self.hold_for_handoff || !expected.contains("\nQ: "),
+            "question saved only on departure"
+        );
         let scene = self.scene.borrow();
         let saved = if self.immediate_writes {
             scene.concat()

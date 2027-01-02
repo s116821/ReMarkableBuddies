@@ -1543,6 +1543,7 @@ fn check_installed_selected_writer_first_draft(cases: &[FirstDraft]) -> Result<(
                 notice: (fails(i) || saved_only).then(|| notice.clone()),
                 early_draft: native_save.then_some(UNSENT_WRITER_REVISION),
                 depart_during_question: false,
+                save_question_on_departure: false,
                 progress_events: None,
             };
             calls.set(0);
@@ -2454,6 +2455,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             notice: Some(notice.clone()),
             early_draft: None,
             depart_during_question: false,
+            save_question_on_departure: false,
             progress_events: None,
         }),
         |observation| MarkedModel {
@@ -2557,6 +2559,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             notice: None,
             early_draft: None,
             depart_during_question: false,
+            save_question_on_departure: false,
             progress_events: None,
         }),
         |observation| MarkedModel {
@@ -2840,6 +2843,7 @@ fn installed_shared_handwritten_reader_applies_research_policy_after_question() 
                 notice: (refused || refuses_intent).then(Default::default),
                 early_draft: None,
                 depart_during_question: false,
+                save_question_on_departure: false,
                 progress_events: None,
             }),
             |_| ResearchModel {
@@ -3073,6 +3077,7 @@ fn check_shared_blank_start(lose_session: bool) -> Result<()> {
             notice: None,
             early_draft: None,
             depart_during_question: false,
+            save_question_on_departure: false,
             progress_events: None,
         }),
         |_| writer::command::NoModel,
@@ -3759,6 +3764,7 @@ fn check_installed_selected_first_page_using(
                         notice: None,
                         early_draft: None,
                         depart_during_question: false,
+                        save_question_on_departure: false,
                         progress_events: None,
                     }),
                     |observation| ReaderModel {
@@ -3915,6 +3921,7 @@ fn check_installed_selected_first_page_using(
                                     notice: None,
                                     early_draft: None,
                                     depart_during_question: false,
+                                    save_question_on_departure: false,
                                     progress_events: None,
                                 }),
                                 |observation| ReaderModel {
@@ -4088,6 +4095,8 @@ fn check_installed_selected_first_page_using(
             early_draft: matches!(native_submit, Some(NativeSubmitVisit::Current))
                 .then_some("double that"),
             depart_during_question: false,
+            save_question_on_departure: timing
+                == Some(FirstRecognitionTiming::SwitchNotebookDuringAnswer),
             progress_events: progress_events.clone(),
         };
         let model = |observation| ReaderModel {
@@ -5396,6 +5405,7 @@ fn check_installed_selected_first_page_using(
             notice: None,
             early_draft: None,
             depart_during_question: false,
+            save_question_on_departure: false,
             progress_events: None,
         }),
         make_model,
@@ -5495,6 +5505,7 @@ fn check_installed_selected_first_page_using(
             notice: None,
             early_draft: None,
             depart_during_question: false,
+            save_question_on_departure: false,
             progress_events: None,
         }),
         |observation| ReaderModel {
@@ -5823,6 +5834,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             notice: expect_notice.then(|| notice.clone()),
             early_draft: None,
             depart_during_question,
+            save_question_on_departure: false,
             progress_events: Some(events.clone()),
         };
         let mut submit_followup = superseded.then(|| {
