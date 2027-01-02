@@ -4711,9 +4711,27 @@ fn exercise_typed_page(
             calls: 0,
             pair_operation: None,
         };
-        let source = page.observe_source()?;
         let config = Config::default();
         let mut dispatch = Dispatch::local(&config, &ledger)?;
+        // On reuse an old failure stays visible, but is not an answer or a
+        // search instruction for the next two turns.
+        let old_failure = if failure.is_none() && fault.is_none() && !question_visible {
+            let source = page.observe_source()?;
+            let old = scope(&ledger, conversation, &source)?;
+            let saved = submit_typed_question(&ledger, &old, "Answer without searching.")?;
+            dispatch
+                .answer_typed_followup(&ledger, &mut Model::default(), saved, source, &mut page)
+                .expect_err("the provider has no reply yet");
+            let failed = &page.state.content.exchanges[0];
+            assert_eq!(
+                failed.turns[1].text,
+                "The response service could not complete this request."
+            );
+            Some(failed.clone())
+        } else {
+            None
+        };
+        let source = page.observe_source()?;
         let mut model = Model {
             replies: [prior_answer.clone(), "8".to_owned()].into(),
             ..Default::default()
@@ -4746,6 +4764,8 @@ fn exercise_typed_page(
         )?
         .exchanges;
         let original = page.state.content.clone();
+        assert_eq!(&original.exchanges[1..], old_failure.as_slice());
+        let previous_calls = page.calls;
         let request = scope(&ledger, conversation, &source)?;
         let saved = submit_typed_question(&ledger, &request, "double that")?;
         let user = saved.turn().clone();
@@ -4777,9 +4797,10 @@ fn exercise_typed_page(
                 .try_iter()
                 .last()
                 .expect("page at provider invocation");
-            let [submitted, earlier] = visible.content.exchanges.as_slice() else {
-                panic!("expected typed request plus the first exchange before the model replied")
+            let [submitted, earlier, older @ ..] = visible.content.exchanges.as_slice() else {
+                panic!("expected typed request above the prior answer before the model replied")
             };
+            assert_eq!(older, old_failure.as_slice());
             assert_eq!(submitted.turns.len(), 1);
             assert_eq!(submitted.turns[0].text, "double that");
             assert_eq!(earlier.turns[1].text, "4");
@@ -4966,7 +4987,17 @@ fn exercise_typed_page(
             result?,
             crate::workflow::conversation_dispatch::TypedReplyDelivery::Confirmed
         );
-        assert_eq!(page.calls, if question_visible { 1 } else { 2 });
+        assert_eq!(
+            page.calls - previous_calls,
+            if question_visible { 1 } else { 2 }
+        );
+        let followup: Value = serde_json::from_str(&model.seen[1].0[1])?;
+        let history = followup["history"]
+            .as_array()
+            .expect("prior Reader history");
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["text"], "24 / 6");
+        assert_eq!(history[1]["text"], "4");
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(turn.completion.unwrap().observation, page.observe_source()?);
         let mut actual = page.state.content.clone();
