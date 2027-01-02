@@ -802,6 +802,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                 } else {
                     (Outcome::Failed, request_failure_reason(error))
                 };
+                // Reader-only recognition already saved the capture. Leave it
+                // prepared so present_opened_failure can commit the failure
+                // and its reply together, just like a combined routing failure.
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                if self.workflow.opened_submission().is_some()
+                    && attempt.user.text.is_none()
+                    && crate::conversation_feedback::recognition_failure_message(&reason).is_some()
+                {
+                    return result;
+                }
                 if let Err(recording) = attempt.outcome(&self.ledger, false, outcome, reason) {
                     return Err(anyhow::anyhow!(
                         "{}; terminal recording failed: {recording:#}",

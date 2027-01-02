@@ -429,18 +429,23 @@ impl<M: LLMEngine> Orchestrator<M> {
                 .ledger
                 .expected(Namespace::Conversation, conversation)?;
         }
-        // Routing can stop before there is text to interpret. Tie the notice
-        // to the captured turn so a typed clarification can use this image.
-        let feedback = if let Some(user) = routed_user.filter(|_| {
+        // Reader-only recognition prepares its own capture. Combined routing
+        // can fail before that step and supplies the capture above instead.
+        let feedback = if let Some(user) = user.or(routed_user.as_ref()).filter(|turn| {
             reader
                 && request.is_none()
-                && crate::conversation_feedback::is_routing_failure(&fallback.reason, Some(message))
+                && turn.outcome == Outcome::Prepared
+                && crate::conversation_feedback::recognition_failure_message(&fallback.reason)
+                    == Some(message)
         }) {
             self.ledger.record_opened_reader_failure(
                 crate::conversation_feedback::routing_failure_operation(exchange),
                 expected,
                 self.ledger.expected(Namespace::Conversation, user.id)?,
-                user,
+                Turn {
+                    updated_ms: timestamp,
+                    ..user.clone()
+                },
                 fallback.reason.clone(),
             )?
         } else {
