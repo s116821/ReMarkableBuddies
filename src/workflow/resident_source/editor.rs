@@ -722,6 +722,11 @@ impl ResidentSourceOwner {
             }
             Ok(Some(revisit::Visit::Listen(_, armed))) => self.editor.stage(Some(*armed)),
             Ok(Some(revisit::Visit::Saving(save))) => self.editor.returned.push(*save),
+            Err(err) if shared.is_some() && err.is::<revisit::ChangedBeforeInsert>() => {
+                // The deferred Shared edit was consumed before the claim. Read
+                // the fresh scene once to authenticate the draft for Return.
+                self.editor.visit_pending = true;
+            }
             Err(err) if attempted => log::warn!("Returning saved answer: {err:#}"),
             // My files and unbound pages have no message to deliver.
             _ => {}
@@ -931,14 +936,24 @@ impl ResidentSourceOwner {
         );
         // As for an undeliverable-answer notice, Submit must match the
         // generated turn and its original capture. No Save permission.
+        let deliver = self.selected_foreground_interrupted()
+            && prefix.saved_question().is_some_and(|question| {
+                question.content_revision.is_some()
+                    && question.content_revision == saved.content_revision
+            });
         let armed = StockTypedBaseline::remember_shared_question(
             reader,
-            saved.clone(),
+            saved,
             &page.binding,
             scene,
-            generated,
+            generated.root.revision_id,
+            generated.turn.revision_id,
         )?;
-        self.editor.arm_selected(receipt.conversation, Some(armed));
+        // Arming Return on an empty draft blocks the pending visit.
+        // Keep the saved boundary so a later draft can still reopen.
+        if !deliver {
+            self.editor.arm_selected(receipt.conversation, Some(armed));
+        }
         Ok(())
     }
 

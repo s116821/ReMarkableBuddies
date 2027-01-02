@@ -326,6 +326,17 @@ fn selected_page(
     )))
 }
 
+#[derive(Debug)]
+pub(in crate::workflow) struct ChangedBeforeInsert;
+
+impl std::fmt::Display for ChangedBeforeInsert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Saved conversation changed before insertion")
+    }
+}
+
+impl std::error::Error for ChangedBeforeInsert {}
+
 fn write_return(
     notebook: Notebook,
     opened: Selection,
@@ -342,7 +353,7 @@ fn write_return(
     // Watch before the last read, so even a synchronous save is observable.
     ensure!(
         notebook.scene(&opened)?.is_some_and(|seen| seen == bytes) && watch.stable()?,
-        "Saved conversation changed before insertion"
+        ChangedBeforeInsert
     );
     let completion = send(request, &notebook, &opened)?;
     Ok(Some(Visit::Saving(Box::new(ReturnedAnswer {
