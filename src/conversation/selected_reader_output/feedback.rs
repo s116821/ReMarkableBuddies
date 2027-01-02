@@ -38,18 +38,16 @@ pub(in crate::conversation) fn request_failure_records(
             && matches!(user.outcome, Outcome::Prepared | Outcome::Interpreted),
         "selected Reader failure no longer owns its request"
     );
-    let clarification = *reason == AttemptReason::UnclearRequest;
+    // An unclear route has no words to keep. Only a readable question
+    // followed by a clarification remains part of the transcript.
+    let clarification =
+        *reason == AttemptReason::UnclearRequest && user.outcome == Outcome::Interpreted;
     let outcome = if *reason == AttemptReason::Canceled {
         Outcome::Canceled
     } else {
         Outcome::Failed
     };
-    if clarification {
-        ensure!(
-            user.outcome == Outcome::Interpreted,
-            "clarification requires a retained question"
-        );
-    } else {
+    if !clarification {
         user.outcome = outcome.clone();
     }
     let mut reply = crate::conversation_feedback::opened_reply(user, failure.message);
@@ -143,8 +141,7 @@ impl SelectedAdmission {
                 && (user.outcome == Outcome::Interpreted
                     || (receipt.evidence_origin == settlement::STOCK_READER_ORIGIN
                         && user.outcome == Outcome::Prepared
-                        && user.text.is_none()
-                        && *reason != AttemptReason::UnclearRequest)),
+                        && user.text.is_none())),
             "selected failure requires the original admitted request"
         );
         let (mut root, mut user) = (root.clone(), user.clone());

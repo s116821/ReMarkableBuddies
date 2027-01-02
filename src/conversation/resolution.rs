@@ -144,11 +144,33 @@ impl Ledger {
             let Record::OutcomeFact(fact) = record else {
                 return None;
             };
-            if fact.outcome != Outcome::Failed {
+            if fact.outcome != Outcome::Failed
+                || (fact.turn != question.id && fact.turn != notice.id)
+            {
                 return None;
             }
-            // A recognition failure has no transcription. Its own operation and
-            // notice identify the captured page, even after a previous answer.
+            // Local stock writes a fresh operation ID. Shared stock uses
+            // the deterministic failure receipt for this exact exchange.
+            if matches!(
+                history,
+                NoticeHistory::LocalStock | NoticeHistory::SharedStock
+            ) && question.outcome == Outcome::Failed
+            {
+                if fact.turn != question.id
+                    || question.sources.len() != 1
+                    || (matches!(history, NoticeHistory::SharedStock)
+                        && fact.id
+                            != crate::writer::stage(
+                                question.exchange,
+                                "selected-reader-request-failure",
+                            ))
+                {
+                    return None;
+                }
+                return crate::conversation_feedback::recognition_failure_message(&fact.reason)
+                    .filter(|message| Some(*message) == notice.text.as_deref())
+                    .map(|_| fact);
+            }
             if matches!(history, NoticeHistory::Local)
                 && fact.turn == question.id
                 && question.outcome == Outcome::Failed
@@ -328,7 +350,13 @@ impl Ledger {
             .map(|view| view.target.source.record.record);
         if binding.evidence_origin == super::settlement::STOCK_READER_ORIGIN {
             let records = self.inspect(request.conversation, false)?;
-            return Self::stock_followup_page(&records, request, binding, page);
+            return Self::stock_followup_page(
+                &records,
+                request,
+                binding,
+                page,
+                NoticeHistory::LocalStock,
+            );
         }
         let Some(capture) = self.bound_resident_reader_capture(request, binding, preferred)? else {
             return Ok(super::ContextView::default());
@@ -365,7 +393,17 @@ impl Ledger {
         request: &Turn,
         binding: &super::BindingReceipt,
         mut page: super::ContextView,
+        history: NoticeHistory,
     ) -> Result<super::ContextView> {
+        // Stock captures are saved page images, not resident screenshots.
+        // A new hold can fail on the same page as a prior successful answer.
+        // Never substitute that older image for a clarification of this one.
+        let missed = if request.id == crate::writer::stage(request.exchange, "composer-user") {
+            Self::matching_handwritten_notice(records, request.sequence, history)
+                .map(|(question, _, _)| question.id)
+        } else {
+            None
+        };
         let preferred = page
             .targets
             .first()
@@ -379,7 +417,8 @@ impl Ledger {
             .collect();
         let eligible = records.iter().filter_map(|record| match record {
             Record::Turn(turn)
-                if turn.outcome == Outcome::Interpreted && turn.sequence < request.sequence =>
+                if turn.sequence < request.sequence
+                    && missed.map_or(turn.outcome == Outcome::Interpreted, |id| turn.id == id) =>
             {
                 turn.sources.iter().find_map(|id| {
                     let image = *images.get(id)?;
@@ -465,9 +504,11 @@ impl Ledger {
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-enum NoticeHistory {
+pub(super) enum NoticeHistory {
     Local,
     Shared,
+    LocalStock,
+    SharedStock,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

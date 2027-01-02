@@ -223,6 +223,7 @@ impl SelectedSubmission<false> {
                             &self.user,
                             binding.receipt(),
                             ContextView::default(),
+                            super::resolution::NoticeHistory::SharedStock,
                         )?,
                         receiving::RequestSource::NoDocument,
                     )

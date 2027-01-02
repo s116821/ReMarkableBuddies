@@ -443,10 +443,12 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     use crate::device::stock_reader::PROCEDURE;
     use std::time::Instant;
 
+    const CLARIFY: &str = "I meant the circled expression.";
     #[derive(Clone, Copy)]
     enum Answer {
         Valid,
         Refused,
+        Unclear,
         Long,
         Math,
         Division,
@@ -485,9 +487,15 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             handoff: &mut ModelHandoff<'_>,
         ) -> Result<String> {
             progress()?;
+            let clarifying = self.submissions == 1
+                && matches!(
+                    self.recognition,
+                    Answer::Unclear | Answer::Refused | Answer::Invalid(_)
+                );
             handoff(&mut || {
                 self.submissions += 1;
-                if self.submissions >= 3 && matches!(self.answer, Answer::Division) {
+                if clarifying || (self.submissions >= 3 && matches!(self.answer, Answer::Division))
+                {
                     let payload = self
                         .parts
                         .iter()
@@ -495,6 +503,13 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                         .find(|value| value.get("request").is_some())
                         .context("missing follow-up payload")?;
                     let history = payload["history"].as_array().context("missing history")?;
+                    assert_eq!(self.images, 1);
+                    assert_eq!(payload["historical_images"].as_array().unwrap().len(), 1);
+                    if clarifying {
+                        assert_eq!(payload["request"], CLARIFY);
+                        assert!(history.is_empty());
+                        return Ok(());
+                    }
                     let index = self.submissions - 3;
                     assert_eq!(
                         payload["request"],
@@ -513,8 +528,6 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     } else {
                         assert_eq!(history[0]["text"], "24 / 6");
                     }
-                    assert_eq!(self.images, 1);
-                    assert_eq!(payload["historical_images"].as_array().unwrap().len(), 1);
                     return Ok(());
                 }
                 assert_eq!(self.images, 4);
@@ -543,11 +556,15 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 }
                 Ok(())
             })?;
+            if clarifying {
+                return Ok("4".into());
+            }
             if self.submissions >= 3 && matches!(self.answer, Answer::Division) {
                 return Ok(["8", "16", "32", "64", "64 × 2 = 128"][self.submissions - 3].into());
             }
             match self.submissions {
                 1 => match self.recognition {
+                    Answer::Unclear => Ok(r#"{"intent":"unresolved"}"#.into()),
                     Answer::Valid => Ok(stock_reading(
                         "What is the alpha acceleration convention?",
                         "acceleration",
@@ -580,6 +597,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                         change();
                     }
                     match self.answer {
+                        Answer::Unclear => unreachable!("recognition only"),
                         Answer::Valid if matches!(self.recognition, Answer::Math) => {
                             Ok("ANSWER: 6.".into())
                         }
@@ -603,6 +621,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     for (enabled, stale, foreign, recognition, answer) in [
         (true, false, false, Answer::Valid, Answer::Valid),
         (false, false, false, Answer::Division, Answer::Division),
+        (false, false, false, Answer::Unclear, Answer::Valid),
         (true, false, false, Answer::Valid, Answer::Long),
         (true, false, false, Answer::Valid, Answer::Math),
         (true, false, false, Answer::Math, Answer::Valid),
@@ -632,7 +651,12 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         } else {
             MemoryMode::Off
         };
-        let setup = Setup::with_writer(mode, true, false, matches!(recognition, Answer::Division));
+        let setup = Setup::with_writer(
+            mode,
+            true,
+            false,
+            matches!(recognition, Answer::Division | Answer::Unclear),
+        );
         if foreign {
             let mut saved: Value = serde_json::from_slice(&fs::read(&setup.path)?)?;
             saved["memory"]["selection"]["binding_sha256"] =
@@ -675,15 +699,17 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             answer,
             after_answer_handoff: stale.then_some(&change as &dyn Fn()),
         };
-        let result = ReaderPreferences::from_binding(
-            setup.f.a.clone(),
-            setup.path.clone(),
-            &setup.reader,
-            Instant::now(),
-            setup.f.binding.clone(),
-            |_| panic!("stock Reader requires no fixture transport"),
-        )
-        .and_then(|(policy, token)| {
+        let preferences = || {
+            ReaderPreferences::from_binding(
+                setup.f.a.clone(),
+                setup.path.clone(),
+                &setup.reader,
+                Instant::now(),
+                setup.f.binding.clone(),
+                |_| panic!("stock Reader requires no fixture transport"),
+            )
+        };
+        let result = preferences().and_then(|(policy, token)| {
             crate::workflow::run_selected_stock_fixture(
                 setup.reader.clone(),
                 policy,
@@ -730,6 +756,10 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         );
         let failure = match if recognized { answer } else { recognition } {
             Answer::Valid | Answer::Long | Answer::Math | Answer::Division => None,
+            Answer::Unclear => Some((
+                AttemptReason::UnclearRequest,
+                "I'm not sure what you meant. Could you rephrase that?",
+            )),
             Answer::Refused => Some((
                 AttemptReason::ProviderFailure,
                 "The response service could not complete this request.",
@@ -770,6 +800,20 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     .iter()
                     .any(|record| matches!(record, Record::OutcomeFact(fact)
                     if fact.turn == user.id && fact.reason == reason)));
+                if !recognized {
+                    let scene = format!("ReMarkableBuddies\n\nA: {message}\n");
+                    let updated = crate::workflow::SharedStockReader::check_arithmetic_followup(
+                        setup.reader.clone(),
+                        preferences()?,
+                        &receipt,
+                        (user, reply),
+                        &mut model,
+                        &scene,
+                        (CLARIFY, "4"),
+                    )?;
+                    assert!(updated.ends_with(&format!("A: 4\nA: {message}\n")));
+                    assert_eq!(model.submissions, 2);
+                }
                 continue;
             }
             if settle_reused {
@@ -817,17 +861,9 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 .into_iter()
                 .enumerate()
                 {
-                    let preferences = ReaderPreferences::from_binding(
-                        setup.f.a.clone(),
-                        setup.path.clone(),
-                        &setup.reader,
-                        Instant::now(),
-                        setup.f.binding.clone(),
-                        |_| panic!("typed follow-up opened a new transport"),
-                    )?;
                     scene = crate::workflow::SharedStockReader::check_arithmetic_followup(
                         setup.reader.clone(),
-                        preferences,
+                        preferences()?,
                         &receipt,
                         (user, reply),
                         &mut model,

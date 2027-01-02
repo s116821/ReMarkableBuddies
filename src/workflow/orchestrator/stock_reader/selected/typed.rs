@@ -400,7 +400,11 @@ impl SharedStockReader {
             .prepare_shared_stock_reader(&mut pending, &observation, &baseline)
             .is_err());
         assert_eq!(request.context.request(), &submitted);
-        if prompt == "double that" {
+        if original.0.outcome == Outcome::Failed {
+            assert!(request.context.history().is_empty());
+            assert!(request.source.targets.is_empty());
+            assert!(request.source.target_uses.is_empty());
+        } else if prompt == "double that" {
             let [question, answer] = request.context.history() else {
                 anyhow::bail!("Expected exactly the first exchange in prior history")
             };
