@@ -226,6 +226,7 @@ fn shared_whole_notebook_drafts_only_from_complete_saved_originals() -> Result<(
             notice: (failure.is_some() || oversized).then(|| notice.clone()),
             early_draft: editing.then_some(UNSENT_WRITER_REVISION),
             depart_during_question: false,
+            save_question_on_departure: false,
             progress_events: None,
         };
         let target = Cell::new(None);

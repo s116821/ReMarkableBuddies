@@ -3534,7 +3534,7 @@ impl ResidentSourceOwner {
         if prefix.question.is_none() || !matches!(prefix.prewrite, Ok(None)) {
             return;
         }
-        if self.fatal || self.canceled() {
+        if self.fatal || self.canceled {
             prefix.prewrite = Err(());
             return;
         }
@@ -3543,8 +3543,15 @@ impl ResidentSourceOwner {
             return;
         };
         let receipt = page.binding.receipt();
-        // The watch binds its readback to the visit where typing started.
-        prefix.prewrite = match prefix.output.watch.observe_current_prefix(&prefix.typed) {
+        // The final foreground read can consume the question's save event.
+        // At handoff read its bound file once, without typing or waiting.
+        let observed = if self.foreground_interrupted {
+            prefix.output.watch.recheck_on_handoff();
+            prefix.output.watch.observe_original_prefix(&prefix.typed)
+        } else {
+            prefix.output.watch.observe_current_prefix(&prefix.typed)
+        };
+        prefix.prewrite = match observed {
             Ok(None) => Ok(None),
             Ok(Some(mut save))
                 if save.observation.document == receipt.observed_document
@@ -3557,11 +3564,18 @@ impl ResidentSourceOwner {
                         .observation
                         .content_revision
                         .as_deref()
-                        .is_some_and(crate::storage::valid_digest)
-                    && input.require_quiet().is_ok() =>
+                        .is_some_and(crate::storage::valid_digest) =>
             {
-                if !self.editor.enabled() {
-                    save.baseline = None;
+                // A touch can retire the live listener without invalidating
+                // the exact saved question. Losing the input device cannot.
+                match input.poll() {
+                    Ok(InputProgress::Quiet)
+                        if !self.foreground_interrupted && self.editor.enabled() => {}
+                    Ok(_) => save.baseline = None,
+                    Err(_) => {
+                        prefix.prewrite = Err(());
+                        return;
+                    }
                 }
                 Ok(Some(save))
             }
@@ -6932,6 +6946,7 @@ pub(crate) mod tests {
         pub notice: Option<SavedNotice>,
         pub early_draft: Option<&'static str>,
         pub depart_during_question: bool,
+        pub save_question_on_departure: bool,
         pub progress_events: Option<Rc<RefCell<Vec<&'static str>>>>,
     }
 
@@ -8650,6 +8665,7 @@ pub(crate) mod tests {
                     }),
                     watch: Box::new(shared_source_submission::SavedScene {
                         switch: None,
+                        hold_for_handoff: fixture.save_question_on_departure,
                         question_save_pending: false,
                         scene,
                         native_scene: fixture.notice.is_some(),
@@ -8737,6 +8753,7 @@ pub(crate) mod tests {
                     watch: Box::new(ReusedQuestionSave(
                         shared_source_submission::SavedScene {
                             switch: None,
+                            hold_for_handoff: false,
                             question_save_pending: false,
                             scene,
                             native_scene: false,
@@ -8904,6 +8921,7 @@ pub(crate) mod tests {
             };
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 switch: self.reader_switch.clone(),
+                hold_for_handoff: false,
                 question_save_pending: self.expire_after_question,
                 native_scene: self.native_question_scene,
                 scene: scene.clone(),

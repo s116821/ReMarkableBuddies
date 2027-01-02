@@ -1729,16 +1729,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                             .service_health
                             .as_mut()
                             .context("selected output service health absent")?;
-                        // The editor can lose the foreground while generating
-                        // or on the last observation before the first key.
-                        let saved = page
-                            .prefix
-                            .as_ref()
-                            .filter(|prefix| {
-                                prefix.question.as_deref() == Some(result.question.as_str())
-                            })
-                            .and_then(|prefix| prefix.saved_question())
-                            .cloned();
                         let mut started = false;
                         let rendered = if owner.selected_foreground_interrupted() {
                             Ok(())
@@ -1777,19 +1767,28 @@ impl<M: LLMEngine> Orchestrator<M> {
                         // save check, before any answer write has begun.
                         use super::resident_output::development::saved_reader::InexactSave;
                         let changed = rendered.as_ref().is_err_and(|e| e.is::<InexactSave>());
-                        if !started
-                            && !health.failed()
-                            && (owner.selected_foreground_interrupted() || changed)
-                            && owner.resume_shared_question(attempt, &mut page).is_err()
-                        {
-                            log::debug!("No current Shared question to resume");
-                        }
-                        if !started && !health.failed() && owner.selected_foreground_interrupted() {
-                            if let Some(saved) = saved {
+                        let interrupted = owner.selected_foreground_interrupted();
+                        if !started && !health.failed() && (interrupted || changed) {
+                            if interrupted {
+                                owner.observe_selected_prefix(&mut page);
+                            }
+                            if owner.resume_shared_question(attempt, &mut page).is_err() {
+                                log::debug!("No current Shared question to resume");
+                            }
+                            if let Some(saved) = page
+                                .prefix
+                                .as_ref()
+                                .filter(|prefix| {
+                                    interrupted
+                                        && prefix.question.as_deref()
+                                            == Some(result.question.as_str())
+                                })
+                                .and_then(|prefix| prefix.saved_question())
+                            {
                                 self.workflow
                                     .defer_shared_answer(selected.handwritten_return(
                                         &binding,
-                                        &saved,
+                                        saved,
                                         &result.question,
                                         &result.answer,
                                     )?);
@@ -2412,7 +2411,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                 self.selected_first_answer.as_mut(),
                 workflow.resident_source.as_mut(),
             ) {
-                owner.observe_selected_prefix(page);
+                // After a touch, only the one-time handoff check can use the save.
+                if !owner.selected_foreground_interrupted() {
+                    owner.observe_selected_prefix(page);
+                }
                 if answering.get() {
                     workflow.check_shared_handwritten_submit(attempt, page)?;
                 }
