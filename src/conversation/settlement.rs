@@ -50,6 +50,7 @@ pub(crate) const INSTALLED_FIRST_COMPOSER_READBACK: &str = "installed-first-comp
 pub(crate) const INSTALLED_REUSED_PREWRITE: &str = "installed-reused-prewrite-v1";
 pub(crate) const INSTALLED_REOPENED_PREWRITE: &str = "installed-reopened-prewrite-v1";
 pub(crate) const INSTALLED_REUSED_READBACK: &str = "installed-reused-exact-readback-v1";
+pub(super) const INSTALLED_READER_REFUSAL: &str = "installed-reader-refused-before-edit-v1";
 // Ordinary installed output can share a file save with a subsequent edit.
 // This does not authorize settling a selected first-write transaction.
 pub(crate) const INSTALLED_SUBMITTED_READBACK: &str = "installed-submitted-scene-readback-v1";
@@ -208,11 +209,10 @@ pub(super) fn installed_first_reader_settled(
     outcome: &OutcomeFact,
     mut reads: Option<&mut SelectedReadBudget>,
 ) -> Result<bool> {
-    let Some(settlement) = outcome
-        .settlement
-        .as_ref()
-        .filter(|settlement| installed_reader_readback(&settlement.procedure))
-    else {
+    let Some(settlement) = outcome.settlement.as_ref().filter(|settlement| {
+        installed_reader_readback(&settlement.procedure)
+            || settlement.procedure == INSTALLED_READER_REFUSAL
+    }) else {
         return Ok(false);
     };
     let intent = original
@@ -227,9 +227,7 @@ pub(super) fn installed_first_reader_settled(
     };
     ensure!(
         head.actor_id == store.actor_id
-            && settlement.state == IntentSettlementState::VerifiedSubmitted
             && installed_reader_origin(&settlement.origin)
-            && outcome.outcome == Outcome::Completed
             && outcome.reason == AttemptReason::OutputPending
             && outcome.id == pending::pending_id(intent.operation)
             && intent.evidence.contains(binding_pin),
@@ -259,12 +257,33 @@ pub(super) fn installed_first_reader_settled(
     let Record::Turn(completed) = projection.exact_reference(completion_pin)? else {
         bail!("installed Reader save completion variant differs");
     };
+    if settlement.procedure == INSTALLED_READER_REFUSAL {
+        let mut generated = previous.clone();
+        generated.outcome = Outcome::Generated;
+        ensure!(
+            settlement.state == IntentSettlementState::VerifiedNoEffect
+                && outcome.outcome == Outcome::Failed
+                && settlement.origin == binding.receipt.evidence_origin
+                && intent.source.evidence_procedure == INSTALLED_REUSED_PREWRITE
+                && matches_reader_output_source(&binding.receipt, &intent.source)
+                && projection.current_reference(Namespace::Conversation, intent.turn)?
+                    == *completion_pin
+                && previous.outcome == Outcome::ReconcileRequired
+                && previous.completion.is_none()
+                && generated == *completed,
+            "installed Reader refusal differs from its write"
+        );
+        return Ok(true);
+    }
     let evidence = completed
         .completion
         .as_ref()
         .context("installed Reader save omitted evidence")?;
     ensure!(
-        projection.current_reference(Namespace::Conversation, intent.turn)? == *completion_pin
+        settlement.state == IntentSettlementState::VerifiedSubmitted
+            && outcome.outcome == Outcome::Completed
+            && projection.current_reference(Namespace::Conversation, intent.turn)?
+                == *completion_pin
             && previous.outcome == Outcome::ReconcileRequired
             && completed.outcome == Outcome::Completed
             && evidence.native_operation == intent.operation

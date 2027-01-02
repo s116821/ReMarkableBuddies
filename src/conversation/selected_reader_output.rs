@@ -265,6 +265,11 @@ impl SelectedAdmission {
     }
 }
 
+enum EditorResult<'a> {
+    Saved(&'a SourceObservation),
+    RefusedBeforeEdit,
+}
+
 impl Pending {
     pub(crate) fn admission(&self) -> &SelectedAdmission {
         &self.admission
@@ -286,6 +291,18 @@ impl Pending {
         &self,
         observation: SourceObservation,
     ) -> Result<(Uuid, SelectionToken)> {
+        let (root, _, token) = self.settle(EditorResult::Saved(&observation))?;
+        Ok((root, token))
+    }
+
+    /// Only an explicit rejection from the editor can release this write.
+    /// Keep the answer in context, without claiming it appeared on the page.
+    pub(crate) fn refused_before_edit(&self) -> Result<(Uuid, Uuid)> {
+        let (root, turn, _) = self.settle(EditorResult::RefusedBeforeEdit)?;
+        Ok((root, turn))
+    }
+
+    fn settle(&self, result: EditorResult<'_>) -> Result<(Uuid, Uuid, SelectionToken)> {
         self.admission.mutate(|store| {
             let snapshot = store
                 .selected_snapshot(self.admission.scope(), MAX_ITEMS)?
@@ -344,27 +361,50 @@ impl Pending {
                     && fact_head.actor_id == store.actor_id
                     && fact.turn == turn.id
                     && fact.reason == AttemptReason::OutputPending
-                    && fact.settlement.is_none()
-                    && settlement::matches_installed_first_readback(
-                        &binding.receipt,
-                        &intent.source,
-                        &observation
-                    ),
+                    && fact.settlement.is_none(),
                 "selected Reader saved text differs from its original output"
             );
             let operation = Uuid::new_v4();
-            let completed_procedure = observation.evidence_procedure.clone();
             let mut turn = turn.clone();
-            turn.completion = Some(CompletionEvidence {
-                native_operation: intent.operation,
-                exact_text: turn
-                    .text
-                    .clone()
-                    .context("selected Reader answer missing")?,
-                procedure: observation.evidence_procedure.clone(),
-                observation,
-            });
-            turn.outcome = Outcome::Completed;
+            let (state, procedure) = match result {
+                EditorResult::Saved(observation) => {
+                    ensure!(
+                        settlement::matches_installed_first_readback(
+                            &binding.receipt,
+                            &intent.source,
+                            observation
+                        ),
+                        "selected Reader save differs from its write"
+                    );
+                    turn.completion = Some(CompletionEvidence {
+                        native_operation: intent.operation,
+                        exact_text: turn
+                            .text
+                            .clone()
+                            .context("selected Reader answer missing")?,
+                        procedure: observation.evidence_procedure.clone(),
+                        observation: observation.clone(),
+                    });
+                    turn.outcome = Outcome::Completed;
+                    (
+                        IntentSettlementState::VerifiedSubmitted,
+                        observation.evidence_procedure.clone(),
+                    )
+                }
+                EditorResult::RefusedBeforeEdit => {
+                    ensure!(
+                        turn.completion.is_none()
+                            && intent.source.evidence_procedure
+                                == settlement::INSTALLED_REUSED_PREWRITE,
+                        "expected an unacknowledged Reader insertion"
+                    );
+                    turn.outcome = Outcome::Generated;
+                    (
+                        IntentSettlementState::VerifiedNoEffect,
+                        settlement::INSTALLED_READER_REFUSAL.to_owned(),
+                    )
+                }
+            };
             let completed = pending::new_record(
                 store.actor_id,
                 turn.id,
@@ -372,16 +412,18 @@ impl Pending {
                 Record::Turn(turn),
                 vec![],
             )?;
+            let answer = pending::pin(&completed)?;
+            let revision = answer.revision_id;
             let settled = settlement::fact(
                 &original,
                 &RetainedSettlementRequest {
                     operation,
                     original_operation: intent.operation,
-                    state: IntentSettlementState::VerifiedSubmitted,
+                    state,
                     reason: AttemptReason::OutputPending,
-                    procedure: completed_procedure,
+                    procedure,
                     origin: binding.receipt.evidence_origin.clone(),
-                    evidence: vec![self.binding.clone(), pending::pin(&completed)?],
+                    evidence: vec![self.binding.clone(), answer],
                     media: vec![],
                 },
             )?;
@@ -405,7 +447,7 @@ impl Pending {
             );
             // Settlement advances the assistant and its outcome fact. The
             // checked conversation root remains current in that publication.
-            Ok((root_head.revision_id, publication.token))
+            Ok((root_head.revision_id, revision, publication.token))
         })
     }
 }

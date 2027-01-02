@@ -40,6 +40,20 @@ enum Content {
     },
 }
 
+#[derive(Debug)]
+struct RefusedQuestion {
+    root: Uuid,
+    revision: Uuid,
+}
+
+impl std::fmt::Display for RefusedQuestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Shared Reader edit refused before mutation")
+    }
+}
+
+impl std::error::Error for RefusedQuestion {}
+
 impl SharedReturn {
     pub(in crate::workflow) fn new(
         policy: &ReaderPreferences,
@@ -251,11 +265,21 @@ impl SharedReturn {
         ))
     }
 
+    fn handwritten_answer(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Answer {
+                handwritten: Some(_),
+                ..
+            }
+        )
+    }
+
     fn matches(&self, opened: &Selection) -> bool {
         let receipt = self.binding.receipt();
         receipt.observed_document == opened.document()
             && receipt.observed_page == opened.page()
-            && self.visit != opened.visit
+            && (self.visit != opened.visit || self.handwritten_answer())
     }
 
     fn target(
@@ -265,7 +289,7 @@ impl SharedReturn {
     ) -> Result<SelectedFirstOutputTarget> {
         ensure!(
             self.matches(opened),
-            "Expected a fresh visit to the same question"
+            "Expected an eligible visit to the same question"
         );
         SelectedFirstOutputTarget::for_typed_editor(
             &self.binding,
@@ -322,11 +346,26 @@ impl SharedReturn {
             )?);
             Ok(())
         })?;
+        let (pin, pending) = claim.context("Missing shared reply claim")?;
+        drop(pin);
+        if self.handwritten_answer()
+            && matches!(
+                result,
+                Reply::Rejected(
+                    remarkable_open_sdk::native_adapter::Rejection::ExecutorBeforeMutation
+                )
+            )
+        {
+            let Completion::Shared(write) = pending else {
+                anyhow::bail!("Missing shared Reader answer claim");
+            };
+            let (root, revision) = write.refused_before_edit()?;
+            anyhow::bail!(RefusedQuestion { root, revision });
+        }
         ensure!(
             matches!(result, Reply::TextInserted),
             "Shared reply edit unconfirmed"
         );
-        let (_, pending) = claim.context("Missing shared reply claim")?;
         Ok(pending)
     }
 }
@@ -362,7 +401,7 @@ pub(in crate::workflow) fn shared(
                 "Shared page placement changed before dispatch"
             );
             let (now, _) = draft_scene(runtime, &opened.facts)?;
-            ensure!(now == *live, "Shared question changed before dispatch");
+            ensure!(now == *live, ChangedBeforeInsert);
             Ok(())
         },
         insert,
@@ -390,7 +429,7 @@ fn shared_page(
         let edit = answer.edit(opened.facts.page(), &previous)?;
         let (policy, token) = open_policy(answer.config.clone())?;
         ensure!(token == answer.token, "Shared answer superseded");
-        return write_return(
+        let result = write_return(
             notebook,
             opened,
             target.source().clone(),
@@ -406,6 +445,27 @@ fn shared_page(
                 })
             },
         );
+        // The file may still show the unchanged question when the editor
+        // already has a draft. Only a definite refusal can restore Return.
+        let Some(refused) = result
+            .as_ref()
+            .err()
+            .and_then(|e| e.downcast_ref::<RefusedQuestion>())
+        else {
+            return result;
+        };
+        let armed = StockTypedBaseline::remember_shared_question(
+            reader,
+            live,
+            &answer.binding,
+            native_text::read(&scene)?,
+            refused.root,
+            refused.revision,
+        )?;
+        return Ok(Some(Visit::Listen(
+            answer.binding.receipt().conversation,
+            Box::new(armed),
+        )));
     }
 
     Ok(
@@ -423,7 +483,7 @@ impl SharedStockReader {
         generated: &SelectedReaderAcknowledgment,
         saved: &SourceObservation,
         mut opened: Selection,
-        (text, draft): (&str, &str),
+        (text, draft, saved_draft): (&str, &str, bool),
     ) -> Result<(SourceObservation, String, Uuid)> {
         let original = staged_question_scene(text);
         let mut live = saved.clone();
@@ -444,34 +504,79 @@ impl SharedStockReader {
             live.clone(),
             binding,
             native_text::read(&original)?,
-            generated,
+            generated.root.revision_id,
+            notice,
         )?;
         assert_eq!(armed.saved_notice_revision(), Some(notice));
         let scene = staged_question_scene(&text.replacen("\n\n", &format!("\n{draft}\n"), 1));
-        opened.visit = Uuid::new_v4().to_string();
-        live.visit.clone_from(&opened.visit);
-        live.content_revision = Some(digest(&scene));
-        let notebook =
-            Notebook::fixture(reader.writer_store().paths.cache.clone()).for_typed_reply();
-        let result = shared_page(
-            reader,
-            (notebook, opened),
-            (live, scene.clone()),
-            &mut deferred,
-            |_| panic!("A draft must not start output"),
-            |_, _, _| panic!("Unexpected dispatch"),
-            |_, _, _| panic!("Deferred answer overwrote a draft"),
-        )?;
+        let root = reader
+            .writer_store()
+            .paths
+            .cache
+            .join("shared-draft-return");
+        let notebook = || Notebook::fixture(root.clone()).for_typed_reply();
+        let result = if saved_draft {
+            opened.visit = Uuid::new_v4().to_string();
+            live.visit.clone_from(&opened.visit);
+            live.content_revision = Some(digest(&scene));
+            shared_page(
+                reader,
+                (notebook(), opened),
+                (live, scene.clone()),
+                &mut deferred,
+                |_| panic!("A saved draft must not start output"),
+                |_, _, _| panic!("Unexpected dispatch"),
+                |_, _, _| panic!("Deferred answer overwrote a draft"),
+            )?
+        } else {
+            // The saved file still contains just the question. The live editor
+            // sees the draft and refuses the same-visit insertion before editing.
+            let (_, path) = returned_question(
+                &root,
+                opened.session.clone(),
+                (
+                    opened.document(),
+                    binding.receipt().source.page,
+                    opened.page(),
+                ),
+                text,
+            )?;
+            let attempt = shared_page(
+                reader,
+                (notebook(), opened),
+                (live.clone(), original.clone()),
+                &mut deferred,
+                |_| policy.fixture_reopener()(reader),
+                |_, _, current| {
+                    assert_eq!(current, &live);
+                    Ok(())
+                },
+                |conversation, edit, start| {
+                    assert_eq!(conversation, binding.receipt().conversation);
+                    assert_eq!(edit.before, text);
+                    assert_eq!(edit.text, format_answer_after_question("4"));
+                    start()?;
+                    Ok(Reply::Rejected(
+                        remarkable_open_sdk::native_adapter::Rejection::ExecutorBeforeMutation,
+                    ))
+                },
+            )?;
+            assert_eq!(std::fs::read(path)?, original);
+            attempt
+        };
         assert!(deferred.is_none());
         let Some(Visit::Listen(conversation, armed)) = result else {
             anyhow::bail!("Expected a listener for the handwritten follow-up")
         };
         assert_eq!(conversation, binding.receipt().conversation);
-        assert_eq!(armed.saved_notice_revision(), Some(notice));
+        let current = armed
+            .saved_notice_revision()
+            .context("Missing answer revision")?;
+        assert_eq!(current == notice, saved_draft);
         let (visit, recovered) = armed.saved_draft(&scene)?.context("Missing unsent reply")?;
         assert_eq!(recovered, draft);
         assert_eq!(visit.content_revision, Some(revision));
-        Ok((visit, recovered, notice))
+        Ok((visit, recovered, current))
     }
 
     pub(crate) fn check_shared_writer_return(

@@ -5566,7 +5566,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         InvalidWebEvidence,
         Superseded,
         SupersededAfterGeneration,
-        DraftAfterGeneration,
+        DraftAfterGeneration { saved: bool },
         SupersededDuringLookup,
     }
 
@@ -5695,7 +5695,20 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (2, true, false, Failure::Provider, false),
         (2, false, false, Failure::Superseded, false),
         (2, false, false, Failure::SupersededAfterGeneration, false),
-        (2, false, false, Failure::DraftAfterGeneration, false),
+        (
+            2,
+            false,
+            false,
+            Failure::DraftAfterGeneration { saved: true },
+            false,
+        ),
+        (
+            2,
+            false,
+            false,
+            Failure::DraftAfterGeneration { saved: false },
+            false,
+        ),
         (2, false, false, Failure::SupersededDuringLookup, false),
         (2, false, true, Failure::Provider, false),
         (1, false, false, Failure::Local, false),
@@ -5739,8 +5752,11 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let missed_selection = failure == Failure::NoSelection;
         let circled_note = matches!(failure, Failure::NoWriterSelection(_));
         let during_lookup = failure == Failure::SupersededDuringLookup;
-        let drafted = failure == Failure::DraftAfterGeneration;
-        let after_generation = drafted || failure == Failure::SupersededAfterGeneration;
+        let drafted = match failure {
+            Failure::DraftAfterGeneration { saved } => Some(saved),
+            _ => None,
+        };
+        let after_generation = drafted.is_some() || failure == Failure::SupersededAfterGeneration;
         let superseded = during_lookup || after_generation || failure == Failure::Superseded;
         let canceled = failure == Failure::SessionLost;
         let expect_notice = !edit_prefix && !depart_during_question && !superseded && !canceled;
@@ -6039,7 +6055,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             ),
             Failure::Superseded
             | Failure::SupersededAfterGeneration
-            | Failure::DraftAfterGeneration
+            | Failure::DraftAfterGeneration { .. }
             | Failure::SupersededDuringLookup => {
                 unreachable!("superseded answer was checked above")
             }
@@ -6141,7 +6157,7 @@ fn submit_during_handwritten_answer(
     (document, page): (Uuid, Uuid),
     text: &str,
     after_generation: bool,
-    drafted: bool,
+    drafted: Option<bool>,
 ) -> Result<()> {
     use crate::conversation::{
         selected_reader_output::first_reader_scene_operation,
@@ -6301,7 +6317,7 @@ fn submit_during_handwritten_answer(
         };
         assert!(submit(followup, &observed, stale).is_err());
     }
-    let reopened = if drafted {
+    let reopened = if let Some(saved_draft) = drafted {
         let (_, generated) = answer.context("expected the published answer")?;
         let input = crate::workflow::SharedStockReader::check_shared_handwritten_draft(
             reader,
@@ -6310,18 +6326,29 @@ fn submit_during_handwritten_answer(
             generated,
             &observed,
             editor_selection(binding, &observed)?,
-            (text, followup),
+            (text, followup, saved_draft),
         )?;
-        assert_eq!(
-            &store
-                .selected_snapshot(reader.scope(), MAX_ITEMS)?
-                .unwrap()
-                .token,
-            binding.selection()
-        );
+        let latest = store
+            .selected_snapshot(reader.scope(), MAX_ITEMS)?
+            .unwrap()
+            .token;
+        assert_eq!(&latest == binding.selection(), saved_draft);
         Some(input)
     } else {
         None
+    };
+    let refreshed;
+    let binding = if drafted == Some(false) {
+        let (_, token) = policy.fixture_reopener()(reader)?;
+        let SelectedBindingInspection::HistoricalCandidate(candidate) =
+            reader.inspect_buddy_binding(&token, conversation, document, page)?
+        else {
+            anyhow::bail!("missing current binding after the refused write");
+        };
+        refreshed = candidate;
+        &refreshed
+    } else {
+        binding
     };
     let send = || match &reopened {
         Some((visit, draft, revision)) => submit_native_after_writer(

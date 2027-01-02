@@ -298,14 +298,13 @@ impl StockTypedBaseline {
         saved: SourceObservation,
         binding: &SelectedBindingCandidate,
         page: native_text::NativeText,
-        generated: &crate::conversation::SelectedReaderAcknowledgment,
+        root: Uuid,
+        revision: Uuid,
     ) -> Result<Self> {
         // The opening predates generation. Only the acknowledged answer's
         // root can authorize a subsequent Submit.
         let binding = binding.binding_revision();
-        let root = generated.root.revision_id;
-        let armed =
-            Self::saved_selected_notice(saved, binding, root, page, generated.turn.revision_id)?;
+        let armed = Self::saved_selected_notice(saved, binding, root, page, revision)?;
         reader.remember_shared_input(
             armed.observation(),
             binding,
