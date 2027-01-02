@@ -143,9 +143,7 @@ impl FixtureRecoveryProfile {
 ))]
 pub struct InstalledOutput {
     profile: Pinned,
-    firmware: String,
-    #[cfg(feature = "installed-resident-output")]
-    pub(crate) supports_insert_after: bool,
+    policy: &'static ApprovedOutput,
     digest: [u8; 32],
     native_profile: [u8; 32],
     adapter: [u8; 32],
@@ -157,12 +155,22 @@ pub struct InstalledOutput {
     feature = "development-input-diagnostics"
 ))]
 impl InstalledOutput {
-    fn expected_firmware(profile: &Profile) -> Result<String> {
+    fn approved_policy(profile: &Profile) -> Result<&'static ApprovedOutput> {
         ensure!(
             profile.installed_output_definition(),
             "installed output selection changed"
         );
-        Ok(profile.firmware.clone())
+        Ok(profile.output_policy())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn uses_stock_navigation(&self) -> bool {
+        self.policy.stock_navigation
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn supports_insert_after(&self) -> bool {
+        self.policy.supports_insert_after
     }
 
     fn platform_matches(firmware: &str, model: crate::device::DeviceModel, release: &str) -> bool {
@@ -171,7 +179,7 @@ impl InstalledOutput {
     }
 
     pub(crate) fn admits_platform(&self, model: crate::device::DeviceModel, release: &str) -> bool {
-        Self::platform_matches(&self.firmware, model, release)
+        Self::platform_matches(self.policy.firmware, model, release)
     }
 
     pub(crate) fn current(&self) -> Result<()> {
@@ -277,7 +285,7 @@ impl InstalledReaderSelection {
         }
         let installation = Installation::load(deadline)?;
         self.require_digest(installation.digest)?;
-        let firmware = InstalledOutput::expected_firmware(&installation.profile)?;
+        let policy = InstalledOutput::approved_policy(&installation.profile)?;
         Self::validate_native(&installation, deadline)?;
         let profile = Pinned::verified(
             installation.profile.layout().recovery,
@@ -286,9 +294,7 @@ impl InstalledReaderSelection {
         )?;
         Ok(Some(InstalledOutput {
             profile,
-            firmware,
-            #[cfg(feature = "installed-resident-output")]
-            supports_insert_after: installation.profile.output_policy().supports_insert_after,
+            policy,
             digest: self.digest,
             native_profile: installation.profile.native_profile_sha256,
             adapter: installation.profile.adapter_sha256,

@@ -39,6 +39,8 @@ struct ApprovedOutput {
     adapter_sha256: &'static str,
     #[cfg(feature = "installed-resident-output")]
     supports_insert_after: bool,
+    #[cfg(feature = "installed-resident-output")]
+    stock_navigation: bool,
 }
 
 // The shipped RM2 output approval binds the firmware to both native artifacts.
@@ -52,6 +54,8 @@ const PACKAGED_OUTPUT: ApprovedOutput = ApprovedOutput {
     adapter_sha256: "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c",
     #[cfg(feature = "installed-resident-output")]
     supports_insert_after: true,
+    #[cfg(feature = "installed-resident-output")]
+    stock_navigation: false,
 };
 
 #[cfg(feature = "installed-resident-output")]
@@ -64,6 +68,7 @@ const QT_EDITOR_OUTPUT: ApprovedOutput = ApprovedOutput {
     adapter_sha256: include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256")
         .trim_ascii(),
     supports_insert_after: true,
+    stock_navigation: true,
 };
 #[cfg(feature = "installed-resident-output")]
 const QT_EDITOR_EXECUTABLE: &str =
@@ -671,11 +676,19 @@ impl Profile {
         }
     }
 
-    #[cfg(feature = "installed-resident-output")]
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
     fn output_policy(&self) -> &'static ApprovedOutput {
+        #[cfg(feature = "installed-resident-output")]
         match self.vendor() {
             CompanionIdentity::Rm2_3_28_0_172 => &PACKAGED_OUTPUT,
             CompanionIdentity::QtEditorPreview => &QT_EDITOR_OUTPUT,
+        }
+        #[cfg(not(feature = "installed-resident-output"))]
+        {
+            &PACKAGED_OUTPUT
         }
     }
 
@@ -704,10 +717,7 @@ impl Profile {
                     && self.native_profile_sha256 == hex_digest(profile)
                     && self.adapter_sha256 == hex_digest(adapter)
             };
-            #[cfg(feature = "installed-resident-output")]
             let output = self.output_policy();
-            #[cfg(not(feature = "installed-resident-output"))]
-            let output = &PACKAGED_OUTPUT;
             let approved_adapter = matches_output(
                 output.firmware,
                 output.native_profile_sha256,

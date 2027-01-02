@@ -29,8 +29,10 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     }
     let mut definition = parse_profile(&serde_json::to_vec(&installed)?)?;
     let firmware = installed["firmware"].as_str().context("package firmware")?;
-    let approved = InstalledOutput::expected_firmware(&definition)?;
-    assert_eq!(approved, firmware);
+    let approved = InstalledOutput::approved_policy(&definition)?;
+    assert_eq!(approved.firmware, firmware);
+    assert!(!approved.stock_navigation);
+    assert!(approved.supports_insert_after);
     assert_eq!(
         definition.vendor().mount(),
         Path::new("/sys/fs/cgroup/unified")
@@ -42,8 +44,9 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     let other_firmware = format!("{series}.{}", if build == "0" { "1" } else { "0" });
     let other_release = format!("IMG_VERSION=\"{other_firmware}\"\n");
     assert_eq!(firmware_version(&other_release)?, other_firmware);
-    let matches =
-        |model, observed: &str| InstalledOutput::platform_matches(&approved, model, observed);
+    let matches = |model, observed: &str| {
+        InstalledOutput::platform_matches(approved.firmware, model, observed)
+    };
     assert!(matches(Remarkable2, &release));
     assert!(!matches(RemarkablePaperPro, &release));
     assert!(!matches(Remarkable2, &other_release));
@@ -55,11 +58,11 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
 
     let approved_adapter = definition.adapter_sha256;
     definition.adapter_sha256 = [2; 32];
-    assert!(InstalledOutput::expected_firmware(&definition).is_err());
+    assert!(InstalledOutput::approved_policy(&definition).is_err());
     definition.adapter_sha256 = approved_adapter;
     definition.firmware = other_firmware;
     // Evaluate the output policy itself, even if recovery later accepts this OS.
-    assert!(InstalledOutput::expected_firmware(&definition).is_err());
+    assert!(InstalledOutput::approved_policy(&definition).is_err());
     // Only the complete V6 Qt package may select the 3.29 editor and companion.
     definition.firmware = RM2_QT_PLATFORM.0.into();
     definition.kernel = RM2_QT_PLATFORM.1.into();
@@ -69,10 +72,10 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     assert!(definition.validate_definition().is_err());
     definition.adapter_sha256 = hex_digest(QT_EDITOR_OUTPUT.adapter_sha256);
     definition.validate_definition()?;
-    assert_eq!(
-        InstalledOutput::expected_firmware(&definition)?,
-        RM2_QT_PLATFORM.0
-    );
+    let qt = InstalledOutput::approved_policy(&definition)?;
+    assert_eq!(qt.firmware, RM2_QT_PLATFORM.0);
+    assert!(qt.stock_navigation);
+    assert!(qt.supports_insert_after);
     assert_eq!(definition.layout().adapter, QT_PACKAGE.adapter);
     assert_eq!(definition.vendor().mount(), Path::new("/sys/fs/cgroup"));
     definition.companion = Some(service::vendor::PROFILE_ID.into());
@@ -84,7 +87,7 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     let fixture = crate::workflow::resident_supervisor::tests::Fixture::new();
     let recovery_only = super::super::tests::profile(&fixture.record());
     recovery_only.validate_definition()?;
-    assert!(InstalledOutput::expected_firmware(&recovery_only).is_err());
+    assert!(InstalledOutput::approved_policy(&recovery_only).is_err());
     Ok(())
 }
 
