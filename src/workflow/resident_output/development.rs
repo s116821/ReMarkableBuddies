@@ -2163,11 +2163,13 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
     #[cfg(feature = "installed-resident-output")]
     fn uses_stock_notebook_navigation(&self) -> Result<bool> {
-        if !matches!(self.pin.as_ref(), OutputPin::Installed(_)) {
+        let OutputPin::Installed(pin) = self.pin.as_ref() else {
             return Ok(false);
-        }
-        self.pin.current()?;
-        crate::device::stock_notebook::matches_firmware()
+        };
+        // Admission checked the live platform. Touch checks it again before
+        // dispatch. Planning and selecting the route only need the pinned policy.
+        pin.current()?;
+        Ok(pin.uses_stock_navigation())
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2176,7 +2178,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
             return Ok(false);
         };
         pin.current()?;
-        Ok(!pin.supports_insert_after)
+        Ok(!pin.supports_insert_after())
     }
 
     #[cfg(feature = "installed-resident-output")]
