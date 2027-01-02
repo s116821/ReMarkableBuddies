@@ -2036,7 +2036,7 @@ fn stock_typed_followup_keeps_the_chat_and_only_the_latest_left_page_image() -> 
     )?;
     let visit = SourceObservation {
         page: buddy,
-        ..source
+        ..source.clone()
     };
     let next = scope(&ledger, conversation, &visit)?;
     let submitted = submit_typed_question(&ledger, &next, "double that")?;
@@ -2062,6 +2062,47 @@ fn stock_typed_followup_keeps_the_chat_and_only_the_latest_left_page_image() -> 
     assert_eq!(payload["history"][3]["role"], "assistant");
     assert_eq!(images.as_slice(), [latest_image]);
     assert_eq!(payload["historical_images"][0]["source"], json!(latest_id));
+
+    // The same page changes again, but this time the request fails. Only
+    // the new image belongs to the clarification, never the failure text.
+    let (failed_id, failed_image) = save(&source, 151)?;
+    let failed = ledger
+        .inspect(conversation, false)?
+        .into_iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.sources == [failed_id] => Some(turn),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("missing stock request"))?;
+    let failed_exchange = failed.exchange;
+    ledger.record_opened_reader_failure(
+        Uuid::new_v4(),
+        root()?,
+        ledger.expected(Namespace::Conversation, failed.id)?,
+        failed,
+        crate::conversation::AttemptReason::ProviderFailure,
+    )?;
+    let clarify = scope(&ledger, conversation, &visit)?;
+    let submitted = submit_typed_question(&ledger, &clarify, "Use the new figure")?;
+    model.replies.push_back("12".into());
+    Dispatch::local(&Config::default(), &ledger)?.reader_submitted(
+        &ledger,
+        &mut model,
+        submitted,
+        None,
+        &clarify,
+        &mut || Ok(visit.clone()),
+    )?;
+    assert_eq!(model.seen.len(), 2);
+    let (parts, images) = &model.seen[1];
+    let payload: Value = serde_json::from_str(&parts[1])?;
+    assert_eq!(images.as_slice(), [failed_image]);
+    assert_eq!(payload["historical_images"][0]["source"], json!(failed_id));
+    assert!(payload["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|turn| turn["exchange"] != json!(failed_exchange)));
     Ok(())
 }
 

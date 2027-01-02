@@ -1561,7 +1561,7 @@ pub(crate) fn run_selected_stock_fixture(
     let StockSourceImages { png, views } = page;
     let images = encode_stock_views(views);
     let routed = if policy.config().admits_writer(false) {
-        let submission::Routed::Reader(reading) = writer::recognize(
+        match writer::recognize(
             &mut workflow,
             &policy,
             &reader,
@@ -1569,11 +1569,12 @@ pub(crate) fn run_selected_stock_fixture(
             (binding.selection(), None),
             engine,
             (&images, handwriting.as_ref()),
-        )?
-        else {
-            anyhow::bail!("expected a routed Reader question");
-        };
-        Some(Ok(reading))
+        ) {
+            Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
+            Ok(_) => anyhow::bail!("expected a routed Reader question"),
+            Err(error) if error.is::<RequestFailure>() => Some(Err(error)),
+            Err(error) => return Err(error),
+        }
     } else {
         None
     };
