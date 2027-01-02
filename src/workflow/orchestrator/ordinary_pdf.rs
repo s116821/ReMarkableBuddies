@@ -11,7 +11,9 @@ use crate::{
     conversation::{
         evidence::FollowupRequestHead,
         receiving::{
-            answer::AnswerImages, memory::research::ResearchRefusal, ReceivingBudget, RequestSource,
+            answer::{AnswerImages, AnswerRefusal},
+            memory::research::ResearchRefusal,
+            ReceivingBudget, RequestSource,
         },
         resolution::SourceDirective,
         AttemptReason, ContextBudget,
@@ -914,6 +916,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             Ok(answer) => answer,
             Err(error)
                 if error.is::<crate::llm::ProviderRefused>()
+                    // An unusable reply ends this exchange. Keep the image
+                    // for a clarification without replaying the question.
+                    || (opened
+                        && source.book.is_none()
+                        && matches!(
+                            error.downcast_ref::<AnswerRefusal>(),
+                            Some(AnswerRefusal::InvalidOutput)
+                        ))
                     || ((source.book.is_none() || marked)
                         && matches!(
                             error.downcast_ref::<ResearchRefusal>(),

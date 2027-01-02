@@ -2965,6 +2965,7 @@ enum SubmissionFailure {
     },
     DepartAfterOpening,
     Provider(usize),
+    InvalidAnswer,
     MissingResearchKey {
         has_reference: bool,
     },
@@ -4285,6 +4286,11 @@ fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> 
                     Submission::Reader,
                     Some(SubmissionFailure::Provider(1)),
                 ),
+                (
+                    None,
+                    Submission::Reader,
+                    Some(SubmissionFailure::InvalidAnswer),
+                ),
             ]
             .map(|(mode, submission, failure)| (mode, submission, reuse, false, failure, None))
         }),
@@ -5234,7 +5240,10 @@ fn check_ordinary_submissions(
             title_save,
             Some(TitleSave::BeforeAnswer | TitleSave::DuringAnswer)
         );
-        let expected_answer = if math_answer {
+        let invalid_answer = matches!(failure, Some(SubmissionFailure::InvalidAnswer));
+        let expected_answer = if invalid_answer {
+            "NONE".to_owned()
+        } else if math_answer {
             cited_math_answer()
         } else {
             "Four.".to_owned()
@@ -6529,7 +6538,7 @@ fn check_ordinary_submissions(
             assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
         }
         let write_count = written.borrow().len();
-        let saved_refusal = notice_readback && refuse_at == Some(1);
+        let saved_refusal = notice_readback && (refuse_at == Some(1) || invalid_answer);
         let staged_question = (!notice_readback || saved_refusal)
             && saved_readback.is_some()
             && submission == Submission::Reader
@@ -6538,7 +6547,8 @@ fn check_ordinary_submissions(
                 || confirms_deletion_writes
                 || upgraded_binding.is_some()
                 || missing_key
-                || matches!(failure, Some(SubmissionFailure::Provider(1))));
+                || refuse_at == Some(1)
+                || invalid_answer);
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
@@ -6620,6 +6630,18 @@ fn check_ordinary_submissions(
                 assert!(result.is_ok(), "{case}: {result:?}");
             }
             let (request, message) = match (switch_page, refuse_at) {
+                (false, None) if invalid_answer => {
+                    use crate::conversation::receiving::answer::AnswerRefusal;
+                    assert_eq!(
+                        result.as_ref().unwrap_err().downcast_ref::<AnswerRefusal>(),
+                        Some(&AnswerRefusal::InvalidOutput)
+                    );
+                    assert_eq!(steps.get() - first_step, 2, "one reading and one answer");
+                    (
+                        Some(QUESTION),
+                        "The response service could not complete this request.",
+                    )
+                }
                 (false, None) if missing_key => {
                     let error = result.as_ref().unwrap_err();
                     assert!(error.is::<crate::config::researched_reader::ResearchKeyUnavailable>());
@@ -6821,7 +6843,8 @@ fn check_ordinary_submissions(
                 .context(conversation, &budget, |_| Ok(1))?
                 .turns
                 .iter()
-                .all(|turn| turn.id != reply.id));
+                .all(|turn| turn.id != reply.id
+                    && (!saved_refusal || turn.exchange != reply.exchange)));
             let projection = crate::workflow::exchange_history::project(
                 &ledger,
                 conversation,
