@@ -160,8 +160,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             .filter(|capture| capture.failure.is_none())
             .and_then(|capture| capture.context.as_deref());
         let destination = dispatch.config.export_destination();
-        let prompt = if interpret_reader {
-            let targets = self.ledger.store().source_target_generation()?.is_some();
+        // Even with Reader off, keep the question beside the notice on an
+        // opened page. The routing call needs no Reader selection geometry.
+        let transcribe =
+            interpret_reader || (opened.is_some() && !dispatch.config.reader_enabled());
+        let prompt = if transcribe {
+            let targets =
+                interpret_reader && self.ledger.store().source_target_generation()?.is_some();
             routing_with_reader_prompt(destination, targets)
         } else {
             routing_prompt(destination)
@@ -229,7 +234,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
         }
         ensure!(reply.len() <= 8192, "Source intent result exceeds bound");
-        let (intent, guidance) = parse_source_submission(&reply, interpret_reader)?;
+        let (intent, guidance) = parse_source_submission(&reply, transcribe)?;
         if interpret_reader && matches!(intent, SourceIntent::Reader { .. }) {
             progress(&mut self.workflow)?;
         } else {
