@@ -651,9 +651,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                     self.workflow.check_request_progress()?;
                 }
                 match intent {
-                    SourceIntent::Reader { .. } if !dispatch.config.reader_enabled() => {
-                        if let Some(request) = opened {
-                            request.mode = crate::conversation::Mode::Reader;
+                    SourceIntent::Reader { reading } if !dispatch.config.reader_enabled() => {
+                        if let Some(opened) = opened {
+                            opened.mode = crate::conversation::Mode::Reader;
+                            opened.request = reading
+                                .as_deref()
+                                .and_then(|raw| Self::validate_bound_reading(raw).ok())
+                                .map(|(reading, _)| reading.question().to_owned());
                             return Err(source_submission::RefusedSubmission(
                                 AttemptReason::ReaderDisabled,
                             )

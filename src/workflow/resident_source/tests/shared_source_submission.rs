@@ -2531,10 +2531,10 @@ impl crate::LLMEngine for PageFirstModel {
             }
         }
         let step = self.inner.steps.get();
-        let reader = self.inner.submission == Submission::Reader && self.reader_enabled;
+        let reader = self.inner.submission == Submission::Reader;
         let reader_first = usize::from(!self.writer_enabled);
         let interpreting = reader && step == reader_first;
-        let answering = reader && step == reader_first + 1;
+        let answering = reader && self.reader_enabled && step == reader_first + 1;
         let question = handwritten_question(self.title_save);
         let question_display = self.question_display.as_ref().filter(|_| {
             self.skip_question_display_while_away
@@ -2838,7 +2838,7 @@ impl crate::LLMEngine for PageFirstModel {
             assert!(!prompt.contains("QUESTION:"));
             assert!(!prompt.contains("ANSWER:"));
             assert!(prompt.contains("A marked equation, label, or passage is source material"));
-            if self.target_geometry {
+            if self.target_geometry && self.reader_enabled {
                 assert!(prompt.contains(crate::conversation::target::candidate_geometry_contract()));
             } else {
                 assert!(prompt.contains("selection_subject"));
@@ -2880,7 +2880,7 @@ impl crate::LLMEngine for PageFirstModel {
                 if self.unclear_web.is_some() {
                     value["request_web"]["intent"] = "unclear".into();
                 }
-                if self.target_geometry {
+                if self.target_geometry && self.reader_enabled {
                     value["target"] = serde_json::json!({
                         "subject": "24 / 6",
                         "geometry": {
@@ -4101,6 +4101,14 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 false,
                 false,
                 None,
+                None,
+            ),
+            (
+                Some(Mode::Writer),
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::UnclearSelection),
                 None,
             ),
             (None, Submission::Reader, true, false, None, None),
@@ -6572,6 +6580,18 @@ fn check_ordinary_submissions(
                         )
                     }
                 }
+                (false, None) if disabled_reader => {
+                    assert_eq!(steps.get(), 1, "only the shared router may call the model");
+                    let request = match failure {
+                        Some(SubmissionFailure::UnclearSelection) => None,
+                        None => Some(QUESTION),
+                        _ => unreachable!(),
+                    };
+                    (
+                        request,
+                        "Reader is turned off. Enable it in Manager to ask a reading question.",
+                    )
+                }
                 (false, None) if reader_proposal.is_some() || unclear_web.is_some() => {
                     assert_eq!(
                         steps.get() - usize::from(!writer_enabled),
@@ -6635,13 +6655,6 @@ fn check_ordinary_submissions(
                     );
                     assert_eq!(Some(steps.get()), readback_fault.map(|step| step + 1));
                     (None, "This request could not be completed.")
-                }
-                (false, None) if disabled_reader => {
-                    assert_eq!(steps.get(), 1, "only the shared router may call the model");
-                    (
-                        None,
-                        "Reader is turned off. Enable it in Manager to ask a reading question.",
-                    )
                 }
                 (true, None) => (Some(QUESTION), "Four."),
                 (_, Some(step)) => {
