@@ -5,6 +5,7 @@
 //! Unknown text fields fail; opaque root/layout bytes are retained, not interpreted.
 use anyhow::{bail, ensure, Context, Result};
 use serde::Serialize;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
 const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
@@ -49,11 +50,14 @@ pub struct NativeText {
 
 impl NativeText {
     pub fn text(&self) -> String {
-        self.paragraphs
-            .iter()
-            .map(|p| p.characters.iter().map(|c| c.value).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut text = String::new();
+        for (index, paragraph) in self.paragraphs.iter().enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.extend(paragraph.characters.iter().map(|c| c.value));
+        }
+        text
     }
 }
 
@@ -137,13 +141,13 @@ fn items(reader: &mut Reader<'_>) -> Result<Vec<Item>> {
         let right = item.tagged_id(4)?;
         item.tag(5, 4)?;
         let deleted = item.u32()? as usize;
-        let mut text = String::new();
+        let mut text = "";
         let mut format = None;
         if !item.0.is_empty() {
             let mut string = item.sub(6)?;
             let n = usize::try_from(string.var()?)?;
             ensure!(string.byte()? == 1, "Unsupported native string encoding");
-            text = std::str::from_utf8(string.take(n)?)?.to_owned();
+            text = std::str::from_utf8(string.take(n)?)?;
             if !string.0.is_empty() {
                 string.tag(2, 4)?;
                 format = Some(string.u32()?);
@@ -176,12 +180,12 @@ fn items(reader: &mut Reader<'_>) -> Result<Vec<Item>> {
                 result.len().saturating_add(length) <= MAX_ITEMS,
                 "Native text expansion limit exceeded"
             );
-            let values: Vec<_> = if deleted > 0 {
-                vec![Value::Deleted; length]
-            } else {
-                text.chars().map(Value::Char).collect()
-            };
-            for (offset, value) in values.into_iter().enumerate() {
+            result.reserve(length);
+            let values = text
+                .chars()
+                .map(Value::Char)
+                .chain(std::iter::repeat_n(Value::Deleted, deleted));
+            for (offset, value) in values.enumerate() {
                 let current = (
                     id.0,
                     id.1.checked_add(offset as u64)
@@ -224,7 +228,9 @@ fn order(items: &[Item]) -> Result<Vec<usize>> {
         );
     }
     let end = items.len() + 1;
-    let mut edges = vec![Vec::new(); end + 1];
+    // In a run, each character points to its right anchor and the next character
+    // points back with its left anchor. Only branching edits need extra space.
+    let mut edges = vec![SmallVec::<[usize; 2]>::new(); end + 1];
     let mut degree = vec![0; end + 1];
     for (i, item) in items.iter().enumerate() {
         let node = i + 1;
@@ -259,7 +265,7 @@ fn order(items: &[Item]) -> Result<Vec<usize>> {
         .filter(|&node| degree[node] == 0)
         .map(key)
         .collect();
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(items.len());
     while let Some((_, _, _, node)) = ready.pop_first() {
         if node == end {
             break;
@@ -562,19 +568,36 @@ mod tests {
         assert!(Reader(&[0x80, 0x01]).var().is_ok());
     }
     #[test]
-    fn cyclic_and_duplicate_crdt_ids_are_rejected() {
+    fn concurrent_edits_follow_author_order_and_reject_cycles_and_duplicate_ids() {
         let a = Item {
-            id: (1, 1),
-            left: (1, 2),
+            id: (1, 2),
+            left: (1, 1),
             right: (0, 0),
             value: Value::Char('a'),
         };
         let b = Item {
-            id: (1, 2),
-            left: (1, 1),
+            id: (1, 1),
+            left: (1, 2),
             right: (0, 0),
             value: Value::Char('b'),
         };
+        let first = Item {
+            left: (0, 0),
+            ..b.clone()
+        };
+        let later = Item {
+            id: (2, 4),
+            ..a.clone()
+        };
+        let earlier = Item {
+            id: (2, 3),
+            ..a.clone()
+        };
+        // Three edits share a left anchor. Higher authors win, then lower clocks.
+        assert_eq!(
+            order(&[a.clone(), later, first, earlier]).unwrap(),
+            [2, 3, 1, 0]
+        );
         assert!(order(&[a.clone(), b]).is_err());
         assert!(order(&[a.clone(), a]).is_err());
     }
