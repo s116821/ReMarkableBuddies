@@ -3486,6 +3486,11 @@ impl ResidentSourceOwner {
 
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn observe_saved_reader_prefix(&mut self) {
+        self.observe_reader_prefix(false);
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn observe_reader_prefix(&mut self, handing_off: bool) {
         // Movement ends foreground input, not read-only observation of a save
         // on the original page. Actual cancellation still ends the request.
         if self.canceled || self.fatal || self.input.is_none() {
@@ -3499,6 +3504,11 @@ impl ResidentSourceOwner {
         };
         if !matches!(prefix.prewrite, Ok(None)) || opened.render_started {
             return;
+        }
+        if handing_off && prefix.question.is_some() {
+            // A touch can interrupt confirmation after it drains the save
+            // event. Read the exact saved question once more at handoff.
+            prefix.watch.recheck_on_handoff();
         }
         let receipt = opened.association.receipt();
         prefix.prewrite = match prefix.watch.observe_original_prefix(&prefix.typed) {
@@ -3575,8 +3585,7 @@ impl ResidentSourceOwner {
         attempt: &mut super::reader_attempt::Attempt,
         ledger: &crate::conversation::Ledger,
     ) -> Result<()> {
-        // Pick up a save that raced the final provider progress callback.
-        self.observe_saved_reader_prefix();
+        self.observe_reader_prefix(true);
         let opened = self
             .opened_output
             .as_mut()
