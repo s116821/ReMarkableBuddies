@@ -543,8 +543,8 @@ pub(in crate::workflow) fn check_returned_question(
             anyhow::bail!("an unsaved draft lost Return after refusal");
         };
         armed.current_native_binding(ledger)?;
-        let input = armed.subscription()?;
-        assert_eq!(format!("{}{}", input.before, input.after), saved);
+        let (before, after) = armed.draft_boundary()?;
+        assert_eq!(format!("{before}{after}"), saved);
         assert_eq!(fs::read(&path)?, staged_question_scene(saved));
         // The user discarded the unsent draft and opened the question again.
         opened.visit = "fresh-visit-after-refusal".into();
