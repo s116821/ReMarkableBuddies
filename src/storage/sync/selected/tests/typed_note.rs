@@ -19,6 +19,9 @@ const MARKED: &str = "Make a note from just the circled part.";
 const TRANSCRIBED: &str = "Divide 24 by 6.";
 const OCR: &str = r#"{"pages":[{"page":1,"status":"transcribed","text":"Divide 24 by 6."}]}"#;
 const REVISE: &str = "Shorten that note";
+const SAVE: &str = "save that note";
+const ABOUT_REVISION: &str = "Which symbol did the shorter note use for division?";
+const READER_REPLY: &str = "A slash (/).";
 const ASK: &str = "What operation did you use?";
 const DRAFT: &str = concat!(
     "# Division\n\n",
@@ -157,8 +160,31 @@ impl LLMEngine for NoteModel {
             }
             assert_eq!(self.images, self.original);
             let part = self.payload()?;
-            if index == 4 {
-                assert_eq!(part["request"], ASK);
+            if index >= 4 {
+                let history = part["history"]
+                    .as_array()
+                    .context("missing Reader history")?
+                    .iter()
+                    .map(|turn| turn["text"].as_str().expect("missing turn text"))
+                    .collect::<Vec<_>>();
+                if index == 4 {
+                    assert_eq!(part["request"], ABOUT_REVISION);
+                    assert_eq!(part["history"][0]["input"], "handwriting");
+                    assert_eq!(
+                        history,
+                        [
+                            "24 / 6",
+                            "About: arithmetic\n4",
+                            GENERATE,
+                            REVISE,
+                            SHORT,
+                            SAVE
+                        ]
+                    );
+                } else {
+                    assert_eq!(part["request"], ASK);
+                    assert!(history.ends_with(&[ABOUT_REVISION, READER_REPLY]));
+                }
                 return Ok(());
             }
             assert_eq!(part["request"], if index < 2 { GENERATE } else { REVISE });
@@ -184,7 +210,8 @@ impl LLMEngine for NoteModel {
             1 => DRAFT,
             2 => r#"{"kind":"conversation-refinement"}"#,
             3 => SHORT,
-            4 => anyhow::bail!("sensitive provider detail"),
+            4 => READER_REPLY,
+            5 => anyhow::bail!("sensitive provider detail"),
             _ => panic!("repeated model call"),
         }
         .into())
@@ -385,7 +412,7 @@ pub(super) fn exercise(
     let revision = display
         .and_then(WriterDisplay::draft)
         .context("short draft should be visible")?;
-    let command = "save that note";
+    let command = SAVE;
     if marked {
         let (policy, token) = open()?;
         let binding = bound(&token)?;
@@ -503,7 +530,7 @@ pub(super) fn exercise(
     assert_eq!(journal.note().markdown, "24 / 6 = 4");
     let (policy, token) = open()?;
     let binding = bound(&token)?;
-    let ask = ASK;
+    let ask = ABOUT_REVISION;
     let followup = submit_native_after_writer(
         reader,
         &policy,
@@ -522,15 +549,35 @@ pub(super) fn exercise(
             .context("missing saved text")?,
         &observed,
     )?;
-    let (scope, prepared, claimed) =
+    let (mut scope, prepared, claimed) =
         SharedStockReader::claimed_editor_question(reader, policy, binding, followup, &proof)?;
-    assert_eq!(prepared.images.attachments, model.original);
-    assert!(prepared
-        .context
-        .history()
-        .iter()
-        .any(|turn| turn.text.as_deref() == Some(SHORT)));
+    let mut observed = scope.check_reader_after_note(
+        (&claimed, &prepared),
+        &opened,
+        &history,
+        &mut model,
+        READER_REPLY,
+    )?;
+    assert_eq!(model.calls, 5);
 
+    // Submit again from the saved Reader answer before exercising failure recovery.
+    let (policy, token) = open()?;
+    let binding = bound(&token)?;
+    let next = submit_native_reader(reader, &policy, &binding, &observed, user(ASK), ASK)?;
+    observed.evidence_procedure = "installed-saved-draft-v1".into();
+    observed.order_revision = None;
+    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+        &binding,
+        &opened,
+        observed
+            .content_revision
+            .as_deref()
+            .context("missing saved answer")?,
+        &observed,
+    )?;
+    let (scope, prepared, claimed) =
+        SharedStockReader::claimed_editor_question(reader, policy, binding, next, &proof)?;
+    assert_eq!(prepared.images.attachments, model.original);
     let (mut saved, mut notice, mut draft) = scope.check_failed_followup(
         &claimed,
         Some(&prepared),
@@ -538,7 +585,7 @@ pub(super) fn exercise(
         crate::conversation::AttemptReason::ProviderFailure,
         false,
     )?;
-    assert_eq!(model.calls, 5);
+    assert_eq!(model.calls, 6);
     let current = reader
         .writer_store()
         .selected_snapshot(reader.scope(), MAX_ITEMS)?
@@ -635,7 +682,7 @@ pub(super) fn exercise(
             false,
         )?;
         failed.push(scope.user().exchange);
-        assert_eq!(model.calls, 5, "preparation must not send a request");
+        assert_eq!(model.calls, 6, "preparation must not send a request");
     }
     let (policy, token) = open()?;
     let binding = bound(&token)?;
@@ -679,7 +726,7 @@ pub(super) fn exercise(
         crate::conversation::AttemptReason::RequestFailed,
         true,
     )?;
-    assert_eq!(model.calls, 5, "history limit must not send a request");
+    assert_eq!(model.calls, 6, "history limit must not send a request");
     let (policy, token) = open()?;
     let binding = bound(&token)?;
     let records = SelectedDomainProjection::from_snapshot(

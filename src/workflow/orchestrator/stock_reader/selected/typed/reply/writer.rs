@@ -215,6 +215,71 @@ impl SharedStockReader {
         Ok((scope, token))
     }
 
+    pub(crate) fn check_reader_after_note(
+        &mut self,
+        (token, request): (&SelectionToken, &SelectedReaderRequest),
+        opened: &Selection,
+        history: &str,
+        model: &mut impl LLMEngine,
+        answer: &str,
+    ) -> Result<SourceObservation> {
+        use crate::workflow::{
+            orchestrator::stock_reader::staged_question_scene,
+            resident_source::SelectedFirstOutputTarget,
+        };
+
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        let cleared = staged_question_scene(&format!("{title}\n\n{history}"));
+        let mut shown = self.submitted.visit().clone();
+        assert_eq!(shown.content_revision, Some(digest(&cleared)));
+        self.previous = native_text::read(&cleared)?;
+        let question = self
+            .user()
+            .text
+            .as_deref()
+            .context("missing Reader question")?;
+        let prefix = crate::workflow::resident_output::format_question(question);
+        let (asked, _) = page::editor_question(&self.previous, opened, &prefix)?
+            .context("Reader question did not fit above the note")?;
+        assert_eq!(asked.after, history);
+        let revision = digest(&staged_question_scene(&format!(
+            "{}{}{}",
+            asked.before, asked.text, asked.after
+        )));
+        shown.content_revision = Some(revision.clone());
+        let proof = SelectedFirstOutputTarget::for_editor_submit(
+            &self.binding,
+            opened,
+            &revision,
+            &shown,
+            &self.submitted,
+        )?;
+        let Route::Answer(reply) =
+            self.route(token, request, model, true, &mut || Ok(()), &mut || Ok(()))?
+        else {
+            anyhow::bail!("Question about a revised note did not return to Reader");
+        };
+        let (accepted, generated) = *reply;
+        let edit = page::editor_answer(self, opened, &prefix, &generated)?
+            .context("Reader answer did not fit above the note")?;
+        assert_eq!(edit.page, opened.facts.page());
+        let transcript = format!("{}{}{}", edit.before, edit.text, edit.after);
+        assert_eq!(
+            transcript,
+            format!("{title}\n\nQ: {question}\n\nA: {answer}\n{history}")
+        );
+        let (pin, pending) = page::claim_generation(self, &proof, &accepted, &generated)?;
+        let saved = staged_question_scene(&transcript);
+        drop(pin);
+        let armed = page::saved_native_answer(
+            &proof,
+            &pending,
+            digest(&saved),
+            native_text::read(&saved)?,
+        )?;
+        Ok(armed.observation().clone())
+    }
+
     fn check_writer_output(
         &self,
         opened: &Selection,
