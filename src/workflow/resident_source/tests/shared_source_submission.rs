@@ -4268,12 +4268,25 @@ fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> 
     check_ordinary_submissions(
         [false, true].into_iter().flat_map(|reuse| {
             [
-                (Submission::Unclear, None),
-                (Submission::Reader, Some(UnclearSelection)),
-                (Submission::Reader, Some(SubmissionFailure::Provider(0))),
-                (Submission::Reader, Some(SubmissionFailure::Provider(1))),
+                (None, Submission::Unclear, None),
+                (None, Submission::Reader, Some(UnclearSelection)),
+                (
+                    None,
+                    Submission::Reader,
+                    Some(SubmissionFailure::Provider(0)),
+                ),
+                (
+                    Some(Mode::Reader),
+                    Submission::Reader,
+                    Some(SubmissionFailure::Provider(0)),
+                ),
+                (
+                    None,
+                    Submission::Reader,
+                    Some(SubmissionFailure::Provider(1)),
+                ),
             ]
-            .map(|(submission, failure)| (None, submission, reuse, false, failure, None))
+            .map(|(mode, submission, failure)| (mode, submission, reuse, false, failure, None))
         }),
         false,
         Some(SavedReadback::ReaderNotice),
@@ -5360,7 +5373,10 @@ fn check_ordinary_submissions(
         );
         let dispatch =
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
-        let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
+        // The model skips its routing slot in Reader-only mode. Faults count
+        // actual requests, so step zero is recognition in either mode.
+        let first_step = usize::from(!writer_enabled);
+        let steps = Rc::new(Cell::new(first_step));
 
         let model = PageFirstModel {
             case: case.clone(),
@@ -5401,7 +5417,7 @@ fn check_ordinary_submissions(
                 .clone()
                 .unwrap_or_else(|| expected_answer.clone()),
             legacy_answer_binding,
-            refuse_at,
+            refuse_at: refuse_at.map(|step| first_step + step),
             submit_during_answer,
             fail_source_readback: readback_fault.map(|step| (store.clone(), step)),
             reader_enabled,
@@ -6703,7 +6719,11 @@ fn check_ordinary_submissions(
                 }
                 (true, None) => (Some(QUESTION), "Four."),
                 (_, Some(step)) => {
-                    assert_eq!(steps.get(), step, "a declined request must not be retried");
+                    assert_eq!(
+                        steps.get() - first_step,
+                        step,
+                        "a declined request must not be retried"
+                    );
                     let request = match (submission, step) {
                         (Submission::CurrentPage, 1) => Some(NOTE),
                         (Submission::Reader, 1) => Some(QUESTION),

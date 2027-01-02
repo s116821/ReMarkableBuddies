@@ -96,13 +96,14 @@ pub(crate) fn routing_failure_operation(exchange: Uuid) -> Uuid {
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-pub(crate) fn is_routing_failure(reason: &AttemptReason, message: Option<&str>) -> bool {
+pub(crate) fn recognition_failure_message(reason: &AttemptReason) -> Option<&'static str> {
     matches!(
         reason,
         AttemptReason::UnclearRequest
             | AttemptReason::RequestFailed
             | AttemptReason::ProviderFailure
-    ) && message == Some(describe_reason(reason, false).2)
+    )
+    .then(|| describe_reason(reason, false).2)
 }
 
 /// Keep the typed question and its friendly failure reply in the same commit.
