@@ -429,18 +429,34 @@ impl<M: LLMEngine> Orchestrator<M> {
                 .ledger
                 .expected(Namespace::Conversation, conversation)?;
         }
-        let feedback = self.ledger.append(
-            Uuid::new_v4(),
-            expected,
-            Turn {
-                id,
-                role: Role::Assistant,
-                outcome,
-                text: Some(message.to_owned()),
-                ..original
-            },
-            vec![],
-        )?;
+        // Routing can stop before there is text to interpret. Tie the notice
+        // to the captured turn so a typed clarification can use this image.
+        let feedback = if let Some(user) = routed_user.filter(|_| {
+            reader
+                && request.is_none()
+                && crate::conversation_feedback::is_routing_failure(&fallback.reason, Some(message))
+        }) {
+            self.ledger.record_opened_reader_failure(
+                crate::conversation_feedback::routing_failure_operation(exchange),
+                expected,
+                self.ledger.expected(Namespace::Conversation, user.id)?,
+                user,
+                fallback.reason.clone(),
+            )?
+        } else {
+            self.ledger.append(
+                Uuid::new_v4(),
+                expected,
+                Turn {
+                    id,
+                    role: Role::Assistant,
+                    outcome,
+                    text: Some(message.to_owned()),
+                    ..original
+                },
+                vec![],
+            )?
+        };
         if !canceled
             && !foreground_lost
             && !self.workflow.runtime_failed()

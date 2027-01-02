@@ -147,6 +147,23 @@ impl Ledger {
             if fact.outcome != Outcome::Failed {
                 return None;
             }
+            // A routing failure has no transcription. Its own operation and
+            // notice identify the captured page, even after a previous answer.
+            if matches!(history, NoticeHistory::Local)
+                && fact.turn == question.id
+                && question.outcome == Outcome::Failed
+                && question.text.is_none()
+                && fact.id
+                    == Self::attempt_outcome_id(
+                        crate::conversation_feedback::routing_failure_operation(question.exchange),
+                    )
+            {
+                return crate::conversation_feedback::is_routing_failure(
+                    &fact.reason,
+                    notice.text.as_deref(),
+                )
+                .then_some(fact);
+            }
             // A Local notebook can also contain earlier Shared exchanges.
             // Only Local accepts the ordinary answer operation's receipt.
             if matches!(history, NoticeHistory::Local)
