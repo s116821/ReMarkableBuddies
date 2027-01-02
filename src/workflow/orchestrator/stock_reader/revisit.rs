@@ -283,10 +283,11 @@ fn selected_page(
     else {
         return Ok(None);
     };
-    write_return(
+    let can_resume = listen && reply.handwritten && before_paragraphs > 2;
+    let result = write_return(
         notebook,
         opened,
-        current,
+        current.clone(),
         (previous, &bytes),
         (request, before_paragraphs),
         binding.binding_revision(),
@@ -301,7 +302,28 @@ fn selected_page(
                 })?;
             Ok(Completion::Local(completion))
         },
-    )
+    );
+    // A live draft may not have reached disk. Only a confirmed refusal
+    // releases this claim. A lost acknowledgment must stay unresolved.
+    let Some(refused) = result
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<crate::conversation::ReaderReturnRefused>())
+        .filter(|_| can_resume)
+    else {
+        return result;
+    };
+    let armed = StockTypedBaseline::arm_saved_question(
+        ledger,
+        current,
+        binding.binding_revision(),
+        refused.0,
+        native_text::read(&bytes)?,
+    )?;
+    Ok(Some(Visit::Listen(
+        binding.receipt().conversation,
+        Box::new(armed),
+    )))
 }
 
 fn write_return(
@@ -463,17 +485,18 @@ fn returned_question(
 }
 
 #[cfg(test)]
-pub(in crate::workflow) fn check_returned_error(
+pub(in crate::workflow) fn check_returned_question(
     ledger: &Ledger,
     runtime: &RuntimeIdentity,
     notices: &mut Notices,
     root: &std::path::Path,
     (document, source, page): (Uuid, Uuid, Uuid),
     saved: &str,
+    provider_error: bool,
 ) -> Result<Box<StockTypedBaseline>> {
     use std::{fs, os::unix::fs::MetadataExt};
 
-    let (opened, path) = returned_question(
+    let (mut opened, path) = returned_question(
         root,
         runtime_session(runtime),
         (document, source, page),
@@ -497,11 +520,40 @@ pub(in crate::workflow) fn check_returned_error(
             bytes,
         ))
     };
+    if !provider_error {
+        // The draft is live in the editor but absent from the saved question.
+        // A definite refusal changes the root without changing the transcript.
+        let refused = selected_page(
+            ledger,
+            (notebook(), opened.clone()),
+            true,
+            true,
+            notices,
+            read,
+            |_, edit, start| {
+                assert_eq!(edit.before, saved);
+                assert_eq!(edit.text, "\nA: Four.\n");
+                start()?;
+                Ok(Reply::Rejected(
+                    remarkable_open_sdk::native_adapter::Rejection::ExecutorBeforeMutation,
+                ))
+            },
+        )?;
+        let Some(Visit::Listen(_, armed)) = refused else {
+            anyhow::bail!("an unsaved draft lost Return after refusal");
+        };
+        armed.current_native_binding(ledger)?;
+        let (before, after) = armed.draft_boundary()?;
+        assert_eq!(format!("{before}{after}"), saved);
+        assert_eq!(fs::read(&path)?, staged_question_scene(saved));
+        // The user discarded the unsent draft and opened the question again.
+        opened.visit = "fresh-visit-after-refusal".into();
+    }
     let visit = selected_page(
         ledger,
         (notebook(), opened.clone()),
         true,
-        false,
+        !provider_error,
         notices,
         read,
         |_, edit, start| {
@@ -510,7 +562,11 @@ pub(in crate::workflow) fn check_returned_error(
             assert!(edit.after.is_empty());
             assert_eq!(
                 edit.text,
-                "\nA: The response service could not complete this request.\n"
+                if provider_error {
+                    "\nA: The response service could not complete this request.\n"
+                } else {
+                    "\nA: Four.\n"
+                }
             );
             start()?;
             // The editor can replace the question before acknowledging input.
@@ -523,7 +579,7 @@ pub(in crate::workflow) fn check_returned_error(
         },
     )?;
     let Some(Visit::Saving(mut pending)) = visit else {
-        anyhow::bail!("returning to the question did not place the provider error");
+        anyhow::bail!("returning to the question did not place the reply");
     };
     // The development notebook belongs to the CI runner, not tablet root.
     let metadata = fs::metadata(&path)?;
@@ -536,10 +592,10 @@ pub(in crate::workflow) fn check_returned_error(
         true,
         notices,
         read,
-        |_, _, _| anyhow::bail!("second visit repeated the error"),
+        |_, _, _| anyhow::bail!("second visit repeated the reply"),
     )?;
     let Some(Visit::Listen(_, armed)) = next else {
-        anyhow::bail!("confirmed notice did not restore the input boundary");
+        anyhow::bail!("confirmed reply did not restore the input boundary");
     };
     Ok(armed)
 }

@@ -3575,7 +3575,24 @@ impl ResidentSourceOwner {
         attempt: &mut super::reader_attempt::Attempt,
         ledger: &crate::conversation::Ledger,
     ) -> Result<()> {
-        // Pick up a save that raced the final provider progress callback.
+        // Read the draft before the final exact check. Otherwise a question
+        // saved while retaining the answer could be mistaken for an empty draft.
+        let mut input = None;
+        if let Some(prefix) = self
+            .opened_output
+            .as_mut()
+            .filter(|opened| !opened.render_started)
+            .and_then(|opened| opened.prefix.as_mut())
+            .filter(|prefix| prefix.question.is_some() && prefix.question == attempt.user.text)
+        {
+            if self.editor.enabled() {
+                input = prefix.watch.question_input(&prefix.typed).ok().flatten();
+            }
+            // Confirmation or the draft read may have drained the save event.
+            if matches!(prefix.prewrite, Ok(None)) {
+                prefix.watch.recheck_on_handoff();
+            }
+        }
         self.observe_saved_reader_prefix();
         let opened = self
             .opened_output
@@ -3605,12 +3622,14 @@ impl ResidentSourceOwner {
         }) else {
             return Ok(());
         };
-        if self.editor.enabled() {
-            if let Ok(Some(input)) = prefix.watch.question_input(&prefix.typed) {
-                self.editor
-                    .resume_local_question(ledger, opened, root, input);
-                return Ok(());
-            }
+        if let Some(input) = input {
+            self.editor
+                .resume_local_question(ledger, opened, root, input);
+            return Ok(());
+        }
+        if prefix.saved_revision().is_some() {
+            self.editor.check_retained_answer();
+            return Ok(());
         }
 
         // Only an acknowledged question with no attempted answer can still

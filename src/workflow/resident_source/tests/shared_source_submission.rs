@@ -5130,7 +5130,9 @@ fn check_ordinary_submissions(
                 .borrow_mut()
                 .push("interrupt before observing insertion");
         }
-        if editing_question {
+        if editing_question
+            || (saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) && failure.is_none())
+        {
             owner.editor.enable_shortcut_fixture();
         }
         let submit_during_answer =
@@ -7128,19 +7130,33 @@ fn check_ordinary_submissions(
                 assert!(armed.is_none(), "changed history cannot arm Return");
             }
         }
+        let mut return_editor = None;
+        if switch_page && saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) && !refuse {
+            let owner = workflow.resident_source.as_mut().unwrap();
+            // A saved unchanged question can also match an empty draft.
+            // No navigation notification is needed to check the retained reply.
+            return_editor = Some(
+                owner
+                    .next_visit()
+                    .context("empty input blocked the answer")?,
+            );
+            assert!(owner.next_visit().is_none());
+        }
         if switch_page && refuse && saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) {
             let owner = workflow.resident_source.as_mut().unwrap();
             let current = owner
                 .native_reply_identity()
                 .context("no returning editor")?;
-            let armed = crate::workflow::orchestrator::stock_reader::revisit::check_returned_error(
-                &ledger,
-                &current,
-                &mut owner.editor.notices,
-                &base.join("return-to-question"),
-                (document, page, opened),
-                &displayed_page(),
-            )?;
+            let armed =
+                crate::workflow::orchestrator::stock_reader::revisit::check_returned_question(
+                    &ledger,
+                    &current,
+                    &mut owner.editor.notices,
+                    &base.join("return-to-question"),
+                    (document, page, opened),
+                    &displayed_page(),
+                    true,
+                )?;
             let subscription = armed.subscription()?;
             assert_eq!(subscription.page.page.to_string(), opened.to_string());
             assert_eq!(ledger.inspect(conversation, false)?, records);
@@ -7830,6 +7846,16 @@ fn check_ordinary_submissions(
                     if matches!(turn.outcome, Outcome::AwaitingPage { prewrite: Some(_), .. })
                     && turn.text.as_deref() == Some("Four.")
                     && records.iter().any(|original| matches!(original, Record::Turn(old) if old == turn)))));
+                crate::workflow::orchestrator::stock_reader::revisit::check_returned_question(
+                    &reopened,
+                    &return_editor.context("missing pending visit")?,
+                    &mut Default::default(),
+                    &base.join("return-to-question"),
+                    (document, page, opened),
+                    &displayed_page(),
+                    false,
+                )?;
+                assert_eq!(steps.get(), 2, "no second recognition or answer call");
             }
         }
         std::fs::remove_dir_all(base)?;
