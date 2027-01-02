@@ -329,23 +329,46 @@ impl DraftInput {
         {
             return;
         }
+        // An empty input line also passes the draft check. Arming Return
+        // would suppress the pending visit even on the unchanged question.
+        let exact = opened
+            .prefix
+            .as_ref()
+            .and_then(|p| p.saved_revision())
+            .is_some_and(|seal| saved.content_revision.as_deref() == Some(seal));
         if let Ok(armed) =
-            StockTypedBaseline::native_arm(ledger, saved.clone(), binding, root, page.clone())
+            StockTypedBaseline::arm_saved_question(ledger, saved, binding, root, page)
         {
             self.history = None;
-            self.stage(Some(armed));
-            if !StockTypedBaseline::remember_native_reply(ledger, saved, binding, root, page) {
-                log::warn!("Could not cache the handwritten question for a later visit");
-            }
+            self.stage((!exact).then_some(armed));
+            self.visit_pending |= exact;
         }
     }
 
     pub(super) fn stage(&mut self, baseline: Option<StockTypedBaseline>) {
         self.baseline = baseline;
     }
+
+    pub(super) fn check_retained_answer(&mut self) {
+        self.visit_pending = true;
+    }
 }
 
 impl StockTypedBaseline {
+    pub(in crate::workflow) fn arm_saved_question(
+        ledger: &Ledger,
+        saved: SourceObservation,
+        binding: Uuid,
+        root: Uuid,
+        page: crate::device::native_text::NativeText,
+    ) -> Result<Self> {
+        let armed = Self::native_arm(ledger, saved.clone(), binding, root, page.clone())?;
+        if !Self::remember_native_reply(ledger, saved, binding, root, page) {
+            log::warn!("Could not cache the handwritten question for a later visit");
+        }
+        Ok(armed)
+    }
+
     pub(in crate::workflow) fn submitted_page(
         notebook: &Notebook,
         identity: &RuntimeIdentity,

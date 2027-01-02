@@ -3612,6 +3612,10 @@ impl ResidentSourceOwner {
                 return Ok(());
             }
         }
+        if prefix.saved_revision().is_some() {
+            self.editor.check_retained_answer();
+            return Ok(());
+        }
 
         // Only an acknowledged question with no attempted answer can still
         // gain a save witness. A rejected readback stays rejected.

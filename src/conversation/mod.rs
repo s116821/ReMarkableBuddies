@@ -27,7 +27,7 @@ pub(crate) use pending::tests::{fixture_defer_pending_for_worker, fixture_pendin
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod reader_deferred;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-pub(crate) use reader_deferred::{PendingReaderQuestion, ReaderReadback};
+pub(crate) use reader_deferred::{PendingReaderQuestion, ReaderReadback, ReaderReturnRefused};
 #[cfg(test)]
 mod reader_dispatch;
 pub(crate) mod reader_plan;

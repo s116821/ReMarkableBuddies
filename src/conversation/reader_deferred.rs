@@ -29,6 +29,18 @@ impl UnwrittenReaderReply {
     }
 }
 
+/// A definite refusal released the claim. A listener must use this new root.
+#[derive(Debug)]
+pub(crate) struct ReaderReturnRefused(pub(crate) Uuid);
+
+impl std::fmt::Display for ReaderReturnRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reader reply was refused before editing")
+    }
+}
+
+impl std::error::Error for ReaderReturnRefused {}
+
 struct ClaimedReaderReply {
     pending: PendingResidentReaderOutput,
     awaiting: Turn,
@@ -332,10 +344,11 @@ impl Ledger {
             })
         });
         if !started || matches!(&result, Ok(false)) {
-            self.release_unwritten_reader_reply(claim)
+            let root = self
+                .release_unwritten_reader_reply(claim)
                 .context("Could not release the unwritten Reader answer")?;
             if !result? {
-                bail!("Reader reply was refused before editing");
+                bail!(ReaderReturnRefused(root));
             }
             bail!("Reader reply was never submitted");
         }
